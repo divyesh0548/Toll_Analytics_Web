@@ -153,6 +153,14 @@ export function listPlazas(spvIdentifier) {
   return request(`/api/plazas${query}`)
 }
 
+export function listSubmissionEntityNames() {
+  return request('/api/plazas/entity-names')
+}
+
+export function listFullExemptKeys() {
+  return request('/api/plazas/full-exempt-keys')
+}
+
 export function createPlaza(payload) {
   return request('/api/plazas', {
     method: 'POST',

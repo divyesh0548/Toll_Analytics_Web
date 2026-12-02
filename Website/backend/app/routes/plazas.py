@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from io import BytesIO
+import os
 
 from flask import Blueprint, jsonify, request, send_file
+import psycopg2
+from psycopg2 import sql
 
 from app.extensions import db
 from app.models.calendar_event import PlazaCalendarEvent
@@ -18,6 +21,8 @@ from app.services.audit_exceptions import (
     build_plaza_audit_exceptions,
 )
 from app.services.auth_tokens import deny_viewer_writes, get_current_user
+from app.services.exception_program_catalog import load_pipeline_plaza_keys
+from app.utils.db import get_db_connection_kwargs
 from app.services.calendar_events import (
     bulk_upsert_from_upload,
     create_event,
@@ -64,6 +69,45 @@ def _parse_int(value, field_name: str):
     if number < 0:
         raise ValueError(f"{field_name} must be >= 0")
     return number
+
+
+@plazas_bp.get("/entity-names")
+def list_submission_entity_names():
+    """Distinct entity_name options from the configured submissions table."""
+    database = os.getenv("Source_DB_NAME", "").strip()
+    table_name = os.getenv("exceptions_Table_NAME", "submissions").strip()
+    if not database:
+        return jsonify({"error": "Source_DB_NAME is not configured"}), 503
+    if not table_name:
+        return jsonify({"error": "exceptions_Table_NAME is not configured"}), 503
+
+    try:
+        with psycopg2.connect(**get_db_connection_kwargs(database=database)) as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL(
+                        "SELECT DISTINCT BTRIM(entity_name) AS entity_name "
+                        "FROM {} WHERE entity_name IS NOT NULL "
+                        "AND BTRIM(entity_name) <> '' ORDER BY entity_name"
+                    ).format(sql.Identifier(table_name))
+                )
+                names = [row[0] for row in cursor.fetchall()]
+    except Exception as exc:  # noqa: BLE001
+        log_fail(f"plazas: could not load submission entity names: {exc}")
+        return jsonify({"error": "Could not load entity names from submissions"}), 503
+
+    return jsonify({"entity_names": names})
+
+
+@plazas_bp.get("/full-exempt-keys")
+def list_full_exempt_keys():
+    """Plaza keys available to the Full Exempt scripts' codes_dump.json."""
+    try:
+        keys = load_pipeline_plaza_keys()
+    except Exception as exc:  # noqa: BLE001
+        log_fail(f"plazas: could not load Full Exempt keys: {exc}")
+        return jsonify({"error": "Could not load Full Exempt plaza keys"}), 503
+    return jsonify({"keys": keys})
 
 
 def _apply_plaza_fields(plaza: Plaza, data: dict) -> None:

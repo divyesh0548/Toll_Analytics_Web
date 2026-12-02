@@ -113,20 +113,6 @@ def stage_reference_file(job, input_root, kind: str) -> PlazaReferenceFile | Non
     return row
 
 
-def python_rates_available(pipeline_plaza_key: str) -> bool:
-    """True when plaza_rates.py has a table for this plaza (either tariff book)."""
-    from app.plaza_rates import (
-        PLAZA_RATES,
-        Plaza_Rates_Apr26_onwards,
-        normalize_plaza_rate_key,
-    )
-
-    key = normalize_plaza_rate_key(pipeline_plaza_key)
-    if not key:
-        return False
-    return key in PLAZA_RATES or key in Plaza_Rates_Apr26_onwards
-
-
 def plaza_requires_approved_exemption(pipeline_plaza_key: str) -> bool:
     import sys
 
@@ -156,9 +142,8 @@ def full_exempt_reference_block_reason(
     """
     Website Exempt Query does not read local rate or approved-exemption workbooks.
 
-    An uploaded rates file is used when one covers the period. Otherwise the
-    server rate table in plaza_rates.py is used. A plaza that needs an
-    approved-exemption file cannot run unless that file was uploaded.
+    A user-uploaded rates workbook must cover the period. A plaza that needs
+    an approved-exemption file cannot run unless that file was uploaded.
     """
     key = str(pipeline_plaza_key or "").strip().upper()
     identifier = str(plaza_identifier or "").strip()
@@ -178,10 +163,9 @@ def full_exempt_reference_block_reason(
         if identifier and not has_rates_upload
         else None
     )
-    if not has_rates_upload and rates is None and not python_rates_available(key):
+    if not has_rates_upload and rates is None:
         return (
-            "No rates file covers this period, and this plaza is not in the "
-            "server rate table (plaza_rates.py). Upload a rates file with "
-            "Configure rates and other files."
+            "A Rates workbook covering this period is required. Upload it with "
+            "Configure rates and other files, or attach a rates workbook to this job."
         )
     return None

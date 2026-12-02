@@ -971,10 +971,7 @@ export function ExceptionUploadsPage() {
   const e05RatesMissing = activeProcess?.code === 'e05' && !jobSlots.has('rates')
   const ratesDefault = serverDefaults?.rates
   const approvedDefault = serverDefaults?.approved_exemption
-  const hasRatesForStart =
-    jobSlots.has('rates') ||
-    Boolean(ratesDefault?.exists) ||
-    Boolean(ratesDefault?.python_fallback)
+  const hasRatesForStart = jobSlots.has('rates')
   const needsApprovedForStart =
     Boolean(approvedDefault?.uses_approved_script)
   const hasApprovedForStart =
@@ -1636,15 +1633,11 @@ export function ExceptionUploadsPage() {
                           </div>
                         ) : null}
 
-                        {selectedProgram?.code !== FULL_EXEMPT_CODE &&
-                        activeProcess?.code !== 'e05' &&
+                        {activeProcess?.code !== 'e05' &&
                         slot.key === 'rates' &&
-                        !hasServerFile &&
                         !hasOverrideUpload ? (
-                          <p className="text-small text-muted-foreground">
-                            {defaults?.python_fallback
-                              ? 'No uploaded rates file for this period. The server rate table will be used.'
-                              : 'No uploaded rates file for this period, and this plaza is not in the server rate table.'}
+                          <p className="text-small text-destructive">
+                            Attach a user-uploaded Rates workbook covering this period to start this job.
                           </p>
                         ) : null}
 

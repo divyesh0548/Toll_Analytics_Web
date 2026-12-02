@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Separator } from '@/components/ui/separator'
+import { SearchableSelect } from '@/components/ui/searchable-select'
 import { EntityBreadcrumb } from '@/components/entity-breadcrumb'
 import { useToast } from '@/components/toast-provider'
 import {
@@ -15,6 +16,8 @@ import {
   getCompany,
   getPlaza,
   getSpv,
+  listFullExemptKeys,
+  listSubmissionEntityNames,
   updatePlaza,
   uploadPlazaCalendarEvents,
 } from '@/lib/api'
@@ -75,8 +78,40 @@ export function PlazaMasterPage() {
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
+  const [entityNames, setEntityNames] = useState([])
+  const [entityNamesError, setEntityNamesError] = useState('')
+  const [fullExemptKeys, setFullExemptKeys] = useState([])
+  const [fullExemptKeysError, setFullExemptKeysError] = useState('')
   const [uploading, setUploading] = useState(false)
   const calendarFileRef = useRef(null)
+
+  useEffect(() => {
+    let active = true
+    listSubmissionEntityNames()
+      .then((result) => {
+        if (active) setEntityNames(result.entity_names || [])
+      })
+      .catch((err) => {
+        if (active) setEntityNamesError(err.message || 'Could not load entity names')
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    listFullExemptKeys()
+      .then((result) => {
+        if (active) setFullExemptKeys(result.keys || [])
+      })
+      .catch((err) => {
+        if (active) setFullExemptKeysError(err.message || 'Could not load Full Exempt keys')
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -274,18 +309,38 @@ export function PlazaMasterPage() {
             />
           </Field>
           <Field label="Exception entity name">
-            <Input
+            <SearchableSelect
+              options={[
+                ...(form.entity_name && !entityNames.includes(form.entity_name)
+                  ? [form.entity_name]
+                  : []),
+                ...entityNames,
+              ].map((name) => ({ value: name, label: name }))}
               value={form.entity_name}
-              onChange={(e) => updateField('entity_name', e.target.value)}
-              placeholder="Used by programs that need a data entity key"
+              onChange={(value) => updateField('entity_name', value)}
+              placeholder="Select entity name…"
+              searchPlaceholder="Search submissions entity names…"
+              emptyText="No entity names found"
             />
+            {entityNamesError ? (
+              <p className="mt-1 text-small text-destructive">{entityNamesError}</p>
+            ) : null}
           </Field>
           <Field label="Full Exempt program key">
-            <Input
+            <SearchableSelect
+              options={fullExemptKeys.map((key) => ({ value: key, label: key }))}
               value={form.pipeline_plaza_key}
-              onChange={(e) => updateField('pipeline_plaza_key', e.target.value.toUpperCase())}
-              placeholder="For example, BASSI"
+              onChange={(value) => updateField('pipeline_plaza_key', value)}
+              placeholder="Select Full Exempt plaza key…"
+              searchPlaceholder="Search codes_dump.json…"
+              emptyText="No Full Exempt keys found"
             />
+            {fullExemptKeysError ? (
+              <p className="mt-1 text-small text-destructive">{fullExemptKeysError}</p>
+            ) : null}
+            <p className="mt-1 text-small text-muted-foreground">
+              Selects the local vehicle registration prefixes used by Full Exempt.
+            </p>
           </Field>
           <Field label="Chainage">
             <Input

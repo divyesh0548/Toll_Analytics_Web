@@ -49,8 +49,8 @@ FULL_EXEMPT_PROGRAM = {
         },
         {
             "key": "rates",
-            "label": "Rates (optional)",
-            "required": False,
+            "label": "Rates workbook",
+            "required": True,
             "multiple": False,
             "accept": ".xlsx,.xls,.xlsm",
             "server_default": True,
@@ -590,7 +590,6 @@ def load_annexure_server_defaults(
         find_covering,
         month_bounds,
         plaza_requires_approved_exemption,
-        python_rates_available,
     )
 
     key = str(pipeline_plaza_key or "").strip().upper()
@@ -615,7 +614,6 @@ def load_annexure_server_defaults(
         else None
     )
     rates_payload = _file_cover_payload(rates)
-    rates_payload["python_fallback"] = python_rates_available(key)
     approved_payload = _file_cover_payload(approved)
     approved_payload["uses_approved_script"] = uses_approved
     approved_payload["blocks_run"] = bool(uses_approved and approved is None)

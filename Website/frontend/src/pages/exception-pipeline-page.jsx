@@ -513,13 +513,12 @@ export function ExceptionPipelinePage() {
   const ratesBlockRun = Boolean(
     fullExemptSelected &&
       referenceStatus &&
-      !referenceStatus.rates?.exists &&
-      !referenceStatus.rates?.python_fallback,
+      !referenceStatus.rates?.exists,
   )
   const referenceBlockMessage = approvedBlocksRun
     ? 'Exempt Query needs an Approved exemption file that covers this month. Upload it with Configure rates and other files.'
     : ratesBlockRun
-      ? 'No rates file covers this month, and this plaza is not in the server rate table. Upload a rates file with Configure rates and other files.'
+      ? 'A Rates workbook covering this month is required. Upload or attach one with Configure rates and other files.'
       : ''
   const canStart =
     Boolean(plazaIdentifier) &&
@@ -1168,14 +1167,7 @@ export function ExceptionPipelinePage() {
                     'Needs an Approved exemption file that covers this month. Upload it with Configure rates and other files.'
                 } else if (p.code === FULL_EXEMPT_CODE && ratesBlockRun) {
                   statusText =
-                    'No rates file covers this month, and this plaza is not in the server rate table.'
-                } else if (
-                  p.code === FULL_EXEMPT_CODE &&
-                  referenceStatus &&
-                  !referenceStatus.rates?.exists &&
-                  referenceStatus.rates?.python_fallback
-                ) {
-                  statusText = 'Ready. No uploaded rates file — the server rate table will be used.'
+                    'A Rates workbook covering this month is required. Upload or attach one with Configure rates and other files.'
                 } else if (
                   p.code === 'e05' &&
                   !(period?.files || []).some((f) => f.slot === 'scraped') &&
