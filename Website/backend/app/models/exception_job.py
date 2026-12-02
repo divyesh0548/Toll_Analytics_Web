@@ -46,6 +46,7 @@ class ExceptionJob(db.Model):
     )
     # Catalog key, e.g. full_exempt_e1_e2_e3_e13_e14
     program_code = db.Column(db.String(64), nullable=False, index=True)
+    display_name = db.Column(db.String(255), nullable=True)
     plaza_identifier = db.Column(
         db.String(36),
         db.ForeignKey("plazas.plaza_identifier", ondelete="RESTRICT"),
@@ -103,6 +104,7 @@ class ExceptionJob(db.Model):
         payload = {
             "id": self.id,
             "job_uuid": self.job_uuid,
+            "display_name": self.display_name,
             "job_name": job_name,
             "program_code": self.program_code,
             "plaza_identifier": self.plaza_identifier,
@@ -125,6 +127,9 @@ class ExceptionJob(db.Model):
 
 class ExceptionJobFile(db.Model):
     __tablename__ = "exception_job_files"
+    __table_args__ = (
+        db.UniqueConstraint("job_id", "idr_document_id", name="uq_job_file_idr_document"),
+    )
 
     id = db.Column(db.BigInteger, primary_key=True, autoincrement=True)
     job_id = db.Column(
@@ -133,6 +138,9 @@ class ExceptionJobFile(db.Model):
         nullable=False,
         index=True,
     )
+    source_job_uuid = db.Column(db.String(36), nullable=True)
+    source_job_display_name = db.Column(db.String(255), nullable=True)
+    idr_document_id = db.Column(db.BigInteger, nullable=True)
     # e.g. lc_etc, vrn, pass, concessionaire, rates, approved_exemption
     slot = db.Column(db.String(64), nullable=False, index=True)
     original_file_name = db.Column(db.String(512), nullable=False)
@@ -147,6 +155,9 @@ class ExceptionJobFile(db.Model):
         return {
             "id": self.id,
             "job_id": self.job_id,
+            "source_job_uuid": self.source_job_uuid,
+            "source_job_display_name": self.source_job_display_name,
+            "idr_document_id": self.idr_document_id,
             "slot": self.slot,
             "original_file_name": self.original_file_name,
             "s3_key": self.s3_key,

@@ -170,6 +170,7 @@ def _apply_python_rates(df):
         else [""] * len(df)
     )
     date_values = df[date_col].tolist() if date_col else [None] * len(df)
+    amounts = []
     for tc_class, journey, stamp in zip(tc_values, journey_values, date_values):
         amount = lookup_annexure_amount(plaza, tc_class, journey, stamp)
         amounts.append(0 if amount is None else amount)

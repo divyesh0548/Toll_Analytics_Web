@@ -6,12 +6,13 @@ Not plaza-specific. A vehicle saved here is reused for every plaza.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 PERMIT_TYPE = "Permit Type"
 PERMIT_NO = "Permit/Authorization No"
 PERMIT_VALIDITY = "Permit Validity"
 VEHICLE_COL = "Veh Reg No"
+PERMIT_CACHE_RETENTION_DAYS = 10
 _USEFUL_SKIP = {"", "none", "nan", "null", "na", "nat", "-"}
 _INSERT_CHUNK = 500
 
@@ -129,13 +130,21 @@ def upsert_permit_frame(frame, vehicle_col: str) -> int:
     return count
 
 
-def fetch_cached_permits(vehicle_keys: set[str], *, vehicle_col: str):
-    """Return a dataframe of stored permits for these vehicles."""
+def fetch_cached_permits(
+    vehicle_keys: set[str],
+    *,
+    vehicle_col: str,
+    retention_days: int = PERMIT_CACHE_RETENTION_DAYS,
+):
+    """Return recent stored permits for these vehicles."""
     import pandas as pd
 
     keys = [key for key in vehicle_keys if key]
     if not keys:
         return pd.DataFrame(columns=[vehicle_col, PERMIT_TYPE, PERMIT_NO, PERMIT_VALIDITY])
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=max(1, int(retention_days))
+    )
     _load_dotenv_files()
     frames = []
     conn = _connect()
@@ -149,8 +158,9 @@ def fetch_cached_permits(vehicle_keys: set[str], *, vehicle_col: str):
                            permit_authorization_no, permit_validity
                     FROM permit_scrape_cache
                     WHERE vehicle_reg_no = ANY(%s)
+                      AND scraped_at >= %s
                     """,
-                    (chunk,),
+                    (chunk, cutoff),
                 )
                 frames.extend(cur.fetchall())
     finally:
@@ -164,11 +174,18 @@ def fetch_cached_permits(vehicle_keys: set[str], *, vehicle_col: str):
     return out
 
 
-def cached_vehicle_keys(vehicle_keys: set[str]) -> set[str]:
-    """Vehicles that already have a stored permit row."""
+def cached_vehicle_keys(
+    vehicle_keys: set[str],
+    *,
+    retention_days: int = PERMIT_CACHE_RETENTION_DAYS,
+) -> set[str]:
+    """Vehicles with a recent stored permit row."""
     keys = [key for key in vehicle_keys if key]
     if not keys:
         return set()
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=max(1, int(retention_days))
+    )
     _load_dotenv_files()
     found: set[str] = set()
     conn = _connect()
@@ -181,10 +198,36 @@ def cached_vehicle_keys(vehicle_keys: set[str]) -> set[str]:
                     SELECT vehicle_reg_no
                     FROM permit_scrape_cache
                     WHERE vehicle_reg_no = ANY(%s)
+                      AND scraped_at >= %s
                     """,
-                    (chunk,),
+                    (chunk, cutoff),
                 )
                 found.update(row[0] for row in cur.fetchall() if row and row[0])
     finally:
         conn.close()
     return found
+
+
+def cleanup_expired_permits(
+    *, retention_days: int = PERMIT_CACHE_RETENTION_DAYS
+) -> int:
+    """Delete permit rows older than the shared cache retention window."""
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=max(1, int(retention_days))
+    )
+    _load_dotenv_files()
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM permit_scrape_cache WHERE scraped_at < %s",
+                (cutoff,),
+            )
+            deleted = max(0, int(cur.rowcount or 0))
+        conn.commit()
+        return deleted
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()

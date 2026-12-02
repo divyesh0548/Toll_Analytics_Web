@@ -72,16 +72,42 @@ pnpm-debug.log*
 *.xlsb
 *.csv
 *.ods
-# Required E10 reference workbook (ship with image / repo)
-!Exeption Programs/E10/OW multiple LSW std weights.xlsx
-# Full Exempt annexure defaults used by Website / Docker jobs
-!Exeption Programs/Exemptio query E1-2-3-13-14/Scripts/Excempy_Query/RatesAfter April/**
-!Exeption Programs/Exemptio query E1-2-3-13-14/Scripts/Excempy_Query/Approved Exmption/**
+*.parquet
+*.feather
+*.arrow
+*.h5
+*.hdf5
+*.pickle
+*.pkl
+*.db
+*.sqlite
+*.sqlite3
+*.mdb
+*.accdb
+*.pdf
+
+# ----- Archives / packaged data -----
+*.zip
+*.rar
+*.7z
+*.tar
+*.tar.*
+*.tgz
+*.gz
+*.bz2
+*.xz
+*.zst
 
 # Large / generated data folders (not source)
 Input/
 VRN Downloads/
 Distinct Values/
+**/jobs/
+**/output/
+**/outputs/
+**/vrn_downloads/
+**/etc_downloads/
+**/pass-files/
 
 # ----- OS / editor -----
 .DS_Store

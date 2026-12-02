@@ -14,9 +14,8 @@ E11 — AVC class consistency by vehicle (Raksha-style accuracy workbook).
    counts — same style as AVC-accuracy-Raksha.xlsx. That file is uploaded.
 
 Run:
-  1. In e11_config.json, set date_format for the entity to dd/mm/yyyy or mm/dd/yyyy
-  2. Set ENTITY_NAME, FROM_DATE, TO_DATE, and PLAZA_IDENTIFIER below
-  3. python Main_E11.py
+  1. Set ENTITY_NAME, FROM_DATE, TO_DATE, and PLAZA_IDENTIFIER below
+  2. python Main_E11.py
 """
 
 from __future__ import annotations
@@ -43,6 +42,7 @@ from common.s3_output_upload import (  # noqa: E402
     month_label_from_periods,
     upload_exception_output,
 )
+from common.date_order import infer_day_first  # noqa: E402
 
 REPO_ROOT = BASE_DIR.parent.parent
 WEBSITE_ENV = REPO_ROOT / "Website" / "backend" / ".env"
@@ -192,7 +192,6 @@ _PLAIN_FORMATS = (
     "%d-%b-%Y %H:%M:%S",
     "%d-%b-%Y",
 )
-_DATE_ORDERS = {"dd/mm/yyyy", "mm/dd/yyyy"}
 _BLANK = {"", "na", "n/a", "null", "none", "nat", "nan", "-"}
 UNDEFINED = "Undefined"
 
@@ -314,33 +313,12 @@ def detect_header_row(df_raw: pd.DataFrame, keywords: list[str], scan_rows: int,
     return best_idx
 
 
-def date_order_for(entity_name: str, config: dict) -> str:
-    """dd/mm/yyyy or mm/dd/yyyy from the entities list. Blank is not a guess."""
-    key = str(entity_name or "").strip().casefold()
-    for row in config.get("entities") or []:
-        name = str(row.get("entity_name") or "").strip().casefold()
-        if name != key:
-            continue
-        order = str(row.get("date_format") or "").strip().casefold()
-        if order not in _DATE_ORDERS:
-            raise RuntimeError(
-                f"Set date_format for {entity_name!r} in e11_config.json "
-                "to dd/mm/yyyy or mm/dd/yyyy."
-            )
-        return order
-    raise RuntimeError(
-        f"Add {entity_name!r} to the entities list in e11_config.json "
-        "and set date_format to dd/mm/yyyy or mm/dd/yyyy."
-    )
-
-
 def parse_date(value, date_order: str) -> datetime | None:
     """
     Parse a VRN date cell.
 
     ISO YYYY-MM-DD is always year-first (never dayfirst), matching E10/E15.
-    Otherwise use the plaza date_format from e11_config.json
-    (dd/mm/yyyy vs mm/dd/yyyy).
+    Otherwise use the date order inferred once from this file's date values.
     """
     text = _header_cell(value)
     if text.casefold() in _BLANK:
@@ -447,7 +425,7 @@ def right_count(counts: Counter, class_names: list[str]) -> int:
     return best_defined
 
 
-def month_frames(paths: list[Path], config: dict, date_order: str):
+def month_frames(paths: list[Path], config: dict):
     sys.path.insert(0, str(PLAZA_DIR))
     from excel_common import is_excluded_vehicle_class, try_normalize_vehicle_class
 
@@ -470,18 +448,17 @@ def month_frames(paths: list[Path], config: dict, date_order: str):
                 print(f"SKIP corrupt file {path.name}: {exc}")
                 continue
             raise
-        programs = Path(__file__).resolve().parents[1]
-        if str(programs) not in sys.path:
-            sys.path.insert(0, str(programs))
-        from common.date_order import infer_day_first
-
-        file_order = date_order
-        if "date" in frame.columns:
-            detected = infer_day_first(frame["date"].tolist())
-            if detected is True:
-                file_order = "dd/mm/yyyy"
-            elif detected is False:
-                file_order = "mm/dd/yyyy"
+        detected = infer_day_first(frame["date"].tolist())
+        if detected is False:
+            file_order = "mm/dd/yyyy"
+            order_description = "auto-detected"
+        elif detected is True:
+            file_order = "dd/mm/yyyy"
+            order_description = "auto-detected"
+        else:
+            file_order = "dd/mm/yyyy"
+            order_description = "ambiguous; defaulting to day-first"
+        print(f"  Date order: {file_order} ({order_description})")
         for record in frame.itertuples(index=False):
             vehicle = vehicle_key(record.vehicle)
             if not vehicle:
@@ -798,8 +775,10 @@ def main() -> int:
         print(f"PERIOD = {PERIOD_YEAR}-{PERIOD_MONTH:02d} (pipeline rollup)")
     print("=" * 60)
     config = load_config()
-    date_order = date_order_for(entity_name, config)
-    print(f"Date order for {entity_name}: {date_order}")
+    print(
+        "Date order: auto-detected once per VRN file; "
+        "ambiguous numeric dates default to day-first"
+    )
 
     if str(VRN_INPUT_FOLDER or "").strip():
         paths = list_vrn_files(Path(VRN_INPUT_FOLDER))
@@ -807,7 +786,7 @@ def main() -> int:
     else:
         paths = download_vrn(entity_name, FROM_DATE, TO_DATE)
 
-    months, undefined_labels, class_names = month_frames(paths, config, date_order)
+    months, undefined_labels, class_names = month_frames(paths, config)
 
     if not months:
         print("No dated VRN rows in this range.")

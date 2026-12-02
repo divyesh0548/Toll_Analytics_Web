@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from app.extensions import db
 from app.models.exception_job import ExceptionJob, ExceptionJobFile
@@ -46,6 +47,8 @@ def prune_missing_monthly_inputs(
     Only deletes on definitive NotFound — never on timeouts/auth blips, so a
     bad HeadObject does not wipe real uploads and leave ghost UI state.
     """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     from app.services.exception_job_s3 import s3_key_confirmed_missing
 
     rows = (
@@ -57,23 +60,42 @@ def prune_missing_monthly_inputs(
         .order_by(PlazaMonthlyExceptionInput.id.asc())
         .all()
     )
+    if not rows:
+        return 0
+
+    missing_ids: list[int] = []
+    workers = min(8, len(rows))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(s3_key_confirmed_missing, row.s3_key): row for row in rows
+        }
+        for future in as_completed(futures):
+            row = futures[future]
+            try:
+                missing = future.result()
+            except Exception:  # noqa: BLE001
+                logger.exception("S3 existence check failed for key=%s", row.s3_key)
+                continue
+            if missing is not True:
+                continue
+            missing_ids.append(row.id)
+            logger.warning(
+                "Pruning missing monthly input id=%s plaza=%s %s-%02d slot=%s key=%s",
+                row.id,
+                plaza_identifier,
+                year,
+                month,
+                row.slot,
+                row.s3_key,
+            )
+
     removed = 0
-    for row in rows:
-        missing = s3_key_confirmed_missing(row.s3_key)
-        if missing is not True:
-            continue
-        logger.warning(
-            "Pruning missing monthly input id=%s plaza=%s %s-%02d slot=%s key=%s",
-            row.id,
-            plaza_identifier,
-            year,
-            month,
-            row.slot,
-            row.s3_key,
-        )
-        db.session.delete(row)
-        removed += 1
-    if removed:
+    if missing_ids:
+        for row in rows:
+            if row.id not in missing_ids:
+                continue
+            db.session.delete(row)
+            removed += 1
         db.session.commit()
     return removed
 
@@ -92,9 +114,20 @@ def present_slots_for_period(plaza_identifier: str, year: int, month: int) -> se
     return {str(r[0]) for r in rows if r and r[0]}
 
 
-def period_status(plaza_identifier: str, year: int, month: int) -> dict:
+def period_status(
+    plaza_identifier: str,
+    year: int,
+    month: int,
+    *,
+    prune_missing: bool = True,
+    include_scrape_preview: bool = True,
+) -> dict:
     # Only remove rows when S3 returns a hard 404 (not on transient errors).
-    pruned = prune_missing_monthly_inputs(plaza_identifier, year, month)
+    pruned = (
+        prune_missing_monthly_inputs(plaza_identifier, year, month)
+        if prune_missing
+        else 0
+    )
     present = present_slots_for_period(plaza_identifier, year, month)
     files = (
         PlazaMonthlyExceptionInput.query.filter_by(
@@ -106,13 +139,15 @@ def period_status(plaza_identifier: str, year: int, month: int) -> dict:
         .all()
     )
     analytics_ready = bool(present & {"vrn", "etc"})
-    try:
-        from app.services.scrape_vehicle_preview import preview_scrape_vehicles
+    scrape_preview: dict = {}
+    if include_scrape_preview:
+        try:
+            from app.services.scrape_vehicle_preview import preview_scrape_vehicles
 
-        scrape_preview = preview_scrape_vehicles(files)
-    except Exception:  # noqa: BLE001
-        logger.exception("Scrape vehicle preview failed")
-        scrape_preview = {}
+            scrape_preview = preview_scrape_vehicles(files)
+        except Exception:  # noqa: BLE001
+            logger.exception("Scrape vehicle preview failed")
+            scrape_preview = {}
     return {
         "plaza_identifier": plaza_identifier,
         "year": int(year),
@@ -134,6 +169,7 @@ def create_batch(
     year: int,
     month: int,
     program_codes: list[str],
+    display_name: str | None = None,
     pipeline_plaza_key: str | None = None,
     continue_on_failure: bool = True,
     run_analytics: bool = True,
@@ -217,6 +253,7 @@ def create_batch(
     batch = ExceptionPipelineBatch(
         batch_uuid=str(uuid.uuid4()),
         plaza_identifier=plaza_identifier,
+        display_name=str(display_name or "").strip() or None,
         pipeline_plaza_key=str(pipeline_plaza_key or "").strip() or None,
         year=int(year),
         month=int(month),
@@ -286,6 +323,11 @@ def enqueue_analytics_track(batch: ExceptionPipelineBatch) -> ExceptionJob | Non
     job = ExceptionJob(
         job_uuid=str(uuid.uuid4()),
         program_code=ANALYTICS_PROGRAM_CODE,
+        display_name=(
+            f"{batch.display_name} · Plaza analytics"
+            if batch.display_name
+            else None
+        ),
         plaza_identifier=batch.plaza_identifier,
         pipeline_plaza_key=str(pipeline_key).strip().upper(),
         status="queued",
@@ -368,6 +410,28 @@ def _pipeline_step_readiness(
 
     required = list(program.get("required_slots") or [])
     missing = [s for s in required if s not in present]
+    if (
+        step.program_code == "e05"
+        and "invalid_table" not in present
+    ):
+        lookup_step = next(
+            (
+                candidate
+                for candidate in (batch.steps or [])
+                if candidate.program_code == "valid_invalid_lookup"
+            ),
+            None,
+        )
+        if lookup_step is not None:
+            if str(lookup_step.status or "") in {
+                "pending",
+                "queued",
+                "running",
+                "interrupted",
+            }:
+                return "waiting", ["invalid_table"]
+            if str(lookup_step.status or "") != "succeeded":
+                return "blocked", ["invalid_table"]
     if not missing:
         return "ready", []
 
@@ -431,6 +495,11 @@ def _queue_pipeline_step_job(
     job = ExceptionJob(
         job_uuid=str(uuid.uuid4()),
         program_code=step.program_code,
+        display_name=(
+            f"{batch.display_name} · {program.get('label') or step.program_code}"
+            if batch.display_name
+            else None
+        ),
         plaza_identifier=batch.plaza_identifier,
         pipeline_plaza_key=str(pipeline_key).strip().upper(),
         status="queued",
@@ -914,6 +983,11 @@ def register_full_exempt_final_local(
             file_size_bytes=size,
             content_type=content_type,
             source="pipeline_output",
+            source_job_uuid=job.job_uuid,
+            source_job_display_name=(
+                job.display_name
+                or job.to_dict(include_files=False).get("job_name")
+            ),
         )
         db.session.add(row)
         if first_row is None:
@@ -928,6 +1002,100 @@ def register_full_exempt_final_local(
         period_label,
     )
     return first_row
+
+
+def register_invalid_table_from_lookup(
+    job: ExceptionJob,
+    process_dir,
+) -> PlazaMonthlyExceptionInput | None:
+    """Register Valid/Invalid Lookup output as the pipeline invalid-table slot."""
+    import os
+
+    from flask import current_app
+
+    from app.services.exception_job_s3 import (
+        LOCAL_OBJECT_PREFIX,
+        bucket_name,
+        build_monthly_input_key,
+        object_url,
+        s3_client,
+    )
+    from app.services.repo_paths import backend_root
+
+    step = find_batch_step_for_job(job.job_uuid)
+    if step is None:
+        return None
+    batch = step.batch
+
+    path = Path(process_dir) / "output" / "invalid_table.csv"
+    if not path.is_file():
+        path = Path(process_dir) / "valid_invalid_output" / "invalid_table.csv"
+    if not path.is_file():
+        logger.warning("invalid_table.csv not found for lookup job %s", job.job_uuid)
+        return None
+
+    plaza = job.plaza or Plaza.query.filter_by(plaza_identifier=job.plaza_identifier).first()
+    plaza_name = (plaza.plaza_name if plaza else None) or job.pipeline_plaza_key or "PLAZA"
+    year = int(batch.year)
+    month = int(batch.month)
+    friendly_name = f"invalid_table_{plaza_name}_{year}-{month:02d}.csv"
+
+    publish = bool(current_app.config.get("PUBLISH_EXCEPTION_RESULTS", True))
+    if publish:
+        key = build_monthly_input_key(
+            plaza_name=plaza_name,
+            year=year,
+            month=month,
+            slot="invalid_table",
+            original_file_name=friendly_name,
+        )
+        bucket = bucket_name()
+        region = os.getenv("AWS_REGION", "us-east-1").strip() or "us-east-1"
+        s3_client().upload_file(
+            str(path),
+            bucket,
+            key,
+            ExtraArgs={"ContentType": "text/csv"},
+        )
+        file_url = object_url(bucket, region, key)
+    else:
+        import shutil
+
+        dest_dir = (
+            backend_root()
+            / "var"
+            / "exception-outputs"
+            / job.plaza_identifier
+            / f"{year}-{month:02d}"
+        )
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / friendly_name
+        shutil.copy2(path, dest)
+        key = f"{LOCAL_OBJECT_PREFIX}{dest}"
+        file_url = None
+
+    PlazaMonthlyExceptionInput.query.filter_by(
+        plaza_identifier=batch.plaza_identifier,
+        year=year,
+        month=month,
+        slot="invalid_table",
+        source="pipeline_output",
+    ).delete()
+    row = PlazaMonthlyExceptionInput(
+        plaza_identifier=batch.plaza_identifier,
+        year=year,
+        month=month,
+        slot="invalid_table",
+        original_file_name=friendly_name,
+        s3_key=key,
+        file_url=file_url,
+        file_size_bytes=path.stat().st_size,
+        content_type="text/csv",
+        source="pipeline_output",
+    )
+    db.session.add(row)
+    db.session.commit()
+    return row
 
 
 def register_full_exempt_final_from_job(job: ExceptionJob) -> PlazaMonthlyExceptionInput | None:

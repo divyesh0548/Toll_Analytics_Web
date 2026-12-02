@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowLeft, Download, FileUp, Loader2, Play, Trash2, Upload } from 'lucide-react'
+import {
+  ArrowLeft,
+  Download,
+  FileUp,
+  Loader2,
+  Play,
+  RotateCcw,
+  Trash2,
+  Upload,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
@@ -8,8 +17,10 @@ import { Label } from '@/components/ui/label'
 import { SearchableSelect } from '@/components/ui/searchable-select'
 import { useAuth } from '@/components/auth-provider'
 import { LocalOutputDownloads } from '@/components/local-output-downloads'
+import { IdrFetchDialog } from '@/components/idr-fetch-dialog'
 import {
   attachExemptFinalFile,
+  attachExceptionJobReference,
   attachStagingInvalidFile,
   createExceptionJob,
   deleteExceptionJob,
@@ -21,6 +32,7 @@ import {
   listExceptionPrograms,
   listExemptFinalFiles,
   listPlazas,
+  listPlazaReferenceFiles,
   listStagingInvalidFiles,
   markExceptionJobFailed,
   startExceptionJob,
@@ -66,9 +78,10 @@ function jobDisplayName(job, { includeProgram = false } = {}) {
   if (!job) return ''
   const plaza = job.plaza_name || job.pipeline_plaza_key || job.plaza_identifier || 'Job'
   const when = formatLocalDateTime(job.created_at)
+  const enteredName = String(job.display_name || '').trim()
   const base = includeProgram
-    ? `${PROGRAM_SHORT[job.program_code] || job.program_code || 'Job'} · ${plaza}`
-    : plaza
+    ? `${PROGRAM_SHORT[job.program_code] || job.program_code || 'Job'} · ${enteredName || plaza}`
+    : enteredName || plaza
   return when && when !== '—' ? `${base} · ${when}` : base
 }
 
@@ -164,6 +177,7 @@ export function ExceptionUploadsPage() {
   const { publishExceptionResults } = useAuth()
   const [programs, setPrograms] = useState([])
   const [pipelineKeys, setPipelineKeys] = useState([])
+  const [plazaPipelineMap, setPlazaPipelineMap] = useState({})
   const [plazas, setPlazas] = useState([])
   const [jobs, setJobs] = useState([])
   const [jobsLoading, setJobsLoading] = useState(false)
@@ -173,7 +187,8 @@ export function ExceptionUploadsPage() {
   const [selectedProcess, setSelectedProcess] = useState(null)
 
   const [plazaIdentifier, setPlazaIdentifier] = useState('')
-  const [pipelinePlazaKey, setPipelinePlazaKey] = useState('')
+  const [jobDisplayNameInput, setJobDisplayNameInput] = useState('')
+  const [mergeFileType, setMergeFileType] = useState('vrn')
   const [activeJob, setActiveJob] = useState(null)
   const [busy, setBusy] = useState(false)
   const [uploadingSlot, setUploadingSlot] = useState(null)
@@ -184,9 +199,19 @@ export function ExceptionUploadsPage() {
   const [stagingFileId, setStagingFileId] = useState('')
   const [exemptFinalFiles, setExemptFinalFiles] = useState([])
   const [exemptFinalFileId, setExemptFinalFileId] = useState('')
+  const [referenceFiles, setReferenceFiles] = useState([])
+  const [selectedReferenceIds, setSelectedReferenceIds] = useState({
+    rates: '',
+    approved_exemption: '',
+  })
+  const [attachedReferenceIds, setAttachedReferenceIds] = useState({
+    rates: '',
+    approved_exemption: '',
+  })
   const [scrapeModeOpen, setScrapeModeOpen] = useState(false)
   const [jobSelectMode, setJobSelectMode] = useState(false)
   const [selectedJobUuids, setSelectedJobUuids] = useState(() => new Set())
+  const [idrOpen, setIdrOpen] = useState(false)
 
   const activeProcess = selectedProcess || processesFor(selectedProgram)[0] || null
   const recentJobs = useMemo(() => jobs.slice(0, 20), [jobs])
@@ -194,6 +219,12 @@ export function ExceptionUploadsPage() {
   const programCode = String(
     activeProcess?.code || selectedProgram?.code || activeJob?.program_code || '',
   ).toLowerCase()
+  const isAllColumnsMerge = programCode === 'merge_all_columns'
+  const selectedMergeSlot = (activeJob?.files || []).find((file) =>
+    ['vrn', 'etc', 'pass'].includes(file.slot),
+  )?.slot || mergeFileType
+  const visibleInputSlots = (activeProcess?.input_slots || selectedProgram?.input_slots || [])
+    .filter((slot) => !isAllColumnsMerge || slot.key === selectedMergeSlot)
   const scrapeSlotKey =
     activeProcess?.scrape_slot ||
     selectedProgram?.scrape_slot ||
@@ -234,6 +265,9 @@ export function ExceptionUploadsPage() {
     ])
     setPrograms(catalog.programs || [])
     setPipelineKeys(catalog.pipeline_plaza_keys || [])
+    setPlazaPipelineMap(
+      catalog.plaza_identifier_to_pipeline_key || {},
+    )
     setPlazas(plazaData.plazas || [])
   }, [])
 
@@ -312,7 +346,10 @@ export function ExceptionUploadsPage() {
 
   // Load server-side default rates / approved exemption for override slots.
   useEffect(() => {
-    const key = activeJob?.pipeline_plaza_key || pipelinePlazaKey
+    const key =
+      activeJob?.pipeline_plaza_key ||
+      plazaPipelineMap[activeJob?.plaza_identifier || plazaIdentifier] ||
+      ''
     if (!key || selectedProgram?.code !== FULL_EXEMPT_CODE) {
       setServerDefaults(null)
       return undefined
@@ -337,7 +374,7 @@ export function ExceptionUploadsPage() {
   }, [
     activeJob?.pipeline_plaza_key,
     activeJob?.plaza_identifier,
-    pipelinePlazaKey,
+    plazaPipelineMap,
     plazaIdentifier,
     selectedProgram?.code,
   ])
@@ -396,6 +433,34 @@ export function ExceptionUploadsPage() {
     activeJob?.status,
   ])
 
+  useEffect(() => {
+    const plazaId = activeJob?.plaza_identifier || plazaIdentifier
+    if (
+      !plazaId ||
+      (selectedProgram?.code !== FULL_EXEMPT_CODE && activeProcess?.code !== 'e05')
+    ) {
+      setReferenceFiles([])
+      return undefined
+    }
+    let cancelled = false
+    ;(async () => {
+      try {
+        const data = await listPlazaReferenceFiles(plazaId)
+        if (!cancelled) setReferenceFiles(data.files || [])
+      } catch {
+        if (!cancelled) setReferenceFiles([])
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    activeJob?.plaza_identifier,
+    plazaIdentifier,
+    selectedProgram?.code,
+    activeProcess?.code,
+  ])
+
   // Poll active job while queued/running
   useEffect(() => {
     if (!activeJob?.job_uuid) return undefined
@@ -434,11 +499,28 @@ export function ExceptionUploadsPage() {
   )
 
   const selectedPlaza = plazas.find((p) => p.plaza_identifier === plazaIdentifier)
+  const createJobNeedsPipelineKey = Boolean(
+    activeProcess?.requires_pipeline_plaza_key ||
+      selectedProgram?.requires_pipeline_plaza_key,
+  )
+  const canCreateJob =
+    !busy &&
+    Boolean(plazaIdentifier) &&
+    Boolean(jobDisplayNameInput.trim()) &&
+    Boolean(activeProcess?.code) &&
+    (
+      !createJobNeedsPipelineKey ||
+      Boolean(plazaPipelineMap[plazaIdentifier])
+    )
 
   async function handleCreateJob() {
     const process = activeProcess
     if (!process?.code) {
       setError('Select a process before creating a job.')
+      return
+    }
+    if (!jobDisplayNameInput.trim()) {
+      setError('Enter a name for this job.')
       return
     }
     setBusy(true)
@@ -448,15 +530,20 @@ export function ExceptionUploadsPage() {
       const data = await createExceptionJob({
         program_code: process.code,
         plaza_identifier: plazaIdentifier,
+        display_name: jobDisplayNameInput.trim(),
         ...(process.requires_pipeline_plaza_key ||
         selectedProgram?.requires_pipeline_plaza_key
-          ? { pipeline_plaza_key: pipelinePlazaKey }
+          ? {
+              pipeline_plaza_key: plazaPipelineMap[plazaIdentifier],
+            }
           : {}),
       })
       setActiveJob(data.job)
       setPendingBySlot({})
       setStagingFileId('')
       setExemptFinalFileId('')
+      setSelectedReferenceIds({ rates: '', approved_exemption: '' })
+      setAttachedReferenceIds({ rates: '', approved_exemption: '' })
       setNotice('Job created. Choose files for each slot, click Upload files, then Start.')
       const jobData = await listExceptionJobs(
         undefined,
@@ -675,12 +762,16 @@ export function ExceptionUploadsPage() {
     setNotice('')
     setScrapeModeOpen(false)
     try {
+      const rerun = activeJob.status === 'succeeded'
       const data = await startExceptionJob(activeJob.job_uuid, {
         scrapeMode: scrapeMode || undefined,
+        rerun,
       })
       setActiveJob(data.job)
       setNotice(
-        scrapeMode === 'export'
+        rerun
+          ? 'Rerun queued. Previous outputs were removed; uploaded inputs were kept.'
+          : scrapeMode === 'export'
           ? 'Job queued — will export vehicles to scrape, then stop.'
           : 'Job queued. Progress updates automatically.',
       )
@@ -703,6 +794,15 @@ export function ExceptionUploadsPage() {
       return
     }
     await queueJobWithScrapeMode('live')
+  }
+
+  async function handleRerun() {
+    if (!activeJob) return
+    const confirmed = window.confirm(
+      'Rerun this succeeded job? Its existing output files will be removed immediately. Uploaded inputs will be kept and reused.',
+    )
+    if (!confirmed) return
+    await handleStart()
   }
 
   async function handleDownloadJobFile(fileId) {
@@ -741,6 +841,32 @@ export function ExceptionUploadsPage() {
     }
   }
 
+  async function handleAttachReference(kind, referenceId = selectedReferenceIds[kind]) {
+    const id = String(referenceId || '')
+    if (!activeJob || !id) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const data = await attachExceptionJobReference(
+        activeJob.job_uuid,
+        Number(id),
+        kind,
+      )
+      setActiveJob(data.job)
+      setAttachedReferenceIds((current) => ({ ...current, [kind]: id }))
+      setNotice(
+        kind === 'rates'
+          ? 'Exact Rates file selected.'
+          : 'Exact Approved exemption file selected.',
+      )
+    } catch (err) {
+      setError(err.message || 'Could not attach reference file')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function handleAttachExemptFinal(fileIdOverride) {
     const id = fileIdOverride ?? exemptFinalFileId
     if (!activeJob || !id) return
@@ -748,7 +874,12 @@ export function ExceptionUploadsPage() {
     setError('')
     setNotice('')
     try {
-      const data = await attachExemptFinalFile(activeJob.job_uuid, Number(id))
+      const [source, rawId] = String(id).split(':')
+      const data = await attachExemptFinalFile(
+        activeJob.job_uuid,
+        source === 'monthly' ? Number(rawId) : undefined,
+        source === 'job' ? Number(rawId) : undefined,
+      )
       setActiveJob(data.job)
       setExemptFinalFileId(String(id))
       setNotice('Full Exempt final attached as From-plaza. Upload To-plaza VRN, then Start.')
@@ -772,13 +903,19 @@ export function ExceptionUploadsPage() {
   const exemptFinalOptions = useMemo(
     () =>
       exemptFinalFiles.map((f) => ({
-        value: String(f.id),
+        value:
+          f.source === 'separate_job'
+            ? `job:${f.job_file_id}`
+            : `monthly:${f.id}`,
         label:
           f.display_name ||
           f.original_file_name ||
           `${f.plaza_name || 'Plaza'} · ${f.period_label || 'Exempt final'}`,
         meta: [
           f.period_label,
+          f.job_uuid
+            ? `Job: ${f.job_display_name || 'Job'} (${f.job_uuid})`
+            : '',
           formatLocalDateTime(f.created_at),
         ]
           .filter(Boolean)
@@ -795,6 +932,8 @@ export function ExceptionUploadsPage() {
       setPendingBySlot({})
       setStagingFileId('')
       setExemptFinalFileId('')
+      setSelectedReferenceIds({ rates: '', approved_exemption: '' })
+      setAttachedReferenceIds({ rates: '', approved_exemption: '' })
       const jobCode = data.job.program_code
       const parent =
         programs.find((p) => p.code === jobCode) ||
@@ -812,7 +951,6 @@ export function ExceptionUploadsPage() {
         setSelectedProcess(parent)
       }
       setPlazaIdentifier(data.job.plaza_identifier)
-      setPipelinePlazaKey(data.job.pipeline_plaza_key)
     } catch (err) {
       setError(err.message || 'Could not load job')
     } finally {
@@ -826,14 +964,30 @@ export function ExceptionUploadsPage() {
   }
 
   const jobSlots = new Set((activeJob?.files || []).map((file) => file.slot))
+  const e05RatesMissing = activeProcess?.code === 'e05' && !jobSlots.has('rates')
+  const ratesDefault = serverDefaults?.rates
+  const approvedDefault = serverDefaults?.approved_exemption
+  const hasRatesForStart =
+    jobSlots.has('rates') ||
+    Boolean(ratesDefault?.exists) ||
+    Boolean(ratesDefault?.python_fallback)
+  const needsApprovedForStart =
+    Boolean(approvedDefault?.uses_approved_script)
+  const hasApprovedForStart =
+    jobSlots.has('approved_exemption') ||
+    Boolean(approvedDefault?.exists)
+  const hasUnattachedReferenceSelection = Object.entries(
+    selectedReferenceIds,
+  ).some(
+    ([kind, id]) => id && attachedReferenceIds[kind] !== id,
+  )
   const exemptReferenceBlocksStart =
     selectedProgram?.code === FULL_EXEMPT_CODE &&
-    ((serverDefaults?.approved_exemption?.blocks_run &&
-      !jobSlots.has('approved_exemption')) ||
-      (serverDefaults &&
-        !serverDefaults.rates?.exists &&
-        !serverDefaults.rates?.python_fallback &&
-        !jobSlots.has('rates')))
+    (
+      !hasRatesForStart ||
+      (needsApprovedForStart && !hasApprovedForStart) ||
+      hasUnattachedReferenceSelection
+    )
 
   if (loading) {
     return <p className="text-body text-muted-foreground">Loading exception programs…</p>
@@ -853,6 +1007,7 @@ export function ExceptionUploadsPage() {
                 setSelectedProgram(null)
                 setSelectedProcess(null)
                 setActiveJob(null)
+                setJobDisplayNameInput('')
                 setJobs([])
                 setPendingBySlot({})
                 setNotice('')
@@ -906,12 +1061,16 @@ export function ExceptionUploadsPage() {
               onClick={() => {
                 if (!program.enabled) return
                 setSelectedProgram(program)
+                setSelectedProcess(null)
                 setActiveJob(null)
+                setJobDisplayNameInput('')
                 setJobs([])
                 setJobsLoading(true)
                 setPendingBySlot({})
                 setStagingFileId('')
                 setExemptFinalFileId('')
+                setSelectedReferenceIds({ rates: '', approved_exemption: '' })
+                setAttachedReferenceIds({ rates: '', approved_exemption: '' })
                 setNotice('')
               }}
               className={cn(
@@ -997,6 +1156,7 @@ export function ExceptionUploadsPage() {
                           setSelectedProcess(proc)
                           if (activeJob && activeJob.program_code !== proc.code) {
                             setActiveJob(null)
+                            setJobDisplayNameInput('')
                           }
                           setNotice('')
                           setError('')
@@ -1030,6 +1190,42 @@ export function ExceptionUploadsPage() {
                         : 'sm:grid-cols-1',
                     )}
                   >
+                    <div className="space-y-2 sm:col-span-2">
+                      <Label htmlFor="exception-job-name">Job name</Label>
+                      <input
+                        id="exception-job-name"
+                        type="text"
+                        required
+                        maxLength={160}
+                        value={jobDisplayNameInput}
+                        onChange={(event) => setJobDisplayNameInput(event.target.value)}
+                        disabled={busy}
+                        placeholder="Enter a name to identify this job"
+                        className="h-10 w-full rounded-sm border border-input bg-background px-3 text-body"
+                      />
+                      <p className="text-small text-muted-foreground">
+                        The job UUID stays unchanged; this name is for identification.
+                      </p>
+                    </div>
+                    {isAllColumnsMerge ? (
+                      <div className="space-y-2 sm:col-span-2">
+                        <Label htmlFor="merge-file-type">File type to merge</Label>
+                        <select
+                          id="merge-file-type"
+                          value={mergeFileType}
+                          onChange={(event) => setMergeFileType(event.target.value)}
+                          disabled={busy}
+                          className="h-10 w-full rounded-sm border border-input bg-background px-3 text-body"
+                        >
+                          <option value="vrn">VRN</option>
+                          <option value="etc">ETC</option>
+                          <option value="pass">Pass</option>
+                        </select>
+                        <p className="text-small text-muted-foreground">
+                          Only files of the selected type can be added to this job.
+                        </p>
+                      </div>
+                    ) : null}
                     <div className="space-y-2">
                       <Label>Plaza</Label>
                       <SearchableSelect
@@ -1045,32 +1241,10 @@ export function ExceptionUploadsPage() {
                         </p>
                       ) : null}
                     </div>
-                    {(activeProcess?.requires_pipeline_plaza_key ||
-                      selectedProgram.requires_pipeline_plaza_key) ? (
-                      <div className="space-y-2">
-                        <Label>Pipeline plaza key</Label>
-                        <SearchableSelect
-                          options={pipelineOptions}
-                          value={pipelinePlazaKey}
-                          onChange={setPipelinePlazaKey}
-                          placeholder="e.g. BASSI…"
-                        />
-                        <p className="text-small text-muted-foreground">
-                          Must match codes_dump / annexure config (usually uppercase name).
-                        </p>
-                      </div>
-                    ) : null}
                   </div>
                   <Button
                     type="button"
-                    disabled={
-                      busy ||
-                      !plazaIdentifier ||
-                      !activeProcess?.code ||
-                      ((activeProcess?.requires_pipeline_plaza_key ||
-                        selectedProgram.requires_pipeline_plaza_key) &&
-                        !pipelinePlazaKey)
-                    }
+                    disabled={!canCreateJob}
                     onClick={handleCreateJob}
                   >
                     {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}
@@ -1095,7 +1269,7 @@ export function ExceptionUploadsPage() {
                     </code>
                   </div>
 
-                  {(activeProcess?.input_slots || selectedProgram.input_slots || []).map((slot) => {
+                  {visibleInputSlots.map((slot) => {
                     const slotFiles = (activeJob.files || []).filter((f) => f.slot === slot.key)
                     const canEdit = ['draft', 'failed'].includes(activeJob.status)
                     const defaults = slot.server_default ? serverDefaultForSlot(slot.key) : null
@@ -1328,7 +1502,83 @@ export function ExceptionUploadsPage() {
                           </div>
                         </div>
 
-                        {canEdit ? (
+                        {canEdit &&
+                        ((selectedProgram?.code === FULL_EXEMPT_CODE &&
+                          (slot.key === 'rates' || slot.key === 'approved_exemption')) ||
+                          (activeProcess?.code === 'e05' && slot.key === 'rates')) ? (
+                          <div className="space-y-2 rounded-sm border border-border bg-secondary/20 p-3">
+                            <p className="text-small text-muted-foreground">
+                              {activeProcess?.code === 'e05'
+                                ? hasOverrideUpload
+                                  ? 'A Rates workbook is attached to this job. Choose a different existing workbook to replace it, or remove the attached file below before uploading a job-only replacement.'
+                                  : 'Choose a previously uploaded Rates workbook to attach to this job, or upload a Rates workbook in the file picker below. A new upload is kept with this job only. Use the standard Rates layout with TC Class, Weight/Capacity, Vehicle Class, and Single, Return, and Local rate columns.'
+                                : `Selecting the exact ${slot.key === 'rates' ? 'Rates' : 'Approved exemption'} file attaches it to this run immediately. Automatic date detection is disabled.`}
+                            </p>
+                            {referenceFiles.filter((row) => row.kind === slot.key).length ? (
+                              <>
+                                <SearchableSelect
+                                  value={selectedReferenceIds[slot.key]}
+                                  onChange={(value) => {
+                                    setSelectedReferenceIds((current) => ({
+                                      ...current,
+                                      [slot.key]: value,
+                                    }))
+                                    setAttachedReferenceIds((current) => ({
+                                      ...current,
+                                      [slot.key]: '',
+                                    }))
+                                    if (value) {
+                                      void handleAttachReference(slot.key, value)
+                                    }
+                                  }}
+                                  options={referenceFiles
+                                    .filter((row) => row.kind === slot.key)
+                                    .map((row) => ({
+                                      value: String(row.id),
+                                      label: row.original_file_name,
+                                      meta: `${row.valid_from} to ${row.valid_to || 'open'}`,
+                                    }))}
+                                  placeholder={`Choose ${slot.label.toLowerCase()}…`}
+                                  disabled={busy}
+                                />
+                                {selectedReferenceIds[slot.key] &&
+                                attachedReferenceIds[slot.key] ===
+                                  selectedReferenceIds[slot.key] ? (
+                                  <p className="text-small text-emerald-700 dark:text-emerald-300">
+                                    Selected file is attached to this job.
+                                  </p>
+                                ) : selectedReferenceIds[slot.key] ? (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      handleAttachReference(slot.key)
+                                    }
+                                  >
+                                    Attach selected
+                                  </Button>
+                                ) : null}
+                              </>
+                            ) : (
+                              <p className={cn(
+                                'text-small',
+                                activeProcess?.code === 'e05'
+                                  ? 'text-muted-foreground'
+                                  : 'text-destructive',
+                              )}>
+                                {activeProcess?.code === 'e05'
+                                  ? 'No previously uploaded Rates file is available for this plaza. Upload one below for this job.'
+                                  : `No stored ${slot.label.toLowerCase()} file is available. Upload or configure one through the reference-files dialog first.`}
+                              </p>
+                            )}
+                          </div>
+                        ) : null}
+
+                        {canEdit &&
+                        !(activeProcess?.code === 'e05' &&
+                          slot.key === 'rates' &&
+                          hasOverrideUpload) ? (
                           <SlotPendingUpload
                             slot={slot}
                             pendingFiles={pendingBySlot[slot.key]}
@@ -1342,7 +1592,9 @@ export function ExceptionUploadsPage() {
                           />
                         ) : null}
 
-                        {hasServerFile && !hasOverrideUpload ? (
+                        {selectedProgram?.code !== FULL_EXEMPT_CODE &&
+                        hasServerFile &&
+                        !hasOverrideUpload ? (
                           <div className="rounded-sm border border-dashed border-border bg-secondary/30 px-3 py-2 text-small">
                             <p className="text-body">
                               Uploaded file: <span className="font-medium">{defaults.file_name}</span>
@@ -1355,7 +1607,11 @@ export function ExceptionUploadsPage() {
                           </div>
                         ) : null}
 
-                        {slot.key === 'rates' && !hasServerFile && !hasOverrideUpload ? (
+                        {selectedProgram?.code !== FULL_EXEMPT_CODE &&
+                        activeProcess?.code !== 'e05' &&
+                        slot.key === 'rates' &&
+                        !hasServerFile &&
+                        !hasOverrideUpload ? (
                           <p className="text-small text-muted-foreground">
                             {defaults?.python_fallback
                               ? 'No uploaded rates file for this period. The server rate table will be used.'
@@ -1364,6 +1620,7 @@ export function ExceptionUploadsPage() {
                         ) : null}
 
                         {slot.key === 'approved_exemption' &&
+                        selectedProgram?.code !== FULL_EXEMPT_CODE &&
                         defaults?.uses_approved_script &&
                         !hasServerFile &&
                         !hasOverrideUpload ? (
@@ -1399,7 +1656,15 @@ export function ExceptionUploadsPage() {
                                 key={file.id}
                                 className="flex items-center justify-between gap-2 text-body"
                               >
-                                <span className="truncate">{file.original_file_name}</span>
+                                <div className="min-w-0">
+                                  <span className="block truncate">{file.original_file_name}</span>
+                                  {file.source_job_uuid ? (
+                                    <span className="block truncate text-small text-muted-foreground">
+                                      Source job: {file.source_job_display_name || 'Job'} (
+                                      {file.source_job_uuid})
+                                    </span>
+                                  ) : null}
+                                </div>
                                 {canEdit ? (
                                   <Button
                                     type="button"
@@ -1424,6 +1689,14 @@ export function ExceptionUploadsPage() {
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
                         type="button"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => setIdrOpen(true)}
+                      >
+                        Fetch from IDR
+                      </Button>
+                      <Button
+                        type="button"
                         disabled={busy || pendingCount === 0}
                         onClick={handleUploadAllPending}
                       >
@@ -1440,7 +1713,7 @@ export function ExceptionUploadsPage() {
                       </Button>
                       <Button
                         type="button"
-                        disabled={busy || isUploading || exemptReferenceBlocksStart}
+                        disabled={busy || isUploading || exemptReferenceBlocksStart || e05RatesMissing}
                         onClick={handleStart}
                       >
                         {busy && !isUploading ? (
@@ -1451,6 +1724,22 @@ export function ExceptionUploadsPage() {
                         {activeJob.status === 'failed' ? 'Retry job' : 'Start job'}
                       </Button>
                     </div>
+                  ) : null}
+
+                  {activeJob.status === 'succeeded' ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={handleRerun}
+                    >
+                      {busy ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-4 w-4" />
+                      )}
+                      Rerun job
+                    </Button>
                   ) : null}
 
                   {['queued', 'running'].includes(activeJob.status) ? (
@@ -1490,8 +1779,12 @@ export function ExceptionUploadsPage() {
                     </div>
                   ) : null}
 
-                  {activeJob.status === 'succeeded' && !publishExceptionResults ? (
-                    <LocalOutputDownloads jobUuid={activeJob.job_uuid} enabled />
+                  {activeJob.status === 'succeeded' ? (
+                    <LocalOutputDownloads
+                      key={`${activeJob.job_uuid}-${activeJob.status}`}
+                      jobUuid={activeJob.job_uuid}
+                      enabled
+                    />
                   ) : null}
 
                   {activeJob.progress_message ? (
@@ -1509,6 +1802,7 @@ export function ExceptionUploadsPage() {
                     size="sm"
                     onClick={() => {
                       setActiveJob(null)
+                      setJobDisplayNameInput('')
                       setPendingBySlot({})
                       setStagingFileId('')
                       setExemptFinalFileId('')
@@ -1650,6 +1944,38 @@ export function ExceptionUploadsPage() {
           </Card>
         </div>
       )}
+
+      {activeJob && idrOpen ? (
+        <IdrFetchDialog
+          open={idrOpen}
+          onClose={() => setIdrOpen(false)}
+          plazaIdentifier={activeJob.plaza_identifier}
+          plazaLabel={
+            activeJob.plaza_name ||
+            activeJob.pipeline_plaza_key ||
+            activeJob.plaza_identifier
+          }
+          jobUuid={activeJob.job_uuid}
+          uploadSlots={visibleInputSlots}
+          onImported={(result) => {
+            if (result?.job) setActiveJob(result.job)
+            const count = (result?.imported || []).length
+            const skipped = (result?.skipped || []).length
+            const notices = []
+            if (count) {
+              notices.push(
+                count === 1
+                  ? 'Imported 1 file from IDR.'
+                  : `Imported ${count} files from IDR.`,
+              )
+            }
+            if (skipped) {
+              notices.push(`Skipped ${skipped} already-imported IDR files.`)
+            }
+            setNotice(notices.join(' '))
+          }}
+        />
+      ) : null}
 
       <Dialog
         open={Boolean(interruptedJob)}

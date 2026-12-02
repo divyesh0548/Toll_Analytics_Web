@@ -95,6 +95,49 @@ def get_gap_distribution_table_name() -> str:
     )
 
 
+def delete_plaza_analytics(plaza_identifier: str) -> int:
+    """Delete this plaza's rows from the separately configured analytics DB."""
+    from psycopg2 import sql
+
+    from app.utils.analytics_config import (
+        CLASS_DISTRIBUTION_PER_LANE_TABLE,
+        GAP_DISTRIBUTION_TABLE,
+        MOP_DISTRIBUTION_PER_LANE_TABLE,
+        PLAZA_DAILY_REVENUE_TABLE,
+        REVENUE_DISTRIBUTION_PER_CLASS_TABLE,
+    )
+
+    tables = {
+        get_analytics_table_name(),
+        get_gap_distribution_table_name(),
+        os.environ.get("MOP_DISTRIBUTION_PER_LANE_TABLE", "").strip()
+        or MOP_DISTRIBUTION_PER_LANE_TABLE,
+        CLASS_DISTRIBUTION_PER_LANE_TABLE,
+        PLAZA_DAILY_REVENUE_TABLE,
+        REVENUE_DISTRIBUTION_PER_CLASS_TABLE,
+    }
+    deleted = 0
+    with psycopg2.connect(**get_analytics_db_connection_kwargs()) as conn:
+        with conn.cursor() as cursor:
+            for table_name in sorted(name for name in tables if name):
+                cursor.execute(
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = %s "
+                    "AND column_name = 'plaza_identifier')",
+                    (table_name,),
+                )
+                if not cursor.fetchone()[0]:
+                    continue
+                cursor.execute(
+                    sql.SQL("DELETE FROM {} WHERE plaza_identifier = %s").format(
+                        sql.Identifier(table_name)
+                    ),
+                    (plaza_identifier,),
+                )
+                deleted += cursor.rowcount
+    return deleted
+
+
 def melt_gap_wide_to_long(df: pd.DataFrame) -> pd.DataFrame:
     """Convert wide l01…l12 avg-gap (+ optional lt2) columns into long rows for gap charts."""
     if df.empty:

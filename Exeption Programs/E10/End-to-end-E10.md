@@ -37,6 +37,17 @@ If the final CSV is already ready and you only want to update the database:
 python Update_DB_E10.py
 ```
 
+To create the local E10-A/B/C files from an existing merged CSV without rerunning
+E10 or updating the database:
+
+```text
+python split_e10_segments.py "jobs\e10_<job>\output\e10_vrn_etc_merged.csv"
+```
+
+The files are written beside the merged CSV. Existing segment files are protected;
+pass `--overwrite` only when you intend to replace them. This utility does not
+upload files to S3 or update metrics.
+
 ---
 
 ## What files are involved

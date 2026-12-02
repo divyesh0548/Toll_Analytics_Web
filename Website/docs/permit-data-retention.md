@@ -1,8 +1,9 @@
 # Permit data retention (E6)
 
-Last updated: 2026-10-28
+Last updated: 2026-11-25
 
-Scraped permit rows are stored in the analytics database, in `permit_scrape_cache`. The table is not tied to a plaza. A vehicle saved from one plaza is reused for every plaza.
+Permit data is shared across E06 jobs and plazas. It is stored in the analytics
+database (`permit_scrape_cache`) and as short-lived cache deltas in S3.
 
 ## What is stored
 
@@ -18,28 +19,34 @@ One row per vehicle number. The number is stored with spaces and symbols removed
 
 Rows with no real permit value are not saved. A scrape that returns blank or `none` is left out, so that vehicle can be scraped again.
 
-## How long rows are kept
+## How long data is kept
 
-Rows are kept permanently. There is no 7-day expiry.
+Database rows and S3 cache objects are retained for 10 days. The Website worker
+removes expired entries at startup and every 12 hours. Database lookups and the
+File Upload “already stored” count ignore rows outside the 10-day window, even
+before the physical cleanup runs.
 
-A later scrape of the same vehicle replaces that row. The previous permit type, number, validity, and `scraped_at` are overwritten.
+A later scrape or useful uploaded permit row for the same vehicle replaces the
+database row and refreshes `scraped_at`.
 
-Deleting an exception job, a File Upload batch, or a local job folder does not delete these rows.
+Deleting an exception job or local job folder does not immediately delete
+shared permit data. It expires through the 10-day cleanup.
 
 ## How E6 uses the table
 
-When no permit file was uploaded for the run:
+For each E06 run (standalone or one-click pipeline):
 
-1. Look up each ETC vehicle in `permit_scrape_cache`.
-2. Scrape Parivahan only for vehicles that are not in the table.
-3. While a scrape is running, save newly scraped rows every 5 minutes, and again when that batch finishes.
+1. Use useful rows from an uploaded permit file, if supplied.
+2. Look up remaining ETC vehicles in the recent database cache and downloaded
+   S3 cache.
+3. Scrape Parivahan only for vehicles still missing from those sources.
+4. Save useful uploaded and newly scraped rows back to the database and publish
+   them as an S3 cache delta for later jobs.
 
-The File Upload page counts “already stored” vehicles from this table.
+The scraper continues to save successful rows to the database every five
+minutes, so completed work can be reused if a long scrape is interrupted.
+The File Upload page counts “already stored” vehicles from recent database
+rows.
 
-## What is not the permit store
-
-E6 does not read or write a shared permit Excel cache. `permit_data.xlsx` and the `E6/permit_cache` folder are not used.
-
-An optional permit file uploaded for one job is used only for that job. It does not replace the table for later runs.
-
-The exception result file (`etc_enriched.xlsx`) still contains the permit columns for the rows in that run. That file is the exception output, not the permit store.
+The exception result file (`etc_enriched.xlsx`) still contains the permit
+columns for the rows in that run. It is separate from the shared permit cache.

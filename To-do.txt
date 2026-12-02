@@ -1,10 +1,47 @@
-Tes Automatic web-scraping.
-
-
-Run full pipeline for Bassi plaza August month and compare the results with extracted ones.
 run E6 seperately as it is not avialable in Bassi.
 
 Also test E5 when IHMCL website starts working.
 
 
 Ask sir how to save IHMCL and permit scrapped data for later use? On what basis we should delete them?
+
+Remove the JSON mapping dependency in E4 script.
+
+
+Error in E5 Raibha plaza : ERROR:app.services.exception_job_worker:Job 490e7ce5-aaf8-40dd-8790-2dfbe7e16c8f failed
+Traceback (most recent call last):
+  File "C:\Divyesh\Toll Analytics Dashboard\Website\backend\app\services\exception_job_worker.py", line 1258, in _process_claimed_job
+    process_dir, child = _run_e5_job(job)
+                         ^^^^^^^^^^^^^^^^
+  File "C:\Divyesh\Toll Analytics Dashboard\Website\backend\app\services\exception_job_worker.py", line 1853, in _run_e5_job
+    raise RuntimeError(
+RuntimeError: Starting Valid/Invalid Lookup lifecycle=C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5\jobs\e5_490e7ce5_753170\lifecycle\Transaction Report_072026.xlsx rates_file=C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5\jobs\e5_490e7ce5_753170\rates\April rates Raibha.xlsx plaza_identifier=70159c24-78fc-4f34-acb7-4c93af73e5bf
+Valid/Invalid Lookup: loading input data and plaza rates.
+Valid/Invalid Lookup: loaded Excel 'Transaction Report_072026.xlsx' sheet 'Sheet0' (header row index=7, rows=5000).
+Valid/Invalid Lookup: lifecycle date column 'Reader Read Time' -> as_of=2026-01-07.
+ERROR: Rates workbook is missing journey rate column(s): Local Conti/Single. Available rate columns: ['Cont. Journey', 'Single Journey']
+
+
+Add an option to delete a plaza. Also block the creation of plaza with same names.
+
+
+Error in E05 Daroda : RuntimeError: [Upto Lcv] Vehicle class(es) not in tc_class_index_map â€” add aliases to e5_config.json: 'LMV'   
+Map this to CJV
+
+
+
+
+
+Error in E05 Dukkavanipalem : Starting Valid/Invalid Lookup lifecycle=C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5\jobs\e5_fbc89a8a_1984ed\lifecycle\ETC_REPORT JULY 2026.xlsx rates_file=C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5\jobs\e5_fbc89a8a_1984ed\rates\Dukkavanipalem_April rate.xlsx plaza_identifier=a4f03bc0-68ff-404e-8871-05c6d087e3f1 Valid/Invalid Lookup: loading input data and plaza rates. Valid/Invalid Lookup: loaded Excel 'ETC_REPORT JULY 2026.xlsx' sheet 'RecordLevelTransactionReportChi' (header row index=2, rows=5000). Valid/Invalid Lookup: lifecycle date column 'Txn Date' -> as_of=2026-07-30. Valid/Invalid Lookup: using uploaded rates workbook Dukkavanipalem_April rate.xlsx. Valid/Invalid Lookup: loaded Excel 'ETC_REPORT JULY 2026.xlsx' sheet 'RecordLevelTransactionReportChi' (header row index=2, rows=344512). ERROR: 'Veh Reg No.'
+
+
+
+
+Error in Exempt query  Dukkavanipalem: Starting Full Exempt Pipeline process='w_54414dbe_8c13bf' plaza_key='DUKKAVANIPALEM' update_metrics=True Input folder: C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\Exemptio query E1-2-3-13-14\File_Process\Exempt_Query\4_Full_Exempt_Pipeline\w_54414dbe_8c13bf\input\lc_etc Merge output: C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\Exemptio query E1-2-3-13-14\File_Process\Exempt_Query\4_Full_Exempt_Pipeline\w_54414dbe_8c13bf\output\normalized_lc_etc.csv Loaded 6 LC header group(s) from config. [PHASE 1] Workbook(s) -> normalized .csv (>=3 keyword hits in rows 1-50 per sheet), 4 workbook(s)... [XLSX][SCAN] sheet 0 (RecordLevelTransactionReport): checking rows 1-50 for header... [XLSX][SKIP] sheet 0 (RecordLevelTransactionReport): no row in 1-50 matched at least 3 header keyword(s); skipping sheet. [CONVERT-FAIL] ETC Report Oct 2026.xlsx: ETC Report Oct 2026.xlsx: no sheet matched at least 3 header keyword(s) in rows 1-50. Skipped sheet(s): 'RecordLevelTransactionReport'. Adjust header keywords or sheet layout. Header detection failed for ETC Report Oct 2026.xlsx: ETC Report Oct 2026.xlsx: no sheet matched at least 3 header keyword(s) in rows 1-50. Skipped sheet(s): 'RecordLevelTransactionReport'. Adjust header keywords or sheet layout. LC/ETC normalize failed: Header detection failed for ETC Report Oct 2026.xlsx: ETC Report Oct 2026.xlsx: no sheet matched at least 3 header keyword(s) in rows 1-50. Skipped sheet(s): 'RecordLevelTransactionReport'. Adjust header keywords or sheet layout.
+
+
+
+
+
+Error in E05 Gadanki : Starting Valid/Invalid Lookup lifecycle=C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5\jobs\e5_cb21d838_c136ba\lifecycle\TRS_Report_ANAAZ_20261120KVPKMCZB227351_Jul_26.xlsx rates_file=C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5\jobs\e5_cb21d838_c136ba\rates\Gadanki April Rates.xlsx plaza_identifier=54074c13-7a6a-469b-8f68-8f6356f1d885 Valid/Invalid Lookup: loading input data and plaza rates. Valid/Invalid Lookup: loaded Excel 'TRS_Report_ANAAZ_20261120KVPKMCZB227351_Jul_26.xlsx' sheet 'TRS_Report_ANAAZ_20261120KVPKMC' (header row index=0, rows=5000). Valid/Invalid Lookup: lifecycle date column 'Transaction Date' -> as_of=2026-07-16. Valid/Invalid Lookup: using uploaded rates workbook Gadanki April Rates.xlsx. Valid/Invalid Lookup: loaded Excel 'TRS_Report_ANAAZ_20261120KVPKMCZB227351_Jul_26.xlsx' sheet 'TRS_Report_ANAAZ_20261120KVPKMC' (header row index=0, rows=610934). ERROR: 'Veh Reg No.'
+

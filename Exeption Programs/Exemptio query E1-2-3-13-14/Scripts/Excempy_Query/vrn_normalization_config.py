@@ -82,6 +82,7 @@ _DEFAULT_NORMALIZATION_GROUPS: Dict[str, List[str]] = {
         "Lane Number",
         "LANE_NUMBER",
         "Lane",
+        "LANE",
     ],
     "Description": [
         "DESC",

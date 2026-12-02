@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
+import zipfile
+from pathlib import Path
 
 from flask import Blueprint, jsonify, request, send_file
 from werkzeug.utils import secure_filename
@@ -10,8 +14,12 @@ from werkzeug.utils import secure_filename
 from app.extensions import db
 from app.models.audit_exception import AuditExceptionOutputFile
 from app.models.exception_job import ExceptionJob, ExceptionJobFile
-from app.models.exception_pipeline import PlazaMonthlyExceptionInput
+from app.models.exception_pipeline import (
+    PipelineAuditExceptionOutputFile,
+    PlazaMonthlyExceptionInput,
+)
 from app.models.plaza import Plaza
+from app.models.plaza_reference_file import PlazaReferenceFile
 from app.services.auth_tokens import deny_viewer_writes, get_current_user
 from app.services.db_session import commit_with_retry
 from app.services.exception_job_s3 import (
@@ -21,6 +29,8 @@ from app.services.exception_job_s3 import (
     job_input_key_prefix,
     object_url,
     presign_put_upload,
+    s3_key_confirmed_missing,
+    upload_bytes,
 )
 from app.services.exception_program_catalog import (
     get_program,
@@ -28,6 +38,8 @@ from app.services.exception_program_catalog import (
     list_programs,
     load_annexure_server_defaults,
     load_pipeline_plaza_keys,
+    load_plaza_identifier_to_pipeline_key,
+    resolve_pipeline_plaza_key,
 )
 from app.services.plaza_entity_map import resolve_entity_name
 from app.utils.api_log import log_fail, log_ok
@@ -36,6 +48,117 @@ from config import Config
 exception_jobs_bp = Blueprint("exception_jobs", __name__)
 
 EDITABLE_STATUSES = {"draft", "failed"}
+
+
+def _validate_rerun_inputs(job: ExceptionJob, program: dict) -> tuple[str, int] | None:
+    input_slots = {
+        str(slot.get("key") or "").strip()
+        for slot in program.get("input_slots") or []
+        if str(slot.get("key") or "").strip()
+    }
+    inputs = [row for row in job.files if row.slot in input_slots]
+    missing = []
+    uncertain = []
+    local_recovery = []
+    for row in inputs:
+        state = s3_key_confirmed_missing(row.s3_key)
+        if state is True:
+            path = _local_input_candidate(job, row)
+            if path is None:
+                missing.append(row.original_file_name)
+            else:
+                local_recovery.append((row, path))
+        elif state is None:
+            uncertain.append(row.original_file_name)
+    if missing:
+        return (
+            "Some uploaded inputs are no longer available; re-upload them before "
+            "rerunning: " + ", ".join(missing),
+            409,
+        )
+    if uncertain:
+        return (
+            "Could not verify these input files in storage; try again shortly: "
+            + ", ".join(uncertain),
+            503,
+        )
+    if local_recovery:
+        plaza_name = job.plaza.plaza_name if job.plaza else job.pipeline_plaza_key
+        for row, path in local_recovery:
+            stored = upload_bytes(
+                body=path.read_bytes(),
+                plaza_name=str(plaza_name or "unknown"),
+                job_uuid=job.job_uuid,
+                slot=row.slot,
+                original_file_name=row.original_file_name,
+            )
+            row.s3_key = stored["s3_key"]
+            row.file_url = stored.get("file_url")
+            row.file_size_bytes = stored.get("file_size_bytes") or path.stat().st_size
+        db.session.commit()
+    return None
+
+
+def _local_input_candidate(job: ExceptionJob, row: ExceptionJobFile) -> Path | None:
+    from app.services.exception_job_cleanup import _local_job_workspace
+
+    root = _local_job_workspace(job)
+    if root is None:
+        return None
+    expected_name = Path(row.original_file_name).name.casefold()
+    matches = []
+    for path in root.rglob("*"):
+        if not path.is_file() or path.name.casefold() != expected_name:
+            continue
+        relative_parts = path.relative_to(root).parts
+        if any(part.casefold() in {"output", "intermediate_files"} for part in relative_parts):
+            continue
+        if row.file_size_bytes is not None and path.stat().st_size != row.file_size_bytes:
+            continue
+        matches.append(path)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _clear_job_outputs(job: ExceptionJob) -> None:
+    output_slots = {"output"}
+    if job.program_code == "full_exempt_e1_e2_e3_e13_e14":
+        output_slots.add("full_exempt_final")
+    output_rows = ExceptionJobFile.query.filter(
+        ExceptionJobFile.job_id == job.id,
+        ExceptionJobFile.slot.in_(output_slots),
+    ).all()
+    output_ids = [row.id for row in output_rows]
+    keys = {row.s3_key for row in output_rows if row.s3_key}
+
+    protected_keys: set[str] = set()
+    if keys:
+        other_job_rows = ExceptionJobFile.query.filter(
+            ExceptionJobFile.s3_key.in_(keys),
+            ExceptionJobFile.id.notin_(output_ids),
+        ).with_entities(ExceptionJobFile.s3_key).all()
+        protected_keys.update(row[0] for row in other_job_rows if row[0])
+        for model in (
+            AuditExceptionOutputFile,
+            PipelineAuditExceptionOutputFile,
+            PlazaMonthlyExceptionInput,
+            PlazaReferenceFile,
+        ):
+            rows = model.query.filter(model.s3_key.in_(keys)).with_entities(
+                model.s3_key
+            ).all()
+            protected_keys.update(row[0] for row in rows if row[0])
+
+    from app.services.exception_job_cleanup import clear_local_job_outputs
+
+    clear_local_job_outputs(job)
+    for key in sorted(keys - protected_keys):
+        delete_object(key)
+        if s3_key_confirmed_missing(key) is not True:
+            raise RuntimeError(f"Could not verify removal of previous output {key!r}.")
+
+    for row in output_rows:
+        db.session.delete(row)
+    db.session.commit()
 
 
 @exception_jobs_bp.before_request
@@ -56,6 +179,9 @@ def programs_catalog():
         {
             "programs": list_programs(),
             "pipeline_plaza_keys": load_pipeline_plaza_keys(),
+            "plaza_identifier_to_pipeline_key": (
+                load_plaza_identifier_to_pipeline_key()
+            ),
         }
     )
 
@@ -138,6 +264,33 @@ def list_exempt_final_files():
         .limit(limit * 3)
         .all()
     )
+    job_file_rows = (
+        db.session.query(ExceptionJobFile, ExceptionJob)
+        .join(ExceptionJob, ExceptionJobFile.job_id == ExceptionJob.id)
+        .filter(
+            ExceptionJob.plaza_identifier == plaza_identifier,
+            ExceptionJobFile.slot == "full_exempt_final",
+        )
+        .order_by(ExceptionJobFile.created_at.desc())
+        .limit(limit * 3)
+        .all()
+    )
+    source_job_uuids = {
+        str(row.source_job_uuid)
+        for row in rows
+        if row.source_job_uuid
+    }
+    source_jobs_by_uuid = {
+        source_job.job_uuid: source_job
+        for source_job in ExceptionJob.query.filter(
+            ExceptionJob.job_uuid.in_(source_job_uuids)
+        ).all()
+    } if source_job_uuids else {}
+    jobs_by_s3_key: dict[str, ExceptionJob] = {}
+    for job_file, source_job in job_file_rows:
+        if job_file.s3_key:
+            jobs_by_s3_key.setdefault(str(job_file.s3_key), source_job)
+
     # Same S3 object may be registered for multiple months — keep newest per key.
     from app.services.exception_pipeline_service import (
         build_full_exempt_final_display_name,
@@ -175,6 +328,38 @@ def list_exempt_final_files():
                 suffix=".xlsx",
             )
         payload["display_name"] = display_name
+        source_job = source_jobs_by_uuid.get(row.source_job_uuid) or jobs_by_s3_key.get(key)
+        if row.source_job_uuid or source_job is not None:
+            payload["job_display_name"] = (
+                row.source_job_display_name
+                or (
+                    source_job.display_name
+                    or source_job.to_dict(include_files=False).get("job_name")
+                    if source_job is not None
+                    else None
+                )
+            )
+            payload["job_uuid"] = row.source_job_uuid or source_job.job_uuid
+        files.append(payload)
+        if len(files) >= limit:
+            break
+
+    for row, source_job in job_file_rows[:limit]:
+        key = str(row.s3_key or "").strip()
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        payload = row.to_dict()
+        payload["period_label"] = "Multiple periods"
+        payload["plaza_name"] = plaza_name
+        payload["display_name"] = row.original_file_name
+        payload["job_display_name"] = (
+            source_job.display_name
+            or source_job.to_dict(include_files=False).get("job_name")
+        )
+        payload["job_uuid"] = source_job.job_uuid
+        payload["job_file_id"] = row.id
+        payload["source"] = "separate_job"
         files.append(payload)
         if len(files) >= limit:
             break
@@ -232,6 +417,9 @@ def create_job():
     program_code = str(data.get("program_code") or "").strip()
     plaza_identifier = str(data.get("plaza_identifier") or "").strip()
     pipeline_plaza_key = str(data.get("pipeline_plaza_key") or "").strip().upper()
+    display_name = str(data.get("display_name") or "").strip()
+    if len(display_name) > 160:
+        return jsonify({"error": "Job name must be 160 characters or fewer."}), 400
 
     program = get_program(program_code)
     if program is None:
@@ -257,6 +445,26 @@ def create_job():
 
     needs_pipeline_key = bool(program.get("requires_pipeline_plaza_key"))
     if needs_pipeline_key:
+        mapped_pipeline_plaza_key = resolve_pipeline_plaza_key(plaza_identifier)
+        if (
+            mapped_pipeline_plaza_key
+            and pipeline_plaza_key
+            and pipeline_plaza_key != mapped_pipeline_plaza_key
+        ):
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"pipeline_plaza_key {pipeline_plaza_key!r} does not "
+                            f"match the mapped key {mapped_pipeline_plaza_key!r} "
+                            f"for plaza {plaza.plaza_name!r}."
+                        ),
+                    }
+                ),
+                400,
+            )
+        if not pipeline_plaza_key:
+            pipeline_plaza_key = mapped_pipeline_plaza_key or ""
         keys = load_pipeline_plaza_keys()
         if pipeline_plaza_key not in keys:
             return (
@@ -291,6 +499,7 @@ def create_job():
     user = get_current_user()
     job = ExceptionJob(
         program_code=program_code,
+        display_name=display_name or None,
         plaza_identifier=plaza_identifier,
         pipeline_plaza_key=pipeline_plaza_key,
         status="draft",
@@ -660,6 +869,71 @@ def attach_staging_invalid(job_uuid: str):
     return jsonify({"file": attached.to_dict(), "job": job.to_dict()}), 201
 
 
+@exception_jobs_bp.post("/<job_uuid>/attach-reference")
+def attach_reference_file(job_uuid: str):
+    """Attach an explicitly selected plaza reference workbook to a separate job."""
+    job = ExceptionJob.query.filter_by(job_uuid=job_uuid).first()
+    if job is None:
+        return jsonify({"error": "Job not found"}), 404
+    if job.status not in EDITABLE_STATUSES:
+        return (
+            jsonify({"error": f"Cannot attach while job status is {job.status}."}),
+            409,
+        )
+    data = request.get_json(silent=True) or {}
+    try:
+        reference_id = int(data.get("reference_id") or 0)
+    except (TypeError, ValueError):
+        reference_id = 0
+    kind = str(data.get("kind") or "").strip()
+    if not reference_id:
+        return jsonify({"error": "reference_id is required"}), 400
+    if kind not in {"rates", "approved_exemption"}:
+        return jsonify({"error": "Invalid reference file kind"}), 400
+
+    row = PlazaReferenceFile.query.filter_by(
+        id=reference_id,
+        plaza_identifier=job.plaza_identifier,
+        kind=kind,
+    ).first()
+    if row is None:
+        return jsonify({"error": "Reference file not found for this plaza"}), 404
+
+    existing = ExceptionJobFile.query.filter_by(
+        job_id=job.id,
+        slot=kind,
+    ).all()
+    protected = {
+        r.s3_key
+        for r in PlazaReferenceFile.query.filter_by(kind=kind).all()
+        if r.s3_key
+    }
+    for old in existing:
+        if old.s3_key and old.s3_key not in protected:
+            try:
+                delete_object(old.s3_key)
+            except Exception:  # noqa: BLE001
+                pass
+        db.session.delete(old)
+
+    attached = ExceptionJobFile(
+        job_id=job.id,
+        slot=kind,
+        original_file_name=row.original_file_name,
+        s3_key=row.s3_key,
+        file_url=None,
+        file_size_bytes=row.file_size_bytes,
+    )
+    db.session.add(attached)
+    job.progress_message = f"Draft — {kind} reference selected."
+    db.session.commit()
+    log_ok(
+        f"attached reference file id={row.id} ({kind}) "
+        f"to job {job.job_uuid}"
+    )
+    return jsonify({"file": attached.to_dict(), "job": job.to_dict()}), 201
+
+
 @exception_jobs_bp.post("/<job_uuid>/attach-exempt-final")
 def attach_exempt_final(job_uuid: str):
     """
@@ -683,16 +957,33 @@ def attach_exempt_final(job_uuid: str):
         monthly_input_id = int(data.get("monthly_input_id") or 0)
     except (TypeError, ValueError):
         monthly_input_id = 0
-    if not monthly_input_id:
-        return jsonify({"error": "monthly_input_id is required"}), 400
+    try:
+        job_file_id = int(data.get("job_file_id") or 0)
+    except (TypeError, ValueError):
+        job_file_id = 0
+    if not monthly_input_id and not job_file_id:
+        return jsonify({"error": "monthly_input_id or job_file_id is required"}), 400
 
-    monthly = PlazaMonthlyExceptionInput.query.filter_by(
-        id=monthly_input_id,
-        plaza_identifier=job.plaza_identifier,
-        slot="full_exempt_final",
-    ).first()
-    if monthly is None:
-        return jsonify({"error": "Exempt final file not found for this plaza."}), 404
+    monthly = None
+    job_output = None
+    if job_file_id:
+        job_output = ExceptionJobFile.query.join(
+            ExceptionJob, ExceptionJobFile.job_id == ExceptionJob.id
+        ).filter(
+            ExceptionJobFile.id == job_file_id,
+            ExceptionJobFile.slot == "full_exempt_final",
+            ExceptionJob.plaza_identifier == job.plaza_identifier,
+        ).first()
+        if job_output is None:
+            return jsonify({"error": "Exempt final file not found for this plaza."}), 404
+    else:
+        monthly = PlazaMonthlyExceptionInput.query.filter_by(
+            id=monthly_input_id,
+            plaza_identifier=job.plaza_identifier,
+            slot="full_exempt_final",
+        ).first()
+        if monthly is None:
+            return jsonify({"error": "Exempt final file not found for this plaza."}), 404
 
     # Keys that must never be deleted when replacing from_plaza attachments.
     protected_keys = {
@@ -702,6 +993,11 @@ def attach_exempt_final(job_uuid: str):
         ).all()
         if r.s3_key
     }
+    protected_keys.update(
+        r.s3_key
+        for r in ExceptionJobFile.query.filter_by(slot="full_exempt_final").all()
+        if r.s3_key
+    )
 
     existing = ExceptionJobFile.query.filter_by(
         job_id=job.id, slot="from_plaza"
@@ -723,25 +1019,72 @@ def attach_exempt_final(job_uuid: str):
         if job.plaza is not None
         else (job.pipeline_plaza_key or job.plaza_identifier)
     )
-    stored_name = str(monthly.original_file_name or "").strip()
-    if "_Exempt_Final_" in stored_name:
-        attach_name = stored_name
+    if job_output is not None:
+        attach_name = job_output.original_file_name
+        attach_key = job_output.s3_key
+        attach_url = job_output.file_url
+        attach_size = job_output.file_size_bytes
+        source_job = db.session.get(ExceptionJob, job_output.job_id)
+        source_job_uuid = source_job.job_uuid if source_job else None
+        source_job_display_name = (
+            source_job.display_name
+            or source_job.to_dict(include_files=False).get("job_name")
+            if source_job
+            else None
+        )
     else:
-        attach_name = build_full_exempt_final_display_name(
-            plaza_name=str(plaza_name or "Plaza"),
-            year=int(monthly.year),
-            month=int(monthly.month),
-            created_at=monthly.created_at,
-            suffix=".xlsx",
+        stored_name = str(monthly.original_file_name or "").strip()
+        if "_Exempt_Final_" in stored_name:
+            attach_name = stored_name
+        else:
+            attach_name = build_full_exempt_final_display_name(
+                plaza_name=str(plaza_name or "Plaza"),
+                year=int(monthly.year),
+                month=int(monthly.month),
+                created_at=monthly.created_at,
+                suffix=".xlsx",
+            )
+        attach_key = monthly.s3_key
+        attach_url = monthly.file_url
+        attach_size = monthly.file_size_bytes
+        source_job_uuid = monthly.source_job_uuid
+        source_job_display_name = monthly.source_job_display_name
+        source_job = None
+        if source_job_uuid:
+            source_job = ExceptionJob.query.filter_by(
+                job_uuid=source_job_uuid
+            ).first()
+        if source_job is None:
+            source_job = (
+                db.session.query(ExceptionJob)
+                .join(ExceptionJobFile, ExceptionJobFile.job_id == ExceptionJob.id)
+                .filter(
+                    ExceptionJob.plaza_identifier == job.plaza_identifier,
+                    ExceptionJobFile.slot == "full_exempt_final",
+                    ExceptionJobFile.s3_key == monthly.s3_key,
+                )
+                .order_by(ExceptionJobFile.created_at.desc())
+                .first()
+            )
+        source_job_uuid = source_job_uuid or (
+            source_job.job_uuid if source_job else None
+        )
+        source_job_display_name = source_job_display_name or (
+            source_job.display_name
+            or source_job.to_dict(include_files=False).get("job_name")
+            if source_job
+            else None
         )
 
     attached = ExceptionJobFile(
         job_id=job.id,
+        source_job_uuid=source_job_uuid,
+        source_job_display_name=source_job_display_name,
         slot="from_plaza",
         original_file_name=attach_name,
-        s3_key=monthly.s3_key,
-        file_url=monthly.file_url,
-        file_size_bytes=monthly.file_size_bytes,
+        s3_key=attach_key,
+        file_url=attach_url,
+        file_size_bytes=attach_size,
     )
     db.session.add(attached)
     if job.status == "failed":
@@ -751,9 +1094,14 @@ def attach_exempt_final(job_uuid: str):
     else:
         job.progress_message = "Draft — Full Exempt final attached as From-plaza."
     db.session.commit()
+    source_id = (
+        f"job_file_id={job_output.id}"
+        if job_output is not None
+        else f"monthly_input_id={monthly.id}"
+    )
     log_ok(
-        f"attached monthly_input_id={monthly.id} "
-        f"({monthly.original_file_name}) to job {job.job_uuid} as from_plaza"
+        f"attached {source_id} ({attach_name}) "
+        f"to job {job.job_uuid} as from_plaza"
     )
     return jsonify({"file": attached.to_dict(), "job": job.to_dict()}), 201
 
@@ -843,7 +1191,13 @@ def start_job(job_uuid: str):
     job = ExceptionJob.query.filter_by(job_uuid=job_uuid).first()
     if job is None:
         return jsonify({"error": "Job not found"}), 404
-    if job.status not in EDITABLE_STATUSES:
+    body = request.get_json(silent=True) or {}
+    rerun = body.get("rerun") is True
+    if rerun and job.status != "succeeded":
+        return jsonify({"error": "Only succeeded jobs can be rerun."}), 409
+    if job.status not in EDITABLE_STATUSES and not (
+        rerun and job.status == "succeeded"
+    ):
         return (
             jsonify({"error": f"Cannot start job while status is {job.status}."}),
             409,
@@ -853,7 +1207,31 @@ def start_job(job_uuid: str):
     if program is None or not program.get("enabled"):
         return jsonify({"error": "Program is not enabled"}), 400
 
-    body = request.get_json(silent=True) or {}
+    if rerun:
+        from app.services.exception_pipeline_service import (
+            find_batch_step_for_job,
+            is_pipeline_analytics_job,
+        )
+
+        if find_batch_step_for_job(job.job_uuid) or is_pipeline_analytics_job(
+            job.job_uuid
+        ):
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "Rerun the complete pipeline batch instead of an "
+                            "individual pipeline job."
+                        )
+                    }
+                ),
+                409,
+            )
+        input_error = _validate_rerun_inputs(job, program)
+        if input_error:
+            message, status = input_error
+            return jsonify({"error": message}), status
+
     scrape_mode = str(body.get("scrape_mode") or "live").strip().lower()
     if scrape_mode not in {"live", "export"}:
         scrape_mode = "live"
@@ -912,6 +1290,35 @@ def start_job(job_uuid: str):
             ),
             400,
         )
+
+    exclusive_slots = [
+        str(key).strip()
+        for key in (program.get("require_exactly_one_slot_group") or [])
+        if str(key).strip()
+    ]
+    if exclusive_slots:
+        populated = [key for key in exclusive_slots if files_by_slot.get(key)]
+        if len(populated) != 1:
+            labels = {
+                slot["key"]: slot.get("label") or slot["key"]
+                for slot in program.get("input_slots") or []
+            }
+            return jsonify({
+                "error": "Choose exactly one input type and attach its files: "
+                + ", ".join(labels.get(key, key) for key in exclusive_slots)
+                + "."
+            }), 400
+
+    if rerun:
+        try:
+            _clear_job_outputs(job)
+        except Exception as exc:  # noqa: BLE001
+            db.session.rollback()
+            log_fail(f"could not clear outputs before rerunning {job.job_uuid}: {exc}")
+            return (
+                jsonify({"error": f"Could not remove previous outputs: {exc}"}),
+                500,
+            )
 
     # When a scrape-capable program has no scraped input, honor scrape_mode
     # (live|export). Default to live so Start still works if the UI omitted it.
@@ -983,15 +1390,20 @@ def download_job_file(job_uuid: str, file_id: int):
 
 @exception_jobs_bp.get("/<job_uuid>/outputs")
 def list_job_outputs(job_uuid: str):
-    """Generated files kept on the server when S3 publish is off."""
+    """Generated files for this job, either S3 or temporary local storage."""
     job = ExceptionJob.query.filter_by(job_uuid=job_uuid).first()
     if job is None:
         return jsonify({"error": "Job not found"}), 404
+    s3_outputs = [
+        f.to_dict()
+        for f in ExceptionJobFile.query.filter_by(job_id=job.id, slot="output").all()
+    ]
     from app.services.exception_job_cleanup import list_local_job_outputs
 
     return jsonify(
         {
             "files": list_local_job_outputs(job),
+            "output_files": s3_outputs,
             "publish_exception_results": bool(
                 Config.PUBLISH_EXCEPTION_RESULTS
             ),
@@ -1015,3 +1427,142 @@ def download_job_output(job_uuid: str):
     except FileNotFoundError as exc:
         return jsonify({"error": str(exc)}), 404
     return send_file(path, as_attachment=True, download_name=path.name)
+
+
+@exception_jobs_bp.get("/<job_uuid>/outputs/download-zip")
+def download_job_outputs_zip(job_uuid: str):
+    """Download selected local and S3 generated outputs as one ZIP archive."""
+    job = ExceptionJob.query.filter_by(job_uuid=job_uuid).first()
+    if job is None:
+        return jsonify({"error": "Job not found"}), 404
+
+    local_paths = request.args.getlist("path")
+    output_ids = request.args.getlist("output_id")
+    if not local_paths and not output_ids:
+        return jsonify({"error": "Select at least one output file."}), 400
+
+    from app.services.exception_job_cleanup import resolve_local_job_output
+
+    local_files: list[tuple[Path, str]] = []
+    s3_files: list[ExceptionJobFile] = []
+    s3_output_by_name = {
+        str(row.original_file_name or "").strip().casefold(): row
+        for row in ExceptionJobFile.query.filter_by(
+            job_id=job.id, slot="output"
+        ).all()
+        if str(row.original_file_name or "").strip()
+    }
+    selected_s3_ids: set[int] = set()
+    for relative in local_paths:
+        try:
+            path = resolve_local_job_output(job, relative)
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except FileNotFoundError as exc:
+            # Successful separate jobs can publish outputs to S3 and remove
+            # their local workspace. Older/stale UI selections may still send
+            # the local relative path, so resolve that filename to its stored
+            # output record before reporting it missing.
+            fallback = s3_output_by_name.get(Path(relative).name.strip().casefold())
+            if fallback is None:
+                return jsonify({"error": str(exc)}), 404
+            if fallback.id not in selected_s3_ids:
+                s3_files.append(fallback)
+                selected_s3_ids.add(fallback.id)
+            continue
+        local_files.append((path, path.name))
+
+    for raw_id in output_ids:
+        try:
+            output_id = int(raw_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid output file selection."}), 400
+        row = ExceptionJobFile.query.filter_by(
+            id=output_id, job_id=job.id, slot="output"
+        ).first()
+        if row is None:
+            return jsonify({"error": "Selected output file was not found."}), 404
+        if row.id not in selected_s3_ids:
+            s3_files.append(row)
+            selected_s3_ids.add(row.id)
+
+    if not local_files and not s3_files:
+        return jsonify({"error": "Select at least one output file."}), 400
+
+    from app.services.exception_job_s3 import is_local_object_key, local_object_path
+
+    for row in s3_files:
+        if (
+            is_local_object_key(row.s3_key)
+            and not local_object_path(row.s3_key).is_file()
+        ):
+            return jsonify(
+                {"error": f"Output file not found: {row.original_file_name}"}
+            ), 404
+
+    display_name = str(job.display_name or "").strip()
+    plaza_name = str(job.plaza.plaza_name if job.plaza else "").strip()
+    archive_stem = display_name or "_".join(
+        part for part in (plaza_name, str(job.job_uuid or "").strip()) if part
+    )
+    archive_stem = secure_filename(archive_stem).strip("._-") or str(job.job_uuid)
+
+    # Keep large generated workbooks off the process heap; the spooled file
+    # rolls over to disk once it exceeds the in-memory threshold.
+    archive = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+    used_names: set[str] = set()
+
+    def unique_name(name: str) -> str:
+        clean = Path(secure_filename(Path(name).name) or "output").name
+        stem, suffix = Path(clean).stem, Path(clean).suffix
+        candidate = clean
+        index = 2
+        while candidate.casefold() in used_names:
+            candidate = f"{stem}_{index}{suffix}"
+            index += 1
+        used_names.add(candidate.casefold())
+        return candidate
+
+    try:
+        with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path, name in local_files:
+                zf.write(path, arcname=unique_name(name))
+            if s3_files:
+                from app.services.exception_job_s3 import bucket_name, s3_client
+
+                remote_files = [
+                    row for row in s3_files if not is_local_object_key(row.s3_key)
+                ]
+                client = s3_client(bypass_proxy=True) if remote_files else None
+                for row in s3_files:
+                    if is_local_object_key(row.s3_key):
+                        source = local_object_path(row.s3_key)
+                        with source.open("rb") as body:
+                            with zf.open(
+                                unique_name(row.original_file_name), "w"
+                            ) as entry:
+                                shutil.copyfileobj(body, entry)
+                    else:
+                        response = client.get_object(
+                            Bucket=bucket_name(), Key=row.s3_key
+                        )
+                        body = response["Body"]
+                        try:
+                            with zf.open(
+                                unique_name(row.original_file_name), "w"
+                            ) as entry:
+                                shutil.copyfileobj(body, entry)
+                        finally:
+                            body.close()
+        archive.seek(0)
+        response = send_file(
+            archive,
+            mimetype="application/zip",
+            as_attachment=True,
+            download_name=f"{archive_stem}.zip",
+        )
+        response.call_on_close(archive.close)
+        return response
+    except Exception:
+        archive.close()
+        raise

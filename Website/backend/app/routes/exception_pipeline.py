@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from flask import Blueprint, jsonify, request
+from werkzeug.utils import secure_filename
 
 from app.extensions import db
 from app.models.exception_pipeline import (
@@ -12,10 +13,12 @@ from app.models.exception_pipeline import (
 from app.models.plaza import Plaza
 from app.services.auth_tokens import deny_viewer_writes, get_current_user
 from app.services.exception_job_s3 import (
+    bucket_name,
     delete_object,
     head_object_size,
     monthly_input_key_prefix,
     presign_monthly_put_upload,
+    s3_client,
 )
 from app.services.exception_pipeline_service import (
     cancel_batch,
@@ -63,6 +66,13 @@ def pipeline_catalog():
     )
 
 
+def _flag(name: str, default: bool = True) -> bool:
+    raw = request.args.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
 @exception_pipeline_bp.get("/period")
 def get_period():
     plaza_identifier = (request.args.get("plaza_identifier") or "").strip()
@@ -77,8 +87,21 @@ def get_period():
         return jsonify({"error": "Invalid year/month"}), 400
     if Plaza.query.filter_by(plaza_identifier=plaza_identifier).first() is None:
         return jsonify({"error": "Plaza not found"}), 404
-    log_ok(f"pipeline period {plaza_identifier} {year}-{month:02d}")
-    return jsonify(period_status(plaza_identifier, year, month))
+    prune_missing = _flag("prune_missing", True)
+    include_scrape_preview = _flag("include_scrape_preview", True)
+    log_ok(
+        f"pipeline period {plaza_identifier} {year}-{month:02d} "
+        f"prune={int(prune_missing)} scrape={int(include_scrape_preview)}"
+    )
+    return jsonify(
+        period_status(
+            plaza_identifier,
+            year,
+            month,
+            prune_missing=prune_missing,
+            include_scrape_preview=include_scrape_preview,
+        )
+    )
 
 
 @exception_pipeline_bp.post("/inputs/presign")
@@ -181,7 +204,54 @@ def complete_monthly_input():
     db.session.add(row)
     db.session.commit()
     log_ok(f"pipeline input complete id={row.id} slot={slot}")
-    return jsonify({"file": row.to_dict(), "period": period_status(plaza_identifier, year, month)})
+    return jsonify(
+        {
+            "file": row.to_dict(),
+            "period": period_status(
+                plaza_identifier,
+                year,
+                month,
+                prune_missing=False,
+                include_scrape_preview=False,
+            ),
+        }
+    )
+
+
+@exception_pipeline_bp.get("/inputs/<int:file_id>/download")
+def download_monthly_input(file_id: int):
+    """Presigned GET URL for a monthly File Upload input (upload, IDR, or auto)."""
+    row = PlazaMonthlyExceptionInput.query.get(file_id)
+    if row is None:
+        return jsonify({"error": "File not found"}), 404
+    s3_key = str(row.s3_key or "").strip()
+    if not s3_key:
+        return jsonify({"error": "File has no storage key"}), 404
+    file_name = (
+        secure_filename(str(row.original_file_name or "").strip()) or f"file_{file_id}"
+    )
+    try:
+        url = s3_client().generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": bucket_name(),
+                "Key": s3_key,
+                "ResponseContentDisposition": f'attachment; filename="{file_name}"',
+            },
+            ExpiresIn=3600,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log_fail(f"pipeline input download presign failed: {exc}")
+        return jsonify({"error": str(exc)}), 500
+    log_ok(f"pipeline input download id={file_id}")
+    return jsonify(
+        {
+            "download_url": url,
+            "file_name": row.original_file_name or file_name,
+            "slot": row.slot,
+            "source": row.source,
+        }
+    )
 
 
 @exception_pipeline_bp.delete("/inputs/<int:file_id>")
@@ -202,13 +272,25 @@ def delete_monthly_input(file_id: int):
         except Exception:  # noqa: BLE001
             pass
     log_ok(f"pipeline input deleted id={file_id}")
-    return jsonify({"ok": True, "period": period_status(plaza_identifier, year, month)})
+    return jsonify(
+        {
+            "ok": True,
+            "period": period_status(
+                plaza_identifier,
+                year,
+                month,
+                prune_missing=False,
+                include_scrape_preview=False,
+            ),
+        }
+    )
 
 
 @exception_pipeline_bp.post("/batches")
 def create_pipeline_batch():
     body = request.get_json(silent=True) or {}
     plaza_identifier = str(body.get("plaza_identifier") or "").strip()
+    display_name = str(body.get("display_name") or "").strip()
     pipeline_plaza_key = str(body.get("pipeline_plaza_key") or "").strip() or None
     codes = body.get("program_codes") or []
     if not isinstance(codes, list):
@@ -219,6 +301,8 @@ def create_pipeline_batch():
         month = int(body.get("month") or 0)
     except (TypeError, ValueError):
         return jsonify({"error": "year and month must be integers"}), 400
+    if len(display_name) > 160:
+        return jsonify({"error": "Run name must be 160 characters or fewer."}), 400
     continue_on_failure = bool(body.get("continue_on_failure", True))
     run_analytics = bool(body.get("run_analytics", True))
     user = get_current_user()
@@ -228,6 +312,7 @@ def create_pipeline_batch():
             year=year,
             month=month,
             program_codes=[str(c).strip() for c in codes if str(c).strip()],
+            display_name=display_name or None,
             pipeline_plaza_key=pipeline_plaza_key,
             continue_on_failure=continue_on_failure,
             run_analytics=run_analytics,

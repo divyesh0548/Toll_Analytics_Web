@@ -69,9 +69,6 @@ def ensure_siteadmin_user() -> User | None:
 
 def bootstrap_siteadmin_on_startup(app) -> None:
     """Create/normalize siteadmin, then start email worker for other users only."""
-    if app.debug and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
-        return
-
     with app.app_context():
         try:
             ensure_siteadmin_user()

@@ -48,6 +48,7 @@ def create_app(config_name: str | None = None) -> Flask:
         spvs_bp,
     )
     from app.routes.exception_pipeline import exception_pipeline_bp
+    from app.routes.idr_integration import idr_integration_bp
     from app.routes.mapping_config import mapping_config_bp
     from app.routes.plaza_reference_files import plaza_reference_files_bp
 
@@ -58,6 +59,7 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(analytics_bp, url_prefix="/api/analytics")
     app.register_blueprint(exception_jobs_bp, url_prefix="/api/exception-jobs")
     app.register_blueprint(exception_pipeline_bp, url_prefix="/api/exception-pipeline")
+    app.register_blueprint(idr_integration_bp, url_prefix="/api/idr")
     app.register_blueprint(mapping_config_bp, url_prefix="/api/mapping-config")
     app.register_blueprint(
         plaza_reference_files_bp, url_prefix="/api/plaza-reference-files"

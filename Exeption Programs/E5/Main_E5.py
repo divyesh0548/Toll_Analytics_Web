@@ -5,7 +5,7 @@ E5 — Invalid lookup query (IHMCL class check for 2-axle and above).
 2) Split by Charged Vehicle Class into two sheets:
      - "Upto Lcv"          → VC20, VC4, VC5, VC9 only (no IHMCL scrape)
      - "2-axel and above"  → all other charged classes
-3) Scrape unique VRNs from "2-axel and above" on IHMCL
+3) Reuse recent IHMCL cache/upload data; scrape only missing VRNs
 4) Compare Correct Vehicle Class to IHMCL Mapper Vehicle Class by
    tc_class_index_map index (not free text)
 5) Add column Matched = "yes" when indexes match (all rows kept)
@@ -73,7 +73,10 @@ from common.plaza_rates_loader import PLAZA_RATES, Plaza_Rates_Apr26_onwards  # 
 # ---------------------------------------------------------------------------
 INPUT_FILE = BASE_DIR / "invalid_table-aug-bassi.csv"  # change to your invalid Excel/CSV
 ENTITY_NAME = "bassi"  # plaza_rates key for single-journey rates
+RATES_FILE = ""
+UPLOADED_RATE_BOOK: dict | None = None
 PLAZA_IDENTIFIER = "94ecdec1-550c-4b4c-a94d-1df3b5fb4ac6"
+PLAZA_NAME = ""
 EXCEPTION_TYPE_ID = 5
 UPDATE_DB = True  # False = write Excel only, skip audit_exception_metrics
 DB_DRY_RUN = False
@@ -100,16 +103,20 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def apply_website_env_overrides() -> None:
     """Apply E5_* / scrape env from Website job runner."""
-    global INPUT_FILE, ENTITY_NAME, PLAZA_IDENTIFIER, UPDATE_DB, DB_DRY_RUN
+    global INPUT_FILE, ENTITY_NAME, PLAZA_IDENTIFIER, PLAZA_NAME, UPDATE_DB, DB_DRY_RUN
     global UPLOAD_OUTPUT_TO_S3, USE_SELENIUM, USE_SELENIUM_GRID, SKIP_SCRAPE
-    global IHMCL_INPUT_FILE, MERGED_OUTPUT_HINT
+    global IHMCL_INPUT_FILE, MERGED_OUTPUT_HINT, RATES_FILE
 
     if os.environ.get("E5_INPUT_FILE", "").strip():
         INPUT_FILE = Path(os.environ["E5_INPUT_FILE"].strip())
     if os.environ.get("E5_ENTITY_NAME", "").strip():
         ENTITY_NAME = os.environ["E5_ENTITY_NAME"].strip()
+    if os.environ.get("E5_RATES_FILE", "").strip():
+        RATES_FILE = os.environ["E5_RATES_FILE"].strip()
     if os.environ.get("E5_PLAZA_IDENTIFIER", "").strip():
         PLAZA_IDENTIFIER = os.environ["E5_PLAZA_IDENTIFIER"].strip()
+    if os.environ.get("E5_PLAZA_NAME", "").strip():
+        PLAZA_NAME = os.environ["E5_PLAZA_NAME"].strip()
     if "E5_METRICS_DB_UPDATE" in os.environ:
         UPDATE_DB = _env_flag("E5_METRICS_DB_UPDATE", UPDATE_DB)
     if "E5_UPLOAD_OUTPUT_TO_S3" in os.environ:
@@ -118,7 +125,7 @@ def apply_website_env_overrides() -> None:
         DB_DRY_RUN = _env_flag("E5_DB_DRY_RUN", DB_DRY_RUN)
     if os.environ.get("E5_IHMCL_INPUT_FILE", "").strip():
         IHMCL_INPUT_FILE = os.environ["E5_IHMCL_INPUT_FILE"].strip()
-        SKIP_SCRAPE = False  # use uploaded scrape file instead of live scrape
+        SKIP_SCRAPE = False  # uploaded data seeds lookup; missing VRNs may be scraped
     if "E5_SKIP_SCRAPE" in os.environ and not IHMCL_INPUT_FILE:
         SKIP_SCRAPE = _env_flag("E5_SKIP_SCRAPE", SKIP_SCRAPE)
     if os.environ.get("E5_OUTPUT_DIR", "").strip():
@@ -210,24 +217,73 @@ def parse_rate_cutover_date(config: dict) -> date:
 
 
 def select_plaza_rates_book(txn_d: date, cutover: date) -> dict:
+    if UPLOADED_RATE_BOOK is not None:
+        return UPLOADED_RATE_BOOK
     if txn_d < cutover:
-        return PLAZA_RATES
-    return Plaza_Rates_Apr26_onwards
+        book = PLAZA_RATES
+    else:
+        book = Plaza_Rates_Apr26_onwards
+    return book.get(ENTITY_NAME) or book.get(ENTITY_NAME.lower())
 
 
-def lookup_single_rate(entity_name: str, rates_book: dict, class_index: int) -> float:
-    key = str(entity_name or "").strip()
-    plaza = rates_book.get(key) or rates_book.get(key.lower())
-    if plaza is None:
-        raise RuntimeError(f"Entity {entity_name!r} not found in plaza rates")
-    single = plaza.get("single") if isinstance(plaza, dict) else None
+def lookup_single_rate(rates_book: dict | None, class_index: int) -> float:
+    single = rates_book.get("single") if isinstance(rates_book, dict) else None
     if not isinstance(single, dict):
-        raise RuntimeError(f"No 'single' rates for entity {entity_name!r}")
+        source = f"uploaded rates workbook {RATES_FILE!r}" if RATES_FILE else f"entity {ENTITY_NAME!r}"
+        raise RuntimeError(f"No 'single' rates for {source}")
     if class_index not in single:
-        raise RuntimeError(
-            f"No single rate for class index {class_index} on entity {entity_name!r}"
-        )
+        raise RuntimeError(f"No single rate for class index {class_index}")
     return float(single[class_index])
+
+
+def load_uploaded_rate_book(path: str) -> dict:
+    """Load class-indexed single rates from the selected Rates workbook."""
+    rates_path = Path(path).expanduser().resolve()
+    if not rates_path.is_file():
+        raise FileNotFoundError(f"Rates workbook not found: {rates_path}")
+
+    valid_invalid_dir = (
+        Path(__file__).resolve().parents[1]
+        / "Exemptio query E1-2-3-13-14"
+        / "Scripts"
+        / "valid_invalid_lookup"
+    )
+    if str(valid_invalid_dir) not in sys.path:
+        sys.path.insert(0, str(valid_invalid_dir))
+    from Valid_Invalid_Full_Process import load_rates_from_file
+    from valid_invalid_config import UPDATED_JOURNEY_TYPE_SINGLE
+
+    melted = load_rates_from_file(rates_path)
+    single_rates = melted[melted["Attribute"] == UPDATED_JOURNEY_TYPE_SINGLE]
+    class_to_index = {
+        "car": 1,
+        "lcv": 2,
+        "trk2axle": 3,
+        "truck2axle": 3,
+        "bus": 3,
+        "truck3axle": 4,
+        "mav": 5,
+        "truck4axle": 5,
+        "truck5axle": 5,
+        "truck6axle": 5,
+        "osv": 6,
+        "truck7axle": 6,
+        "oversizedvehicle": 6,
+    }
+    rates: dict[int, float] = {}
+    for _, row in single_rates.iterrows():
+        tc_class = re.sub(r"[^a-z0-9]", "", str(row["TC Class"]).casefold())
+        index = class_to_index.get(tc_class)
+        if index is not None:
+            rates.setdefault(index, float(row["value"]))
+
+    missing = sorted(set(range(1, 7)) - set(rates))
+    if missing:
+        raise ValueError(
+            "Rates workbook is missing single rates for E05 class index(es): "
+            + ", ".join(map(str, missing))
+        )
+    return {"single": rates}
 
 
 def add_exception_values(
@@ -237,7 +293,6 @@ def add_exception_values(
     correct_col: str,
     date_col: str | None,
     index_lookup: dict[str, int],
-    entity_name: str,
     cutover: date,
     sheet_label: str,
     ) -> pd.DataFrame:
@@ -292,9 +347,7 @@ def add_exception_values(
             else cutover
         )
         book = select_plaza_rates_book(txn_d, cutover)
-        gap = lookup_single_rate(entity_name, book, correct_idx) - lookup_single_rate(
-            entity_name, book, npci_idx
-        )
+        gap = lookup_single_rate(book, correct_idx) - lookup_single_rate(book, npci_idx)
         values.append(gap)
 
     if unknown:
@@ -393,6 +446,75 @@ def unique_vehicle_frame(df: pd.DataFrame, vehicle_col: str) -> pd.DataFrame:
         .reset_index(drop=True)
     )
     return work
+
+
+def load_ihmcl_file(path: Path) -> pd.DataFrame:
+    scraped = load_input(path)
+    try:
+        resolve_column(
+            scraped,
+            "Vehicle Number",
+            ["Vehicle Number", "Veh Reg No.", "Licence Plate No", *VEHICLE_COLUMN_ALIASES],
+        )
+        resolve_column(
+            scraped,
+            "Mapper Vehicle Class",
+            [
+                "Mapper Vehicle Class",
+                "IHMCL Mapper Vehicle Class",
+                "Mapper Class",
+                "Mapper VC",
+            ],
+        )
+    except KeyError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return scraped
+
+
+def load_ihmcl_cache(cache_dir: Path) -> pd.DataFrame:
+    if not cache_dir.is_dir():
+        return pd.DataFrame()
+    files = sorted(
+        path
+        for path in cache_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in {".csv", ".xlsx", ".xls"}
+    )
+    frames = [load_ihmcl_file(path) for path in files]
+    if not frames:
+        return pd.DataFrame()
+    cached = pd.concat(frames, ignore_index=True, sort=False)
+    scrape_vehicle_col = resolve_column(
+        cached,
+        "Vehicle Number",
+        ["Vehicle Number", "Veh Reg No.", "Licence Plate No", *VEHICLE_COLUMN_ALIASES],
+    )
+    cached["_cache_vehicle_key"] = cached[scrape_vehicle_col].map(normalize_key)
+    cached = cached.loc[cached["_cache_vehicle_key"].ne("")]
+    return cached.drop(columns=["_cache_vehicle_key"]).reset_index(drop=True)
+
+
+def combine_ihmcl_frames(*frames: pd.DataFrame) -> pd.DataFrame:
+    non_empty = [frame for frame in frames if frame is not None and not frame.empty]
+    if not non_empty:
+        return pd.DataFrame()
+    return pd.concat(non_empty, ignore_index=True, sort=False)
+
+
+def missing_ihmcl_vehicles(
+    requested: pd.DataFrame,
+    vehicle_col: str,
+    available: pd.DataFrame,
+) -> pd.DataFrame:
+    if available is None or available.empty:
+        return requested.copy()
+    available_vehicle_col = resolve_column(
+        available,
+        "Vehicle Number",
+        ["Vehicle Number", "Veh Reg No.", "Licence Plate No", *VEHICLE_COLUMN_ALIASES],
+    )
+    known = set(available[available_vehicle_col].map(normalize_key))
+    requested_keys = requested[vehicle_col].map(normalize_key)
+    return requested.loc[~requested_keys.isin(known)].reset_index(drop=True)
 
 
 def class_index_for(value, index_lookup: dict[str, int]) -> int | None:
@@ -674,7 +796,14 @@ def save_workbook(
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = output_dir / (file_name or f"invalid_lookup_{stamp}.xlsx")
+    safe_plaza_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", PLAZA_NAME).strip(" ._")
+    if not safe_plaza_name:
+        safe_plaza_name = re.sub(
+            r"[^A-Za-z0-9._-]+", "_", str(PLAZA_IDENTIFIER or "plaza")
+        ).strip("._") or "plaza"
+    path = output_dir / (
+        file_name or f"{safe_plaza_name}_invalid_lookup_{stamp}.xlsx"
+    )
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         upto_df.to_excel(writer, sheet_name=SHEET_UPTO_LCV, index=False)
         above_df.to_excel(writer, sheet_name=SHEET_TWO_AXLE, index=False)
@@ -718,11 +847,14 @@ def resolve_plaza_id(config: dict) -> str:
 
 
 def main() -> int:
+    global UPLOADED_RATE_BOOK
     apply_website_env_overrides()
     print("=" * 60)
     print("E5 — Invalid lookup query")
     print(f"INPUT_FILE = {INPUT_FILE}")
-    print(f"ENTITY_NAME = {ENTITY_NAME!r}")
+    print(f"RATES_FILE = {RATES_FILE!r}")
+    if not RATES_FILE:
+        print(f"ENTITY_NAME = {ENTITY_NAME!r} (manual server-table mode)")
     print(f"USE_SELENIUM = {USE_SELENIUM}")
     print(f"USE_SELENIUM_GRID = {USE_SELENIUM_GRID}")
     print(f"SKIP_SCRAPE = {SKIP_SCRAPE}")
@@ -732,6 +864,9 @@ def main() -> int:
     config = load_config()
     index_lookup = build_tc_class_index_lookup(config.get("tc_class_index_map") or {})
     cutover = parse_rate_cutover_date(config)
+    UPLOADED_RATE_BOOK = load_uploaded_rate_book(RATES_FILE) if RATES_FILE else None
+    if UPLOADED_RATE_BOOK is None and not ENTITY_NAME:
+        raise RuntimeError("Choose a Rates workbook before running E05.")
 
     try:
         df = load_input(Path(INPUT_FILE))
@@ -767,6 +902,19 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ihmcl_path = Path(str(IHMCL_INPUT_FILE).strip()) if str(IHMCL_INPUT_FILE).strip() else None
+    cache_dir = Path(os.environ["E5_IHMCL_CACHE_DIR"]) if os.environ.get(
+        "E5_IHMCL_CACHE_DIR", ""
+    ).strip() else None
+    cached_scraped = (
+        load_ihmcl_cache(cache_dir)
+        if cache_dir is not None
+        else pd.DataFrame()
+    )
+    uploaded_scraped = pd.DataFrame()
+    if ihmcl_path is not None:
+        if not ihmcl_path.is_file():
+            raise RuntimeError(f"IHMCL input file not found: {ihmcl_path}")
+        uploaded_scraped = load_ihmcl_file(ihmcl_path)
 
     if SKIP_SCRAPE and not ihmcl_path:
         print("SKIP_SCRAPE=True — writing split sheets without IHMCL.")
@@ -776,29 +924,74 @@ def main() -> int:
         print("No rows on 2-axel sheet — nothing to scrape.")
         above_df = above_df.copy()
         above_df["Matched"] = ""
-    elif ihmcl_path is not None:
-        if not ihmcl_path.is_file():
-            raise RuntimeError(f"IHMCL input file not found: {ihmcl_path}")
-        print(f"Using uploaded IHMCL file (no live scrape): {ihmcl_path}")
-        scraped = load_input(ihmcl_path)
-        try:
-            # Ensure expected scrape columns exist (extra columns OK).
-            resolve_column(
-                scraped,
+    else:
+        unique_df = unique_vehicle_frame(above_df, vehicle_col)
+        available_scraped = combine_ihmcl_frames(cached_scraped, uploaded_scraped)
+        missing_df = missing_ihmcl_vehicles(
+            unique_df,
+            vehicle_col,
+            available_scraped,
+        )
+        print(
+            f"2-axel sheet rows: {len(above_df):,} | "
+            f"unique VRNs: {len(unique_df):,} | "
+            f"available from IHMCL cache/upload: "
+            f"{len(unique_df) - len(missing_df):,} | "
+            f"missing VRNs to scrape: {len(missing_df):,}",
+            flush=True,
+        )
+        scrape_mode = resolve_scrape_mode(env_key="E5_SCRAPE_MODE", default="live")
+        print(f"E5 scrape mode: {scrape_mode}", flush=True)
+        fresh_scraped = pd.DataFrame()
+        if not missing_df.empty and scrape_mode == "export":
+            export_path = write_vehicles_export(
+                missing_df,
+                output_dir=out_dir,
+                program="E05",
+                vehicle_column=vehicle_col,
+            )
+            return announce_scrape_export_and_exit(export_path)
+        if not missing_df.empty and not SKIP_SCRAPE:
+            scrape_cfg = load_scrape_config()
+            fresh_scraped = scrape_vehicles(missing_df, vehicle_col, scrape_cfg)
+            if fresh_scraped is None:
+                fresh_scraped = pd.DataFrame()
+            print(f"Newly scraped rows: {len(fresh_scraped):,}")
+
+        # Only new IHMCL rows are written as cache deltas. The worker stores
+        # these in shared S3 and makes them available to future standalone and
+        # pipeline E05 jobs.
+        prior_keys: set[str] = set()
+        if not cached_scraped.empty:
+            cached_vehicle_col = resolve_column(
+                cached_scraped,
                 "Vehicle Number",
                 ["Vehicle Number", "Veh Reg No.", "Licence Plate No", *VEHICLE_COLUMN_ALIASES],
             )
-            resolve_column(
-                scraped,
-                "Mapper Vehicle Class",
-                [
-                    "Mapper Vehicle Class",
-                    "IHMCL Mapper Vehicle Class",
-                    "Mapper Class",
-                ],
+            prior_keys = set(cached_scraped[cached_vehicle_col].map(normalize_key))
+        cache_delta = combine_ihmcl_frames(uploaded_scraped, fresh_scraped)
+        if not cache_delta.empty:
+            delta_vehicle_col = resolve_column(
+                cache_delta,
+                "Vehicle Number",
+                ["Vehicle Number", "Veh Reg No.", "Licence Plate No", *VEHICLE_COLUMN_ALIASES],
             )
-        except KeyError as exc:
-            raise RuntimeError(str(exc)) from exc
+            cache_delta["_cache_vehicle_key"] = cache_delta[delta_vehicle_col].map(normalize_key)
+            cache_delta = cache_delta.loc[
+                cache_delta["_cache_vehicle_key"].ne("")
+                & ~cache_delta["_cache_vehicle_key"].isin(prior_keys)
+            ]
+            cache_delta = cache_delta.drop_duplicates(
+                subset=["_cache_vehicle_key"],
+                keep="last",
+            ).drop(columns=["_cache_vehicle_key"])
+        if not cache_delta.empty:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            scrape_path = out_dir / f"invalid_lookup_ihmcl_{stamp}.xlsx"
+            cache_delta.to_excel(scrape_path, index=False)
+            print(f"New IHMCL cache rows saved: {scrape_path}")
+
+        scraped = combine_ihmcl_frames(cached_scraped, uploaded_scraped, fresh_scraped)
         above_df = mark_matches(
             above_df,
             scraped,
@@ -806,46 +999,6 @@ def main() -> int:
             correct_col,
             index_lookup,
         )
-    else:
-        unique_df = unique_vehicle_frame(above_df, vehicle_col)
-        print(
-            f"2-axel sheet rows: {len(above_df):,} | "
-            f"unique VRNs to scrape: {len(unique_df):,}",
-            flush=True,
-        )
-        if unique_df.empty:
-            above_df = above_df.copy()
-            above_df["Matched"] = ""
-        else:
-            scrape_mode = resolve_scrape_mode(env_key="E5_SCRAPE_MODE", default="live")
-            print(f"E5 scrape mode: {scrape_mode}", flush=True)
-            if scrape_mode == "export":
-                export_path = write_vehicles_export(
-                    unique_df,
-                    output_dir=out_dir,
-                    program="E05",
-                    vehicle_column=vehicle_col,
-                )
-                return announce_scrape_export_and_exit(export_path)
-
-            scrape_cfg = load_scrape_config()
-            scraped = scrape_vehicles(unique_df, vehicle_col, scrape_cfg)
-            if scraped is None:
-                scraped = pd.DataFrame()
-            print(f"Scraped rows: {len(scraped):,}")
-
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            scrape_path = out_dir / f"invalid_lookup_ihmcl_{stamp}.xlsx"
-            scraped.to_excel(scrape_path, index=False)
-            print(f"IHMCL scrape saved: {scrape_path}")
-
-            above_df = mark_matches(
-                above_df,
-                scraped,
-                vehicle_col,
-                correct_col,
-                index_lookup,
-            )
 
     upto_df = add_exception_values(
         upto_df,
@@ -853,7 +1006,6 @@ def main() -> int:
         correct_col=correct_col,
         date_col=date_col,
         index_lookup=index_lookup,
-        entity_name=ENTITY_NAME,
         cutover=cutover,
         sheet_label=SHEET_UPTO_LCV,
     )
@@ -863,7 +1015,6 @@ def main() -> int:
         correct_col=correct_col,
         date_col=date_col,
         index_lookup=index_lookup,
-        entity_name=ENTITY_NAME,
         cutover=cutover,
         sheet_label=SHEET_TWO_AXLE,
     )

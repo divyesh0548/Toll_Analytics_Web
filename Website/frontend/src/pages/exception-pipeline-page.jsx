@@ -8,12 +8,14 @@ import { PageHeader } from '@/components/ui/page-header'
 import { SearchableSelect } from '@/components/ui/searchable-select'
 import { MappingConfigDialog } from '@/components/mapping-config-dialog'
 import { PlazaReferenceFilesDialog } from '@/components/plaza-reference-files-dialog'
+import { IdrFetchDialog } from '@/components/idr-fetch-dialog'
 import { LocalOutputDownloads } from '@/components/local-output-downloads'
 import { useAuth } from '@/components/auth-provider'
 import { useToast } from '@/components/toast-provider'
 import {
   createExceptionPipelineBatch,
   deleteExceptionPipelineInput,
+  downloadExceptionPipelineInput,
   getExceptionPipelineBatch,
   getAnnexureServerDefaults,
   getExceptionPipelineCatalog,
@@ -66,6 +68,7 @@ export function ExceptionPipelinePage() {
   const { canWrite, publishExceptionResults } = useAuth()
   const [configOpen, setConfigOpen] = useState(false)
   const [filesOpen, setFilesOpen] = useState(false)
+  const [idrOpen, setIdrOpen] = useState(false)
   const [referenceStatus, setReferenceStatus] = useState(null)
   const [recommendationVisible, setRecommendationVisible] = useState(true)
   const now = new Date()
@@ -77,10 +80,12 @@ export function ExceptionPipelinePage() {
   const [period, setPeriod] = useState(null)
   const [selectedCodes, setSelectedCodes] = useState([])
   const [runAnalytics, setRunAnalytics] = useState(true)
+  const [runDisplayName, setRunDisplayName] = useState('')
   const [pendingBySlot, setPendingBySlot] = useState({})
   const [pendingRemoveIds, setPendingRemoveIds] = useState(() => new Set())
   const [batch, setBatch] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [starting, setStarting] = useState(false)
   const [periodLoading, setPeriodLoading] = useState(false)
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false)
   const [exemptPromptOpen, setExemptPromptOpen] = useState(false)
@@ -149,11 +154,15 @@ export function ExceptionPipelinePage() {
     setPeriod(null)
     ;(async () => {
       try {
+        // Skip ETC scrape-count work on the first paint — that download/parse
+        // can take many seconds. Load it in the background after the page is usable.
         const [data, batchesRes] = await Promise.all([
           getExceptionPipelinePeriod({
             plazaIdentifier,
             year,
             month,
+            pruneMissing: true,
+            includeScrapePreview: false,
           }),
           listExceptionPipelineBatches({ plazaIdentifier }),
         ])
@@ -166,6 +175,7 @@ export function ExceptionPipelinePage() {
         )
         setBatch(restored)
         if (restored) {
+          setRunDisplayName(restored.display_name || '')
           const stepCodes = (restored.steps || [])
             .map((s) => s.program_code)
             .filter(Boolean)
@@ -204,6 +214,30 @@ export function ExceptionPipelinePage() {
       } finally {
         if (active) setPeriodLoading(false)
       }
+      if (!active) return
+      try {
+        const previewData = await getExceptionPipelinePeriod({
+          plazaIdentifier,
+          year,
+          month,
+          pruneMissing: false,
+          includeScrapePreview: true,
+        })
+        if (!active) return
+        setPeriod((prev) => {
+          if (!prev) return prev
+          if (
+            Number(prev.year) !== Number(year) ||
+            Number(prev.month) !== Number(month) ||
+            prev.plaza_identifier !== plazaIdentifier
+          ) {
+            return prev
+          }
+          return { ...prev, scrape_preview: previewData.scrape_preview || {} }
+        })
+      } catch {
+        /* scrape counts are optional UI text */
+      }
     })()
     return () => {
       active = false
@@ -222,13 +256,18 @@ export function ExceptionPipelinePage() {
             plazaIdentifier,
             year,
             month,
+            pruneMissing: false,
+            includeScrapePreview: false,
           })
-          setPeriod(periodData)
+          setPeriod((prev) => ({
+            ...periodData,
+            scrape_preview: prev?.scrape_preview || periodData.scrape_preview || {},
+          }))
         }
       } catch {
         /* ignore poll errors */
       }
-    }, 4000)
+    }, 1500)
     return () => clearInterval(timer)
   }, [
     batch?.batch_uuid,
@@ -239,10 +278,44 @@ export function ExceptionPipelinePage() {
     month,
   ])
 
-  async function refreshPeriod() {
+  async function refreshPeriod({ includeScrapePreview = false } = {}) {
     if (!plazaIdentifier) return
-    const data = await getExceptionPipelinePeriod({ plazaIdentifier, year, month })
-    setPeriod(data)
+    const data = await getExceptionPipelinePeriod({
+      plazaIdentifier,
+      year,
+      month,
+      pruneMissing: false,
+      includeScrapePreview,
+    })
+    setPeriod((prev) => ({
+      ...data,
+      scrape_preview: includeScrapePreview
+        ? data.scrape_preview || {}
+        : prev?.scrape_preview || data.scrape_preview || {},
+    }))
+    if (!includeScrapePreview) {
+      getExceptionPipelinePeriod({
+        plazaIdentifier,
+        year,
+        month,
+        pruneMissing: false,
+        includeScrapePreview: true,
+      })
+        .then((previewData) => {
+          setPeriod((prev) => {
+            if (!prev) return prev
+            if (
+              Number(prev.year) !== Number(year) ||
+              Number(prev.month) !== Number(month) ||
+              prev.plaza_identifier !== plazaIdentifier
+            ) {
+              return prev
+            }
+            return { ...prev, scrape_preview: previewData.scrape_preview || {} }
+          })
+        })
+        .catch(() => {})
+    }
     return data
   }
 
@@ -294,6 +367,20 @@ export function ExceptionPipelinePage() {
       next.delete(fileId)
       return next
     })
+  }
+
+  async function handleDownloadUploaded(fileId) {
+    setError('')
+    try {
+      const data = await downloadExceptionPipelineInput(fileId)
+      if (data?.download_url) {
+        window.open(data.download_url, '_blank', 'noopener,noreferrer')
+      } else {
+        setError('Download URL missing')
+      }
+    } catch (err) {
+      setError(err.message || 'Download failed')
+    }
   }
 
   async function handleSaveChanges() {
@@ -436,6 +523,7 @@ export function ExceptionPipelinePage() {
       : ''
   const canStart =
     Boolean(plazaIdentifier) &&
+    Boolean(runDisplayName.trim()) &&
     !periodLoading &&
     !hasUnsavedChanges &&
     !referenceBlockMessage &&
@@ -463,12 +551,68 @@ export function ExceptionPipelinePage() {
   const interruptedBatch = String(batch?.status || '') === 'interrupted'
   const batchActive = batchIsActive(batch)
 
-  async function startWithCodes(codes) {
-    setBusy(true)
+  const selectableProgramCodes = programs.flatMap((program) => {
+    if (program.code === E15_CODE) return []
+    return program.enabled ? [program.code] : []
+  })
+  const e15Program = programs.find((program) => program.code === E15_CODE)
+  if (
+    e15Program &&
+    e15CanBeChosen(e15Program) &&
+    (hasExemptFinal || selectableProgramCodes.includes(FULL_EXEMPT_CODE))
+  ) {
+    selectableProgramCodes.push(E15_CODE)
+  }
+  const allQueriesSelected =
+    selectableProgramCodes.length > 0 &&
+    selectableProgramCodes.every((code) => selectedCodes.includes(code))
+
+  function toggleAllQueries() {
+    setSelectedCodes(allQueriesSelected ? [] : selectableProgramCodes)
     setError('')
+  }
+
+  function stepStatusText(step) {
+    const progress = String(step?.progress_message || '').trim()
+    const status = String(step?.status || '')
+    if (['queued', 'starting'].includes(status)) {
+      return /download/i.test(progress) ? progress : 'Downloading input files…'
+    }
+    if (status === 'running' && /download/i.test(progress)) return progress
+    return status
+  }
+
+  async function startWithCodes(codes) {
+    if (!runDisplayName.trim()) {
+      setError('Enter a name for this run.')
+      return
+    }
+    setBusy(true)
+    setStarting(true)
+    setError('')
+    setBatch({
+      batch_uuid: '',
+      display_name: runDisplayName.trim(),
+      status: 'starting',
+      progress_message: 'Starting process… Downloading input files…',
+      steps: codes.map((code) => ({
+        program_code: code,
+        status: 'queued',
+        progress_message: 'Downloading input files…',
+      })),
+      analytics:
+        runAnalytics && analyticsReady
+          ? {
+              label: period?.analytics_label || 'Plaza analytics (VRN / ETC)',
+              status: 'queued',
+              progress_message: 'Downloading input files…',
+            }
+          : null,
+    })
     try {
       const created = await createExceptionPipelineBatch({
         plaza_identifier: plazaIdentifier,
+        display_name: runDisplayName.trim(),
         year,
         month,
         program_codes: codes,
@@ -488,9 +632,11 @@ export function ExceptionPipelinePage() {
           : 'Processing started.',
       )
     } catch (err) {
+      setBatch(null)
       setError(err.message || 'Could not start processing')
     } finally {
       setBusy(false)
+      setStarting(false)
     }
   }
 
@@ -603,6 +749,14 @@ export function ExceptionPipelinePage() {
               <Button type="button" variant="outline" onClick={() => setFilesOpen(true)}>
                 Configure rates and other files
               </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!plazaIdentifier}
+                onClick={() => setIdrOpen(true)}
+              >
+                Fetch from IDR
+              </Button>
             </div>
           ) : null
         }
@@ -616,6 +770,40 @@ export function ExceptionPipelinePage() {
             plazas={plazas}
             initialPlazaIdentifier={plazaIdentifier}
           />
+          {idrOpen ? (
+            <IdrFetchDialog
+              open={idrOpen}
+              onClose={() => setIdrOpen(false)}
+              plazaIdentifier={plazaIdentifier}
+              plazaLabel={
+                (Array.isArray(plazas) ? plazas : []).find(
+                  (p) => p.plaza_identifier === plazaIdentifier,
+                )?.plaza_name || plazaIdentifier
+              }
+              year={year}
+              month={month}
+              uploadSlots={uploadSlots}
+              onImported={(result) => {
+                if (result?.period) setPeriod(result.period)
+                const count = (result?.imported || []).length
+                const skipped = (result?.skipped || []).length
+                const messages = []
+                if (count) {
+                  messages.push(
+                    count === 1
+                      ? 'Imported 1 file from IDR'
+                      : `Imported ${count} files from IDR`,
+                  )
+                }
+                if (skipped) {
+                  messages.push(`skipped ${skipped} already imported`)
+                }
+                showToast(
+                  messages.join('; ') || 'No new files imported',
+                )
+              }}
+            />
+          ) : null}
         </>
       ) : null}
 
@@ -658,7 +846,10 @@ export function ExceptionPipelinePage() {
                 label: p.plaza_name || p.plaza_identifier,
               }))}
               value={plazaIdentifier}
-              onChange={(value) => setPlazaIdentifier(value)}
+              onChange={(value) => {
+                setPlazaIdentifier(value)
+                setRunDisplayName('')
+              }}
               placeholder="Select plaza…"
               searchPlaceholder="Search plaza…"
             />
@@ -668,7 +859,10 @@ export function ExceptionPipelinePage() {
             <SearchableSelect
               options={years.map((y) => ({ value: String(y), label: String(y) }))}
               value={String(year)}
-              onChange={(value) => setYear(Number(value))}
+              onChange={(value) => {
+                setYear(Number(value))
+                setRunDisplayName('')
+              }}
               placeholder="Year"
               searchPlaceholder="Search year…"
             />
@@ -681,7 +875,10 @@ export function ExceptionPipelinePage() {
                 label: m.label,
               }))}
               value={String(month)}
-              onChange={(value) => setMonth(Number(value))}
+              onChange={(value) => {
+                setMonth(Number(value))
+                setRunDisplayName('')
+              }}
               placeholder="Month"
               searchPlaceholder="Search month…"
             />
@@ -707,8 +904,9 @@ export function ExceptionPipelinePage() {
           <CardTitle>Shared input files</CardTitle>
           <CardDescription>
             Each input accepts multiple files. Stage adds and removals, then
-            click Save. Scraped vehicle/permit is optional. To-plaza VRN is
-            separate from this plaza&apos;s VRN.
+            click Save — or use Fetch from IDR to pull files into these slots.
+            Scraped vehicle/permit is optional. To-plaza VRN is separate from
+            this plaza&apos;s VRN.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -789,25 +987,40 @@ export function ExceptionPipelinePage() {
                             {f.original_file_name}
                             {f.source === 'pipeline_output'
                               ? ' (auto)'
-                              : markedRemove
-                                ? ' (will remove on Save)'
-                                : ' (uploaded)'}
+                              : f.source === 'idr'
+                                ? markedRemove
+                                  ? ' (from IDR, will remove on Save)'
+                                  : ' (from IDR)'
+                                : markedRemove
+                                  ? ' (will remove on Save)'
+                                  : ' (uploaded)'}
                           </span>
-                          {f.source !== 'pipeline_output' ? (
+                          <div className="flex flex-wrap items-center gap-1">
                             <Button
                               type="button"
                               size="sm"
                               variant="ghost"
                               disabled={busy}
-                              onClick={() =>
-                                markedRemove
-                                  ? undoRemoveUploaded(f.id)
-                                  : stageRemoveUploaded(f.id)
-                              }
+                              onClick={() => handleDownloadUploaded(f.id)}
                             >
-                              {markedRemove ? 'Undo' : 'Remove'}
+                              Download
                             </Button>
-                          ) : null}
+                            {f.source !== 'pipeline_output' ? (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={busy}
+                                onClick={() =>
+                                  markedRemove
+                                    ? undoRemoveUploaded(f.id)
+                                    : stageRemoveUploaded(f.id)
+                                }
+                              >
+                                {markedRemove ? 'Undo' : 'Remove'}
+                              </Button>
+                            ) : null}
+                          </div>
                         </li>
                       )
                     })}
@@ -856,13 +1069,24 @@ export function ExceptionPipelinePage() {
       </Card>
 
       <Card>
-        <CardHeader>
-          <CardTitle>Checks to run</CardTitle>
-          <CardDescription>
-            Save files first. Each check unlocks when its required files for
-            this month are present. Plaza analytics is optional and selected by
-            default when VRN/ETC are available.
-          </CardDescription>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+          <div className="space-y-1">
+            <CardTitle>Checks to run</CardTitle>
+            <CardDescription>
+              Save files first. Each check unlocks when its required files for
+              this month are present. Plaza analytics is optional and selected by
+              default when VRN/ETC are available.
+            </CardDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy || periodLoading || !selectableProgramCodes.length}
+            onClick={toggleAllQueries}
+          >
+            {allQueriesSelected ? 'Deselect all' : 'Select all'}
+          </Button>
         </CardHeader>
         <CardContent className="space-y-3">
           {periodLoading ? (
@@ -1014,13 +1238,37 @@ export function ExceptionPipelinePage() {
                   {referenceBlockMessage}
                 </p>
               ) : null}
+              <label className="block max-w-xl space-y-1">
+                <span className="block text-small text-muted-foreground">Run name</span>
+                <input
+                  id="pipeline-run-name"
+                  type="text"
+                  required
+                  maxLength={160}
+                  value={runDisplayName}
+                  onChange={(event) => setRunDisplayName(event.target.value)}
+                  disabled={busy || Boolean(batch?.batch_uuid)}
+                  placeholder="Enter a name to identify this run"
+                  className="h-10 w-full rounded-sm border border-input bg-background px-3 text-body"
+                />
+                <span className="block text-small text-muted-foreground">
+                  Child jobs include this name; their UUIDs stay unchanged.
+                </span>
+              </label>
               <div className="flex flex-wrap gap-2">
                 <Button
                   type="button"
                   disabled={busy || !canStart || batchActive || interruptedBatch || periodLoading}
                   onClick={handleStart}
                 >
-                  Start process
+                  {starting ? (
+                    <span className="inline-flex items-center gap-2">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Starting process…
+                    </span>
+                  ) : (
+                    'Start process'
+                  )}
                 </Button>
                 <Button
                   type="button"
@@ -1041,33 +1289,51 @@ export function ExceptionPipelinePage() {
           <CardHeader>
             <CardTitle>Run status</CardTitle>
             <CardDescription>
+              {batch.display_name ? `${batch.display_name} · ` : ''}
               {batch.batch_uuid} · {batch.status}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
-            <p className="text-body">{batch.progress_message}</p>
+            {starting || batch.status === 'starting' ? (
+              <p className="flex items-center gap-2 text-body">
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                Starting process… Downloading input files…
+              </p>
+            ) : (
+              <p className="text-body">{batch.progress_message}</p>
+            )}
             {batch.analytics ? (
               <div className="rounded-sm border border-border/70 bg-muted/30 px-3 py-2 text-small">
-                <span className="font-medium">
-                  {batch.analytics.label || 'Plaza analytics'}:{' '}
-                  {batch.analytics.status}
-                </span>
-                {batch.analytics.error_message
-                  ? ` — ${batch.analytics.error_message}`
-                  : ''}
-                {batch.analytics.progress_message &&
-                batch.analytics.status === 'running' ? (
-                  <p className="mt-1 text-muted-foreground">
-                    {batch.analytics.progress_message}
-                  </p>
-                ) : null}
+                <p className="flex items-center gap-2 font-medium">
+                  {['queued', 'running'].includes(
+                    String(batch.analytics.status || ''),
+                  ) ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : null}
+                  <span>
+                    {batch.analytics.label || 'Plaza analytics'}:{' '}
+                    {stepStatusText(batch.analytics)}
+                    {batch.analytics.error_message
+                      ? ` — ${batch.analytics.error_message}`
+                      : ''}
+                  </span>
+                </p>
               </div>
             ) : null}
-            {(batch.steps || []).map((s) => (
+            {(batch.steps || []).map((s) => {
+              const stepBusy = ['queued', 'running', 'starting'].includes(
+                String(s.status || ''),
+              )
+              return (
               <div key={s.program_code} className="space-y-2 text-small">
-                <p>
-                  {s.program_code}: {s.status}
-                  {s.error_message ? ` — ${s.error_message}` : ''}
+                <p className="flex items-center gap-2">
+                  {stepBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : null}
+                  <span>
+                    {s.program_code}: {stepStatusText(s)}
+                    {s.error_message ? ` — ${s.error_message}` : ''}
+                  </span>
                 </p>
                 {s.status === 'succeeded' &&
                 s.child_job_uuid &&
@@ -1079,7 +1345,8 @@ export function ExceptionPipelinePage() {
                   />
                 ) : null}
               </div>
-            ))}
+              )
+            })}
             {batchActive ? (
               <Button
                 type="button"

@@ -32,6 +32,13 @@ class PlazaMonthlyExceptionInput(db.Model):
     __table_args__ = (
         db.CheckConstraint("month >= 1 AND month <= 12", name="ck_plaza_monthly_exc_inputs_month"),
         db.CheckConstraint("year >= 1990 AND year <= 2100", name="ck_plaza_monthly_exc_inputs_year"),
+        db.UniqueConstraint(
+            "plaza_identifier",
+            "year",
+            "month",
+            "idr_document_id",
+            name="uq_pmei_idr_document",
+        ),
     )
 
     id = db.Column(db.BigInteger, primary_key=True, autoincrement=True)
@@ -52,6 +59,9 @@ class PlazaMonthlyExceptionInput(db.Model):
     content_type = db.Column(db.String(128), nullable=True)
     # upload | pipeline_output
     source = db.Column(db.String(32), nullable=False, default="upload")
+    source_job_uuid = db.Column(db.String(36), nullable=True)
+    source_job_display_name = db.Column(db.String(255), nullable=True)
+    idr_document_id = db.Column(db.BigInteger, nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_utc_now)
     updated_at = db.Column(
         db.DateTime(timezone=True),
@@ -75,6 +85,9 @@ class PlazaMonthlyExceptionInput(db.Model):
             ),
             "content_type": self.content_type,
             "source": self.source,
+            "source_job_uuid": self.source_job_uuid,
+            "source_job_display_name": self.source_job_display_name,
+            "idr_document_id": self.idr_document_id,
             "created_at": _iso_utc(self.created_at),
         }
 
@@ -96,6 +109,7 @@ class ExceptionPipelineBatch(db.Model):
         nullable=False,
         index=True,
     )
+    display_name = db.Column(db.String(255), nullable=True)
     pipeline_plaza_key = db.Column(db.String(100), nullable=True)
     year = db.Column(db.SmallInteger, nullable=False)
     month = db.Column(db.SmallInteger, nullable=False)
@@ -129,6 +143,7 @@ class ExceptionPipelineBatch(db.Model):
             "batch_uuid": self.batch_uuid,
             "plaza_identifier": self.plaza_identifier,
             "plaza_name": self.plaza.plaza_name if self.plaza else None,
+            "display_name": self.display_name,
             "pipeline_plaza_key": self.pipeline_plaza_key,
             "year": self.year,
             "month": self.month,
@@ -152,6 +167,7 @@ class ExceptionPipelineBatch(db.Model):
             if analytics_job is not None:
                 payload["analytics"] = {
                     "job_uuid": analytics_job.job_uuid,
+                    "display_name": analytics_job.display_name,
                     "program_code": analytics_job.program_code,
                     "label": "Plaza analytics (VRN / ETC)",
                     "status": analytics_job.status,
@@ -207,6 +223,7 @@ class ExceptionPipelineBatchStep(db.Model):
     def to_dict(self) -> dict:
         status = self.status
         error_message = self.error_message
+        progress_message = None
         started_at = self.started_at
         finished_at = self.finished_at
         # Mirror live child-job status so UI shows "running" while the worker
@@ -223,6 +240,7 @@ class ExceptionPipelineBatchStep(db.Model):
                     status = child_status
                 if child.error_message and not error_message:
                     error_message = child.error_message
+                progress_message = child.progress_message
                 if child.started_at is not None:
                     started_at = child.started_at
                 if child.finished_at is not None:
@@ -233,6 +251,7 @@ class ExceptionPipelineBatchStep(db.Model):
             "status": status,
             "child_job_uuid": self.child_job_uuid,
             "error_message": error_message,
+            "progress_message": progress_message,
             "started_at": _iso_utc(started_at),
             "finished_at": _iso_utc(finished_at),
         }

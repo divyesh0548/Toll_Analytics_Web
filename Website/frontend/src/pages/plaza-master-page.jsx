@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { RotateCcw, Upload } from 'lucide-react'
+import { RotateCcw, Trash2, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -11,6 +11,7 @@ import { EntityBreadcrumb } from '@/components/entity-breadcrumb'
 import { useToast } from '@/components/toast-provider'
 import {
   createPlaza,
+  deletePlaza,
   getCompany,
   getPlaza,
   getSpv,
@@ -68,6 +69,7 @@ export function PlazaMasterPage() {
   const [form, setForm] = useState(emptyForm)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
   const [uploading, setUploading] = useState(false)
   const calendarFileRef = useRef(null)
@@ -171,6 +173,28 @@ export function PlazaMasterPage() {
       setError(err.message || 'Could not save plaza')
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function handleDelete() {
+    const name = plazaName || form.plaza_name || 'this plaza'
+    if (!window.confirm(
+      `Delete ${name}? This permanently removes its configured uploads, analytical records, exception jobs, stored output files, and plaza-specific program mappings. This cannot be undone.`,
+    )) return
+    setDeleting(true)
+    setError('')
+    try {
+      const result = await deletePlaza(plazaIdentifier)
+      if (result.warnings?.length) {
+        showToast(`Plaza deleted. ${result.warnings.join(' ')}`, 'warning')
+      } else {
+        showToast('Plaza and its data deleted successfully')
+      }
+      navigate(`/companies/spvs/${spvIdentifier}`)
+    } catch (err) {
+      setError(err.message || 'Could not delete plaza')
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -389,7 +413,18 @@ export function PlazaMasterPage() {
 
       <Separator />
 
-      <div className="flex justify-end">
+      <div className="flex flex-wrap justify-between gap-3">
+        {isEdit ? (
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={deleting || saving}
+            onClick={handleDelete}
+          >
+            <Trash2 className="h-4 w-4" />
+            {deleting ? 'Deleting…' : 'Delete plaza and data'}
+          </Button>
+        ) : <span />}
         <Button type="submit" disabled={saving}>
           {saving ? 'Saving…' : isEdit ? 'Save changes' : 'Create'}
         </Button>

@@ -7,6 +7,7 @@ Usage:
     --vrn-folder <dir> \\
     --plaza-identifier <uuid> \\
     [--permit-folder <dir>] \\
+    [--permit-cache-dir <dir>] \\
     [--output-file <path>]
 """
 
@@ -25,6 +26,7 @@ def main() -> int:
     parser.add_argument("--plaza-identifier", required=True)
     parser.add_argument("--entity-name", default="")
     parser.add_argument("--permit-folder", default="")
+    parser.add_argument("--permit-cache-dir", default="")
     parser.add_argument("--output-file", default="")
     parser.add_argument("--update-metrics", default="1")
     parser.add_argument("--upload-output", default="1")
@@ -103,6 +105,16 @@ def main() -> int:
         # Empty folder → E6_main scrapes Parivahan (or export VRNs).
         os.environ["E6_PERMIT_FOLDER"] = ""
         permit_mode = "scrape"
+
+    permit_cache_dir = str(
+        args.permit_cache_dir or os.environ.get("E6_PERMIT_CACHE_DIR") or ""
+    ).strip()
+    if permit_cache_dir:
+        os.environ["E6_PERMIT_CACHE_DIR"] = str(
+            Path(permit_cache_dir).expanduser().resolve()
+        )
+    else:
+        os.environ.pop("E6_PERMIT_CACHE_DIR", None)
 
     scrape_mode = str(args.scrape_mode or "").strip().lower()
     if scrape_mode in {"live", "export"}:

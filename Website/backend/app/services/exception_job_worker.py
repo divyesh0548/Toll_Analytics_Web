@@ -13,13 +13,12 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import dotenv_values
 
 from app.extensions import db
-from app.models.audit_exception import AuditExceptionOutputFile
 from app.models.exception_job import ExceptionJob, ExceptionJobFile
 from app.models.plaza import Plaza
 from app.services.analytics_program_catalog import (
@@ -34,9 +33,17 @@ from app.services.exception_job_cleanup import (
     write_job_retention_stamp,
 )
 from app.services.exception_job_s3 import (
+    IHMCL_SCRAPE_CACHE_RETENTION_DAYS,
+    PERMIT_SCRAPE_CACHE_RETENTION_DAYS,
+    cleanup_expired_ihmcl_scrape_cache,
+    cleanup_expired_permit_scrape_cache,
     delete_keys,
     download_to_path,
+    list_ihmcl_scrape_cache_objects,
+    list_permit_scrape_cache_objects,
     shorten_local_filename,
+    upload_ihmcl_scrape_cache,
+    upload_permit_scrape_cache,
     upload_bytes,
 )
 from app.services.exception_program_catalog import (
@@ -48,6 +55,7 @@ from app.services.exception_program_catalog import (
     E10_PROGRAM,
     E11_PROGRAM,
     E15_PROGRAM,
+    MERGE_ALL_COLUMNS_PROGRAM,
     FULL_EXEMPT_PROGRAM,
     VALID_INVALID_PROGRAM,
     e4_program_root,
@@ -85,6 +93,8 @@ _WORKER_MAX_PARALLEL = 2
 _last_staging_cleanup_at: float = 0.0
 _STAGING_CLEANUP_INTERVAL_SEC = 3600
 _last_job_cleanup_at: float = 0.0
+_last_ihmcl_cache_cleanup_at: float = 0.0
+_last_permit_cache_cleanup_at: float = 0.0
 _JOB_CLEANUP_INTERVAL_SEC = 12 * 3600  # every 12 hours
 
 
@@ -411,6 +421,132 @@ def _publish_arg() -> str:
     return "1" if publish_exception_results_enabled() else "0"
 
 
+def _job_output_upload_arg(job: ExceptionJob) -> str:
+    """Separate jobs upload through job records; pipeline jobs keep existing publishing."""
+    from app.services.exception_pipeline_service import find_batch_step_for_job
+
+    if find_batch_step_for_job(job.job_uuid) is not None:
+        return _publish_arg()
+    return "0"
+
+
+def _publish_separate_job_outputs(job: ExceptionJob, process_dir: Path) -> int:
+    """Upload successful separate-job output files and attach them to the job."""
+    from app.services.exception_pipeline_service import find_batch_step_for_job
+    if find_batch_step_for_job(job.job_uuid) is not None:
+        return 0
+    if (
+        not publish_exception_results_enabled()
+        and job.program_code != MERGE_ALL_COLUMNS_PROGRAM["code"]
+    ):
+        return 0
+
+    from app.services.exception_job_s3 import upload_bytes
+
+    output_dir = process_dir / "output"
+    if not output_dir.is_dir() and not (
+        job.program_code == FULL_EXEMPT_PROGRAM["code"]
+        and process_dir.is_dir()
+    ):
+        return 0
+
+    old_outputs = ExceptionJobFile.query.filter(
+        ExceptionJobFile.job_id == job.id,
+        ExceptionJobFile.slot.in_(("output", "full_exempt_final")),
+    ).all()
+    old_keys: set[str] = set()
+    for old in old_outputs:
+        if old.s3_key:
+            old_keys.add(old.s3_key)
+        db.session.delete(old)
+    if old_keys:
+        try:
+            delete_keys(sorted(old_keys))
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not replace old separate-job output keys")
+    db.session.flush()
+
+    plaza_name = (
+        job.plaza.plaza_name
+        if job.plaza is not None
+        else (job.pipeline_plaza_key or job.plaza_identifier)
+    )
+    uploaded = 0
+    paths: list[Path] = []
+    if output_dir.is_dir():
+        paths.extend(
+            path
+            for path in sorted(output_dir.rglob("*"))
+            if path.is_file() and not path.name.startswith("~$")
+        )
+
+    # Some Full Exempt/annexure scripts place a final workbook outside output/.
+    # Never publish input or intermediate files as output.
+
+    final_path: Path | None = None
+    if job.program_code == FULL_EXEMPT_PROGRAM["code"]:
+        from app.services.exception_pipeline_service import find_full_exempt_final_path
+
+        final_path = find_full_exempt_final_path(
+            process_dir,
+            str(job.process_name or process_dir.name),
+        )
+        if final_path is not None:
+            paths = [path for path in paths if path.resolve() != final_path.resolve()]
+            paths.append(final_path)
+
+    seen_paths: set[str] = set()
+    for path in paths:
+        if not path.is_file() or path.name.startswith("~$"):
+            continue
+        resolved = str(path.resolve())
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        suffix = path.suffix.lower()
+        content_type = (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            if suffix in {".xlsx", ".xlsm"}
+            else "text/csv"
+            if suffix == ".csv"
+            else "application/octet-stream"
+        )
+        stored = upload_bytes(
+            body=path.read_bytes(),
+            plaza_name=str(plaza_name or "unknown"),
+            job_uuid=job.job_uuid,
+            slot="outputs",
+            original_file_name=path.name,
+            content_type=content_type,
+        )
+        db.session.add(
+            ExceptionJobFile(
+                job_id=job.id,
+                slot="output",
+                original_file_name=path.name,
+                s3_key=stored["s3_key"],
+                file_url=stored.get("file_url"),
+                file_size_bytes=stored.get("file_size_bytes") or path.stat().st_size,
+            )
+        )
+        if final_path is not None and resolved == str(final_path.resolve()):
+            db.session.add(
+                ExceptionJobFile(
+                    job_id=job.id,
+                    slot="full_exempt_final",
+                    original_file_name=path.name,
+                    s3_key=stored["s3_key"],
+                    file_url=stored.get("file_url"),
+                    file_size_bytes=(
+                        stored.get("file_size_bytes") or path.stat().st_size
+                    ),
+                )
+            )
+        uploaded += 1
+    db.session.commit()
+    return uploaded
+
+
 def _popen_job(cmd: list[str], *, cwd: str, env: dict[str, str]) -> subprocess.Popen:
     """Start a job child; new session on Linux so we can kill the process group."""
     kwargs: dict = {
@@ -628,6 +764,164 @@ def _maybe_cleanup_expired_jobs() -> None:
         logger.exception("Expired exception job cleanup failed")
 
 
+def _maybe_cleanup_ihmcl_scrape_cache() -> None:
+    global _last_ihmcl_cache_cleanup_at
+    now = time.time()
+    if now - _last_ihmcl_cache_cleanup_at < _JOB_CLEANUP_INTERVAL_SEC:
+        return
+    _last_ihmcl_cache_cleanup_at = now
+    try:
+        removed = cleanup_expired_ihmcl_scrape_cache()
+        cutoff = datetime.now(timezone.utc) - timedelta(
+            days=IHMCL_SCRAPE_CACHE_RETENTION_DAYS
+        )
+        expired_rows = (
+            ExceptionJobFile.query.filter(
+                ExceptionJobFile.slot == "output",
+                ExceptionJobFile.original_file_name.like(
+                    "invalid_lookup_ihmcl_%"
+                ),
+                ExceptionJobFile.created_at < cutoff,
+            )
+            .all()
+        )
+        if expired_rows:
+            delete_keys([row.s3_key for row in expired_rows if row.s3_key])
+            for row in expired_rows:
+                db.session.delete(row)
+            db.session.commit()
+        if removed or expired_rows:
+            logger.info(
+                "IHMCL scrape retention removed %s shared object(s) and "
+                "%s job output(s)",
+                removed,
+                len(expired_rows),
+            )
+    except Exception:  # noqa: BLE001
+        db.session.rollback()
+        logger.exception("IHMCL scrape cache cleanup failed")
+
+
+def _maybe_cleanup_permit_scrape_cache() -> None:
+    global _last_permit_cache_cleanup_at
+    now = time.time()
+    if now - _last_permit_cache_cleanup_at < _JOB_CLEANUP_INTERVAL_SEC:
+        return
+    _last_permit_cache_cleanup_at = now
+
+    removed_objects = 0
+    removed_rows = 0
+    try:
+        removed_objects = cleanup_expired_permit_scrape_cache()
+    except Exception:  # noqa: BLE001
+        logger.exception("Expired permit S3 cache cleanup failed")
+
+    try:
+        programs_root = e6_program_root().parent
+        if str(programs_root) not in sys.path:
+            sys.path.insert(0, str(programs_root))
+        from common.permit_scrape_store import cleanup_expired_permits
+
+        removed_rows = cleanup_expired_permits(
+            retention_days=PERMIT_SCRAPE_CACHE_RETENTION_DAYS
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Expired permit database cache cleanup failed")
+
+    if removed_objects or removed_rows:
+        logger.info(
+            "Permit scrape retention removed %s shared object(s) and %s database row(s)",
+            removed_objects,
+            removed_rows,
+        )
+
+
+def _download_recent_ihmcl_scrape_cache(dest_dir: Path) -> int:
+    """Stage shared cache entries and recent legacy E05 output files locally."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for index, item in enumerate(list_ihmcl_scrape_cache_objects()):
+        key = str(item.get("Key") or "")
+        if not key:
+            continue
+        filename = shorten_local_filename(
+            f"shared_{index:06d}_{Path(key).name}"
+        )
+        download_to_path(key, dest_dir / filename)
+        count += 1
+
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=IHMCL_SCRAPE_CACHE_RETENTION_DAYS
+    )
+    legacy_rows = (
+        ExceptionJobFile.query.filter(
+            ExceptionJobFile.slot == "output",
+            ExceptionJobFile.original_file_name.like("invalid_lookup_ihmcl_%"),
+            ExceptionJobFile.created_at >= cutoff,
+            ~ExceptionJobFile.s3_key.startswith("local:"),
+        )
+        .order_by(ExceptionJobFile.created_at.asc(), ExceptionJobFile.id.asc())
+        .all()
+    )
+    for row in legacy_rows:
+        created_at = row.created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        filename = shorten_local_filename(
+            f"job_{created_at.strftime('%Y%m%d%H%M%S')}_{row.id}_"
+            f"{row.original_file_name}"
+        )
+        download_to_path(row.s3_key, dest_dir / filename)
+        count += 1
+    logger.info("Staged %s recent IHMCL scrape cache file(s)", count)
+    return count
+
+
+def _download_recent_permit_scrape_cache(dest_dir: Path) -> int:
+    """Stage shared permit cache entries for E06."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for index, item in enumerate(list_permit_scrape_cache_objects()):
+        key = str(item.get("Key") or "")
+        if not key:
+            continue
+        filename = shorten_local_filename(
+            f"shared_{index:06d}_{Path(key).name}"
+        )
+        download_to_path(key, dest_dir / filename)
+        count += 1
+    logger.info("Staged %s recent permit scrape cache file(s)", count)
+    return count
+
+
+def _publish_new_ihmcl_scrape_cache(output_dir: Path) -> int:
+    """Persist newly scraped/uploaded IHMCL cache deltas in shared S3."""
+    if not output_dir.is_dir():
+        return 0
+    paths = sorted(output_dir.glob("invalid_lookup_ihmcl_*.xlsx"))
+    for path in paths:
+        stored = upload_ihmcl_scrape_cache(
+            body=path.read_bytes(),
+            original_file_name=path.name,
+        )
+        logger.info("Published IHMCL cache delta to S3: %s", stored["s3_key"])
+    return len(paths)
+
+
+def _publish_new_permit_scrape_cache(cache_dir: Path) -> int:
+    """Persist newly uploaded or scraped permit rows in shared S3."""
+    if not cache_dir.is_dir():
+        return 0
+    paths = sorted(cache_dir.glob("permit_scrape_delta_*.xlsx"))
+    for path in paths:
+        stored = upload_permit_scrape_cache(
+            body=path.read_bytes(),
+            original_file_name=path.name,
+        )
+        logger.info("Published permit cache delta to S3: %s", stored["s3_key"])
+    return len(paths)
+
+
 def _pop_scrape_mode(job: ExceptionJob) -> str:
     """
     Resolve live|export for this run.
@@ -790,6 +1084,14 @@ def start_exception_job_worker(app) -> None:
             _maybe_cleanup_expired_jobs()
         except Exception:  # noqa: BLE001
             logger.exception("Initial expired job cleanup failed")
+        try:
+            _maybe_cleanup_ihmcl_scrape_cache()
+        except Exception:  # noqa: BLE001
+            logger.exception("Initial IHMCL scrape cache cleanup failed")
+        try:
+            _maybe_cleanup_permit_scrape_cache()
+        except Exception:  # noqa: BLE001
+            logger.exception("Initial permit scrape cache cleanup failed")
 
     def _run_job_in_thread(job_id: int) -> None:
         with app.app_context():
@@ -809,6 +1111,8 @@ def start_exception_job_worker(app) -> None:
                     with app.app_context():
                         _maybe_cleanup_staging()
                         _maybe_cleanup_expired_jobs()
+                        _maybe_cleanup_ihmcl_scrape_cache()
+                        _maybe_cleanup_permit_scrape_cache()
                         futures = {f for f in futures if not f.done()}
                         while len(futures) < _WORKER_MAX_PARALLEL:
                             job_id = _claim_next_queued_job_id()
@@ -937,6 +1241,7 @@ def _process_claimed_job(job_id: int) -> None:
         on_analytics_job_finished,
         on_pipeline_child_finished,
         register_full_exempt_final_local,
+        register_invalid_table_from_lookup,
     )
 
     pipeline_mode = apply_pipeline_env_for_job(job)
@@ -967,6 +1272,8 @@ def _process_claimed_job(job_id: int) -> None:
             process_dir, child = _run_e11_job(job)
         elif job.program_code == E15_PROGRAM["code"]:
             process_dir, child = _run_e15_job(job)
+        elif job.program_code == MERGE_ALL_COLUMNS_PROGRAM["code"]:
+            process_dir, child = _run_merge_all_columns_job(job)
         elif job.program_code == ANALYTICS_VRN_ETC_PROGRAM["code"]:
             process_dir, child = _run_analytics_vrn_etc_job(job)
         else:
@@ -987,22 +1294,43 @@ def _process_claimed_job(job_id: int) -> None:
                 )
             job.finished_at = _utc_now()
             db.session.commit()
+            if not pipeline_mode and process_dir is not None:
+                try:
+                    uploaded_outputs = _publish_separate_job_outputs(job, process_dir)
+                    if uploaded_outputs:
+                        job.progress_message = (
+                            "Completed successfully. "
+                            f"{uploaded_outputs} output file(s) stored for this job."
+                        )
+                        db.session.commit()
+                        _safe_rmtree(process_dir)
+                        process_dir = None
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "Separate-job output publishing failed for job %s",
+                        job.job_uuid,
+                    )
             # Save *_final.xlsx to S3 (monthly full_exempt_final) for E15 — pipeline
             # and separate Exempt Query jobs.
             if (
                 job.program_code == FULL_EXEMPT_PROGRAM["code"]
                 and process_dir is not None
+                and pipeline_mode
             ):
                 try:
                     register_full_exempt_final_local(job, process_dir)
                 except Exception:  # noqa: BLE001
                     logger.exception("full_exempt_final S3 register failed")
+            if (
+                job.program_code == VALID_INVALID_PROGRAM["code"]
+                and process_dir is not None
+                and pipeline_mode
+            ):
+                try:
+                    register_invalid_table_from_lookup(job, process_dir)
+                except Exception:  # noqa: BLE001
+                    logger.exception("invalid_table pipeline registration failed")
             _print_job_runtime(job, time.perf_counter() - t0, ok=True)
-            # Delete S3 inputs only after a fully successful run (retry keeps them).
-            # Pipeline children / parallel analytics re-use monthly S3 keys — keep them.
-            # full_exempt_final lives under monthly/ keys (not job.files) so it survives.
-            if not pipeline_mode and not pipeline_analytics:
-                _cleanup_input_files(job)
             try:
                 # Separate jobs: stamp the local folder and delete it, output
                 # included, seven days later. Pipeline inputs are re-downloaded
@@ -1106,7 +1434,7 @@ def _run_full_exempt_job(
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"w_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
-    job.progress_message = "Downloading inputs from S3…"
+    job.progress_message = "Downloading input files…"
     db.session.commit()
 
     portal = exempt_portal_root()
@@ -1130,11 +1458,28 @@ def _run_full_exempt_job(
     if not files:
         raise RuntimeError("No input files on this job.")
 
+    slot_download_labels = {
+        "vrn": "VRN",
+        "etc": "ETC",
+        "pass": "Pass",
+        "concessionaire": "Concessionaire",
+        "scraped": "Scraped",
+        "rates": "Rates",
+        "approved_exemption": "Approved exemption",
+        "to_plaza_vrn": "To-plaza VRN",
+        "full_exempt_final": "Full Exempt final",
+    }
     used_names: set[str] = set()
-    for row in files:
+    total_files = len(files)
+    for index, row in enumerate(files, start=1):
         slot_folder = _SLOT_TO_FOLDER.get(row.slot)
         if not slot_folder:
             raise RuntimeError(f"Unknown input slot: {row.slot}")
+        slot_label = slot_download_labels.get(row.slot) or str(row.slot)
+        job.progress_message = (
+            f"Downloading {slot_label} file ({index}/{total_files})…"
+        )
+        db.session.commit()
         base_name = shorten_local_filename(Path(row.original_file_name).name)
         # Avoid two inputs writing the same dest name in one folder.
         if base_name.lower() in used_names:
@@ -1153,11 +1498,15 @@ def _run_full_exempt_job(
                 f"({type(exc).__name__}: {exc})"
             ) from exc
 
-    # Stage S3 rates / approved-exemption when the job did not upload those slots.
-    _stage_full_exempt_annexure_defaults(
-        input_root=input_root,
-        job=job,
-    )
+    # Separate jobs require explicit reference selections. Preserve the existing
+    # pipeline behavior, which stages covering monthly reference files.
+    from app.services.exception_pipeline_service import find_batch_step_for_job
+
+    if find_batch_step_for_job(job.job_uuid) is not None:
+        _stage_full_exempt_annexure_defaults(
+            input_root=input_root,
+            job=job,
+        )
 
     job.progress_message = "Running Full Exempt Pipeline…"
     db.session.commit()
@@ -1168,6 +1517,8 @@ def _run_full_exempt_job(
 
     env = _build_full_exempt_subprocess_env()
     env["FULL_EXEMPT_REFERENCE_FROM_S3"] = "1"
+    if _job_output_upload_arg(job) == "0":
+        env["SEPARATE_EXCEPTION_JOB"] = "1"
     child = _popen_job(
         [
             sys.executable,
@@ -1275,7 +1626,7 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             "--update-metrics",
             _publish_arg(),
             "--upload-output",
-            _publish_arg(),
+            _job_output_upload_arg(job),
         ],
         cwd=str(e4_root),
         env=env,
@@ -1299,48 +1650,6 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             else f"E4 failed with exit code {child.returncode}"
         )
     return process_dir, child
-
-
-def _cleanup_input_files(job: ExceptionJob) -> None:
-    """Delete S3 input objects after success (keep DB rows for history of names).
-
-    Do not delete staging invalid_table objects (is_final_output=False) — they
-    expire via the 7-day staging cleanup.
-
-    Do not delete Full Exempt finals registered as monthly inputs
-    (slot=full_exempt_final) on success — E15 in a later run of this month
-    still needs them. The monthly cleanup removes that S3 object after 31 days.
-    """
-    from app.models.exception_pipeline import PlazaMonthlyExceptionInput
-
-    staging_keys = {
-        row.s3_key
-        for row in AuditExceptionOutputFile.query.filter_by(is_final_output=False).all()
-        if row.s3_key
-    }
-    monthly_exempt_keys = {
-        row.s3_key
-        for row in PlazaMonthlyExceptionInput.query.filter_by(
-            slot="full_exempt_final"
-        ).all()
-        if row.s3_key
-    }
-    protected = staging_keys | monthly_exempt_keys
-    keys = [
-        f.s3_key
-        for f in job.files
-        if f.s3_key and f.s3_key not in protected
-    ]
-    if not keys:
-        return
-    try:
-        delete_keys(keys)
-        job.progress_message = (
-            (job.progress_message or "") + "\nInput files removed from S3."
-        ).strip()
-        db.session.commit()
-    except Exception:  # noqa: BLE001
-        logger.exception("Failed to delete S3 inputs for job %s", job.job_uuid)
 
 
 def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
@@ -1389,6 +1698,8 @@ def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | 
     env = _build_full_exempt_subprocess_env()
     # Entity / plaza rates key from shared map (not Scripts plaza_rates).
     env["VALID_INVALID_PLAZA_NAME"] = entity_name
+    if _job_output_upload_arg(job) == "0":
+        env["SEPARATE_EXCEPTION_JOB"] = "1"
     child = _popen_job(
         [
             sys.executable,
@@ -1435,11 +1746,10 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
       2) invalid_table + IHMCL file, or live scrape / export VRNs
     """
     scrape_mode = _pop_scrape_mode(job)
-    entity_name = require_entity_name(job.plaza_identifier)
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"e5_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
-    job.progress_message = f"Downloading E05 inputs (entity={entity_name})…"
+    job.progress_message = "Downloading E05 inputs…"
     db.session.commit()
 
     e5_root = e5_program_root()
@@ -1457,10 +1767,19 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
     process_dir = jobs_root / process_name
     lifecycle_dir = process_dir / "lifecycle"
+    rates_dir = process_dir / "rates"
     ihmcl_dir = process_dir / "ihmcl"
+    ihmcl_cache_dir = process_dir / "ihmcl_cache"
     vil_output_dir = process_dir / "valid_invalid_output"
     e5_output_dir = process_dir / "output"
-    for folder in (lifecycle_dir, ihmcl_dir, vil_output_dir, e5_output_dir):
+    for folder in (
+        lifecycle_dir,
+        rates_dir,
+        ihmcl_dir,
+        ihmcl_cache_dir,
+        vil_output_dir,
+        e5_output_dir,
+    ):
         folder.mkdir(parents=True, exist_ok=True)
 
     lifecycle_paths = _download_slot_files(job, "lifecycle", lifecycle_dir)
@@ -1468,73 +1787,93 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise RuntimeError("No lifecycle / ETC file on this E05 job.")
     lifecycle_dest = lifecycle_paths[0]
 
+    rates_paths = _download_slot_files(job, "rates", rates_dir)
+    if not rates_paths:
+        raise RuntimeError(
+            "No Rates workbook on this E05 job. Select an existing plaza Rates "
+            "file or upload one for this job."
+        )
+    rates_dest = rates_paths[0]
+
     ihmcl_paths = _download_slot_files(job, "ihmcl", ihmcl_dir)
     ihmcl_dest = ihmcl_paths[0] if ihmcl_paths else None
+    _download_recent_ihmcl_scrape_cache(ihmcl_cache_dir)
     if ihmcl_dest is None and scrape_mode not in {"live", "export"}:
         raise RuntimeError(
             "No scraped IHMCL file. Upload one, or Start with live scrape / "
             "download vehicles."
         )
 
-    # --- Step 1: Valid / Invalid Lookup ---
-    job.progress_message = "Running Valid/Invalid Lookup (checkpostmaster + rates)…"
-    db.session.commit()
-
-    vil_runner = script_dir / "run_website_valid_invalid_job.py"
-    if not vil_runner.is_file():
-        raise RuntimeError(f"Valid/Invalid runner missing: {vil_runner}")
-
-    # Full-exempt env for RDS checkpostmaster / header keywords.
-    vil_env = _build_full_exempt_subprocess_env()
-    vil_env["VALID_INVALID_PLAZA_NAME"] = entity_name
-
-    vil_child = _popen_job(
-        [
-            sys.executable,
-            str(vil_runner),
-            "--lifecycle-file",
-            str(lifecycle_dest),
-            "--plaza-identifier",
-            job.plaza_identifier,
-            "--entity-name",
-            entity_name,
-            "--output-dir",
-            str(vil_output_dir),
-            "--upload-staging",
-            "0",
-        ],
-        cwd=str(script_dir),
-        env=vil_env,
-    )
-    _register_active_child(vil_child)
-
-    try:
-        vil_stdout, _ = vil_child.communicate()
-    except Exception:
-        _kill_process_tree(vil_child)
-        raise
-
-    vil_combined = (vil_stdout or "").strip()
-    if vil_combined:
-        job.progress_message = vil_combined[-4000:]
+    invalid_paths = _download_slot_files(job, "invalid_table", vil_output_dir)
+    if invalid_paths:
+        invalid_dest = invalid_paths[0]
+        vil_combined = "Reused pipeline invalid_table.csv from Valid/Invalid Lookup."
+        job.progress_message = vil_combined
         db.session.commit()
-    if vil_child.returncode != 0:
-        raise RuntimeError(
-            _job_failure_message(vil_combined)
-            if vil_combined
-            else f"Valid/Invalid Lookup failed with exit code {vil_child.returncode}"
-        )
+    else:
+        # Standalone E05 and pipeline E05-without-explicit-lookup retain the
+        # original behavior: generate invalid_table from lifecycle automatically.
+        job.progress_message = "Running Valid/Invalid Lookup (checkpostmaster + rates)…"
+        db.session.commit()
 
-    invalid_dest = vil_output_dir / "invalid_table.csv"
-    if not invalid_dest.is_file():
-        raise RuntimeError(
-            f"Valid/Invalid did not produce invalid_table.csv at {invalid_dest}"
-        )
+        vil_runner = script_dir / "run_website_valid_invalid_job.py"
+        if not vil_runner.is_file():
+            raise RuntimeError(f"Valid/Invalid runner missing: {vil_runner}")
 
-    # --- Step 2: Incorrect FASTag (uploaded scrape, live scrape, or export VRNs) ---
+        vil_env = _build_full_exempt_subprocess_env()
+        vil_env["VALID_INVALID_RATES_PATH"] = str(rates_dest)
+        if _job_output_upload_arg(job) == "0":
+            vil_env["SEPARATE_EXCEPTION_JOB"] = "1"
+
+        vil_child = _popen_job(
+            [
+                sys.executable,
+                str(vil_runner),
+                "--lifecycle-file",
+                str(lifecycle_dest),
+                "--plaza-identifier",
+                job.plaza_identifier,
+                "--rates-file",
+                str(rates_dest),
+                "--output-dir",
+                str(vil_output_dir),
+                "--upload-staging",
+                "0",
+            ],
+            cwd=str(script_dir),
+            env=vil_env,
+        )
+        _register_active_child(vil_child)
+
+        try:
+            vil_stdout, _ = vil_child.communicate()
+        except Exception:
+            _kill_process_tree(vil_child)
+            raise
+
+        vil_combined = (vil_stdout or "").strip()
+        if vil_combined:
+            job.progress_message = vil_combined[-4000:]
+            db.session.commit()
+        if vil_child.returncode != 0:
+            raise RuntimeError(
+                _job_failure_message(vil_combined)
+                if vil_combined
+                else f"Valid/Invalid Lookup failed with exit code {vil_child.returncode}"
+            )
+
+        invalid_dest = vil_output_dir / "invalid_table.csv"
+        if not invalid_dest.is_file():
+            raise RuntimeError(
+                f"Valid/Invalid did not produce invalid_table.csv at {invalid_dest}"
+            )
+
+    # --- Step 2: Incorrect FASTag (cache/upload lookup, missing-only scrape, or export) ---
     if ihmcl_dest is not None:
-        job.progress_message = "Running E05 with uploaded IHMCL scrape file…"
-        effective_scrape_mode = "live"  # unused when ihmcl present
+        job.progress_message = (
+            "Running E05 with uploaded/shared IHMCL data; scraping missing vehicles…"
+        )
+        effective_scrape_mode = scrape_mode if scrape_mode in {"live", "export"} else "live"
     elif scrape_mode == "export":
         job.progress_message = "Running E05 — exporting vehicles to scrape…"
         effective_scrape_mode = "export"
@@ -1550,6 +1889,11 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise RuntimeError(f"E5 runner script missing: {e5_runner}")
 
     e5_env = _build_e4_subprocess_env()
+    e5_env["E5_PLAZA_NAME"] = str(
+        job.plaza.plaza_name
+        if job.plaza and job.plaza.plaza_name
+        else (job.pipeline_plaza_key or job.plaza_identifier or "plaza")
+    )
     if ihmcl_dest is None:
         e5_env["E5_SCRAPE_MODE"] = effective_scrape_mode
     logger.info(
@@ -1563,21 +1907,23 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         str(e5_runner),
         "--invalid-table",
         str(invalid_dest),
+        "--rates-file",
+        str(rates_dest),
         "--plaza-identifier",
         job.plaza_identifier,
-        "--entity-name",
-        entity_name,
         "--output-dir",
         str(e5_output_dir),
+        "--ihmcl-cache-dir",
+        str(ihmcl_cache_dir),
         "--update-metrics",
         _publish_arg(),
         "--upload-output",
-        _publish_arg(),
+        _job_output_upload_arg(job),
+        "--scrape-mode",
+        effective_scrape_mode,
     ]
     if ihmcl_dest is not None:
         e5_cmd.extend(["--ihmcl-file", str(ihmcl_dest)])
-    else:
-        e5_cmd.extend(["--scrape-mode", effective_scrape_mode])
 
     child = _popen_job(
         e5_cmd,
@@ -1593,6 +1939,13 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
+    cached_count = _publish_new_ihmcl_scrape_cache(e5_output_dir)
+    if cached_count:
+        logger.info(
+            "Added %s new IHMCL cache delta(s) for E05 job %s",
+            cached_count,
+            job.job_uuid,
+        )
     if combined:
         # Keep a bit of Valid/Invalid context + E5 tail.
         merged = ((vil_combined[-1500:] + "\n---\n" if vil_combined else "") + combined)[
@@ -1639,6 +1992,65 @@ def _download_slot_files(job: ExceptionJob, slot: str, dest_dir: Path) -> list[P
     return paths
 
 
+def _run_merge_all_columns_job(
+    job: ExceptionJob,
+) -> tuple[Path, subprocess.Popen | None]:
+    """Merge one selected VRN/ETC/Pass input group, retaining common columns."""
+    file_slots = ("vrn", "etc", "pass")
+    attached_slots = {
+        row.slot
+        for row in ExceptionJobFile.query.filter_by(job_id=job.id).all()
+        if row.slot in file_slots
+    }
+    if len(attached_slots) != 1:
+        raise RuntimeError("Attach files for exactly one type: VRN, ETC, or Pass.")
+    file_type = next(iter(attached_slots))
+    process_name = f"merge_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
+    job.process_name = process_name
+    job.progress_message = f"Downloading {file_type.upper()} input files…"
+    db.session.commit()
+
+    process_dir = e4_program_root() / "jobs" / process_name
+    input_dir = process_dir / "input" / file_type
+    output_dir = process_dir / "output"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    paths = _download_slot_files(job, file_type, input_dir)
+    if not paths:
+        raise RuntimeError(f"No {file_type.upper()} files were attached to this job.")
+
+    script = e4_program_root().parent / "common" / "merge_all_columns.py"
+    if not script.is_file():
+        raise RuntimeError(f"Merge runner script missing: {script}")
+    safe_job_name = re.sub(r"[^A-Za-z0-9._-]+", "_", job.display_name or "merge").strip("._-") or "merge"
+    output_file = output_dir / f"{safe_job_name}_{file_type}_merged.csv"
+    job.progress_message = f"Merging {len(paths)} {file_type.upper()} file(s)…"
+    db.session.commit()
+    child = _popen_job(
+        [
+            sys.executable,
+            str(script),
+            "--input-type",
+            file_type,
+            "--input-dir",
+            str(input_dir),
+            "--output-file",
+            str(output_file),
+        ],
+        cwd=str(script.parent),
+        env=_build_full_exempt_subprocess_env(),
+    )
+    _register_active_child(child)
+    stdout, _ = child.communicate()
+    if child.returncode != 0:
+        raise RuntimeError(
+            _job_failure_message(stdout)
+            if stdout
+            else f"Merge job failed with exit code {child.returncode}"
+        )
+    return process_dir, child
+
+
 def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     scrape_mode = _pop_scrape_mode(job)
     entity_name = require_entity_name(job.plaza_identifier)
@@ -1661,10 +2073,12 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     etc_dir = process_dir / "etc"
     vrn_dir = process_dir / "vrn"
     permit_dir = process_dir / "permit"
+    permit_cache_dir = process_dir / "permit_cache"
     output_dir = process_dir / "output"
     etc_dir.mkdir(parents=True, exist_ok=True)
     vrn_dir.mkdir(parents=True, exist_ok=True)
     permit_dir.mkdir(parents=True, exist_ok=True)
+    permit_cache_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     etc_paths = _download_slot_files(job, "etc", etc_dir)
@@ -1674,6 +2088,13 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     if not vrn_paths:
         raise RuntimeError("No VRN files on this E06 job.")
     permit_paths = _download_slot_files(job, "permit", permit_dir)
+    cached_permit_files = _download_recent_permit_scrape_cache(permit_cache_dir)
+    if cached_permit_files:
+        logger.info(
+            "E06 job %s staged %s recent permit cache file(s)",
+            job.job_uuid,
+            cached_permit_files,
+        )
 
     if permit_paths:
         job.progress_message = "Running E06 with uploaded permit files…"
@@ -1717,10 +2138,12 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         entity_name,
         "--output-file",
         str(output_file),
+        "--permit-cache-dir",
+        str(permit_cache_dir),
         "--update-metrics",
         _publish_arg(),
         "--upload-output",
-        _publish_arg(),
+        _job_output_upload_arg(job),
     ]
     if permit_paths:
         cmd.extend(["--permit-folder", str(permit_dir)])
@@ -1741,6 +2164,13 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
+    cached_count = _publish_new_permit_scrape_cache(permit_cache_dir)
+    if cached_count:
+        logger.info(
+            "Added %s new permit cache delta(s) for E06 job %s",
+            cached_count,
+            job.job_uuid,
+        )
     if combined:
         job.progress_message = combined[-4000:]
         db.session.commit()
@@ -1826,7 +2256,7 @@ def _run_e7_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         "--update-metrics",
         _publish_arg(),
         "--upload-output",
-        _publish_arg(),
+        _job_output_upload_arg(job),
     ]
     # Full pipeline: roll metrics + S3 label into the batch year/month so the
     # pipeline metrics view and download match this run (even when Loss is 0).
@@ -1927,7 +2357,7 @@ def _run_e9_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             "--update-metrics",
             _publish_arg(),
             "--upload-output",
-            _publish_arg(),
+            _job_output_upload_arg(job),
         ],
         cwd=str(e9_root),
         env=env,
@@ -2014,7 +2444,7 @@ def _run_e10_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             "--update-metrics",
             _publish_arg(),
             "--upload-output",
-            _publish_arg(),
+            _job_output_upload_arg(job),
         ],
         cwd=str(e10_root),
         env=env,
@@ -2089,7 +2519,7 @@ def _run_e11_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         "--update-metrics",
         _publish_arg(),
         "--upload-output",
-        _publish_arg(),
+        _job_output_upload_arg(job),
     ]
     try:
         from app.services.exception_pipeline_service import find_batch_step_for_job
@@ -2195,7 +2625,7 @@ def _run_e15_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         "--update-metrics",
         _publish_arg(),
         "--upload-output",
-        _publish_arg(),
+        _job_output_upload_arg(job),
     ]
     try:
         from app.services.exception_pipeline_service import find_batch_step_for_job

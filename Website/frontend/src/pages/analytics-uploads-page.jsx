@@ -21,8 +21,10 @@ import { cn, formatLocalDateTime } from '@/lib/utils'
 function jobDisplayName(job) {
   if (!job) return ''
   const plaza = job.plaza_name || job.plaza_identifier || 'Job'
+  const enteredName = String(job.display_name || '').trim()
   const when = formatLocalDateTime(job.created_at)
-  return when && when !== '—' ? `${plaza} · ${when}` : plaza
+  const base = enteredName || plaza
+  return when && when !== '—' ? `${base} · ${when}` : base
 }
 
 function statusClass(status) {
@@ -47,6 +49,7 @@ export function AnalyticsUploadsPage() {
   const [error, setError] = useState('')
   const [selectedProgram, setSelectedProgram] = useState(null)
   const [plazaIdentifier, setPlazaIdentifier] = useState('')
+  const [jobDisplayNameInput, setJobDisplayNameInput] = useState('')
   const [activeJob, setActiveJob] = useState(null)
   const [busy, setBusy] = useState(false)
   const [uploadingSlot, setUploadingSlot] = useState(null)
@@ -123,6 +126,10 @@ export function AnalyticsUploadsPage() {
       setError('Select a program before creating a job.')
       return
     }
+    if (!jobDisplayNameInput.trim()) {
+      setError('Enter a name for this job.')
+      return
+    }
     setBusy(true)
     setNotice('')
     setError('')
@@ -130,6 +137,7 @@ export function AnalyticsUploadsPage() {
       const data = await createExceptionJob({
         program_code: selectedProgram.code,
         plaza_identifier: plazaIdentifier,
+        display_name: jobDisplayNameInput.trim(),
       })
       setActiveJob(data.job)
       setNotice('Job created. Upload VRN and/or ETC files, then Start.')
@@ -284,6 +292,7 @@ export function AnalyticsUploadsPage() {
                 if (!program.enabled) return
                 setSelectedProgram(program)
                 setActiveJob(null)
+                setJobDisplayNameInput('')
                 setNotice('')
               }}
               className={cn(
@@ -317,6 +326,7 @@ export function AnalyticsUploadsPage() {
                     onClick={() => {
                       setSelectedProgram(null)
                       setActiveJob(null)
+                      setJobDisplayNameInput('')
                     }}
                   >
                     All programs
@@ -328,6 +338,23 @@ export function AnalyticsUploadsPage() {
               {!activeJob ? (
                 <>
                   <div className="space-y-2">
+                    <Label htmlFor="analytics-job-name">Job name</Label>
+                    <input
+                      id="analytics-job-name"
+                      type="text"
+                      required
+                      maxLength={160}
+                      value={jobDisplayNameInput}
+                      onChange={(event) => setJobDisplayNameInput(event.target.value)}
+                      disabled={busy}
+                      placeholder="Enter a name to identify this job"
+                      className="h-10 w-full rounded-sm border border-input bg-background px-3 text-body"
+                    />
+                    <p className="text-small text-muted-foreground">
+                      The job UUID stays unchanged; this name is for identification.
+                    </p>
+                  </div>
+                  <div className="space-y-2">
                     <Label>Plaza</Label>
                     <SearchableSelect
                       options={plazaOptions}
@@ -338,7 +365,12 @@ export function AnalyticsUploadsPage() {
                   </div>
                   <Button
                     type="button"
-                    disabled={busy || !plazaIdentifier || !selectedProgram?.code}
+                    disabled={
+                      busy ||
+                      !plazaIdentifier ||
+                      !selectedProgram?.code ||
+                      !jobDisplayNameInput.trim()
+                    }
                     onClick={handleCreateJob}
                   >
                     {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}
@@ -476,6 +508,7 @@ export function AnalyticsUploadsPage() {
                       disabled={busy}
                       onClick={() => {
                         setActiveJob(null)
+                        setJobDisplayNameInput('')
                         setNotice('')
                       }}
                     >

@@ -4,7 +4,6 @@
     "BAHORIPAR": "Approved Exemptions Boharipar.xlsx",
     "KHAWASA": "Approved Exemptions- Khawasa.xlsx",
     "KHERWASANI": "Approved Exemptions- Kherwasani.xlsx",
-    "BASSI": "Approved Exemptions-Bassi.xlsx",
     "HEBBALU": "Approved Exemptions-Hebbalu.xlsx",
     "KELAPUR": "Approved Exemptions-Kelapur.xlsx",
     "MAHASAMUDRAM": "Approved Exemptions-Mahasamudram.xlsx",
@@ -38,10 +37,10 @@
     "Mokha.xlsx": "Rates file present but plaza MOKHA is not in codes_dump.json."
   },
   "plaza_identifiers": {
-    "AROLI": "",
-    "BAHADRABAD": "",
+    "AROLI": "39d45059-341d-435b-8824-9963b4e2068e",
+    "BAHADRABAD": "759a6ec4-0898-48f2-8965-a119af0cb190",
     "BAHORIPAR": "",
-    "BALIBHASHA": "",
+    "BALIBHASHA": "a8a3c8c4-d068-4998-b32d-480525ea642b",
     "BANKAPUR": "",
     "BASSI": "94ecdec1-550c-4b4c-a94d-1df3b5fb4ac6",
     "BHOJPUREE": "",
@@ -50,8 +49,8 @@
     "DAHALAPARA": "",
     "DARODA": "",
     "DHANESHWAR": "",
-    "DUKKAVANIPALEM": "",
-    "FARIDPUR": "",
+    "DUKKAVANIPALEM": "a4f03bc0-68ff-404e-8871-05c6d087e3f1",
+    "FARIDPUR": "71db8efb-ceca-4231-a35f-65a635de1126",
     "GADANKI": "",
     "GALIA": "",
     "HATTARGI": "",
@@ -72,11 +71,11 @@
     "ODAKHI": "d55c2122-117c-45be-8554-7ea76730932b",
     "PATGAON": "",
     "PULLUR": "",
-    "RAIBHA": "",
-    "RAKSHA": "",
+    "RAIBHA": "70159c24-78fc-4f34-acb7-4c93af73e5bf",
+    "RAKSHA": "917365f9-2620-4306-84cb-f3034faff407",
     "TARAPONGI": "",
     "UNDAVARIYA": "",
-    "USAKA": "",
+    "USAKA": "2b951573-3fe1-40db-97f1-55a27149b6bf",
     "VEERAVALLI": ""
   }
 }

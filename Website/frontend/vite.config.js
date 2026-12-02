@@ -20,6 +20,7 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    allowedHosts: ['localhost', 'cinnabarine-jamari-proconvention.ngrok-free.dev'],
     proxy: {
       '/api': {
         target: 'http://localhost:5000',

@@ -1,4 +1,5 @@
-In Overall Toll analytics page, If interval in selected as day, then displat daliy trends in that bottom graph. 
-For monthly, monthly trned and for yearly, yearly trend.
+In Checks to run component, provide an option to select/deselect all queries.
 
-If number of days is more then divide them and show only some alternate days. Like each 2nd or 3rd day, in order to fit all days in graph.
+Still the website do not show any loading animation and status like "Downloading xyz files...", when user clicks on start process. User has to wait too long to get to know that process started.
+
+In run status, redundant status are showing. "full_exempt_e1_e2_e3_e13_e14: running" this along with "Running full exempt pipeline" with animation. Display the first one only.

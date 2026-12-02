@@ -56,7 +56,8 @@
     "Lane ID",
     "Lane Number",
     "LANE_NUMBER",
-    "Lane"
+    "Lane",
+    "LANE"
   ],
   "Description": [
     "DESC",

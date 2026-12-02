@@ -176,8 +176,11 @@ _PASS_ISO = (
 )
 
 
-def parse_ordered_datetime_series(series: pd.Series, date_order: str) -> pd.Series:
-    """Parse pass-file dates. 18-03-2026 00:00:00 is dd/mm/yyyy, not month-first."""
+def parse_ordered_datetime_series(
+    series: pd.Series,
+    date_order: str | None = None,
+) -> pd.Series:
+    """Infer one numeric date order for the file; ambiguous dates default day-first."""
     programs = Path(__file__).resolve().parents[1]
     if str(programs) not in sys.path:
         sys.path.insert(0, str(programs))
@@ -189,20 +192,20 @@ def parse_ordered_datetime_series(series: pd.Series, date_order: str) -> pd.Seri
         order = "dd/mm/yyyy"
     elif detected is False:
         order = "mm/dd/yyyy"
-    if order == "mm/dd/yyyy":
-        formats = _PASS_MONTH_FIRST + _PASS_ISO + _PASS_NAMED_MONTH
-        dayfirst = False
-    elif order == "dd-mmm-yyyy":
-        formats = _PASS_NAMED_MONTH + _PASS_ISO
-        dayfirst = True
-    else:
-        formats = _PASS_DAY_FIRST + _PASS_ISO + _PASS_NAMED_MONTH
-        dayfirst = True
 
     def one(value):
         text = "" if value is None else str(value).strip()
         if text.casefold() in _BLANK_PASS_DATE:
             return pd.NaT
+        if order == "mm/dd/yyyy":
+            formats = _PASS_MONTH_FIRST + _PASS_ISO + _PASS_NAMED_MONTH
+            dayfirst = False
+        elif order == "dd-mmm-yyyy":
+            formats = _PASS_NAMED_MONTH + _PASS_ISO
+            dayfirst = True
+        else:
+            formats = _PASS_DAY_FIRST + _PASS_ISO + _PASS_NAMED_MONTH
+            dayfirst = True
         for fmt in formats:
             try:
                 return datetime.strptime(text, fmt)
@@ -255,10 +258,7 @@ def aggregate_monthly_loss_and_trips(
         )
 
     work = pass_df.copy()
-    if date_order:
-        work["_start"] = parse_ordered_datetime_series(work[start_col], date_order)
-    else:
-        work["_start"] = pd.to_datetime(work[start_col], errors="coerce")
+    work["_start"] = parse_ordered_datetime_series(work[start_col], date_order)
     work = work.dropna(subset=["_start"])
     if work.empty:
         return []

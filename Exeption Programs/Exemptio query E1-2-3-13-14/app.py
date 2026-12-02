@@ -3054,7 +3054,12 @@ def process_full_exempt_pipeline(process_name):
             plaza_identifier=plaza_identifier,
             plaza_name=plaza_name,
             force_update=True,
-            upload_outputs=True,
+            upload_outputs=not str(os.getenv("SEPARATE_EXCEPTION_JOB", "0")).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            },
         )
         if not ok:
             return False, metrics_message

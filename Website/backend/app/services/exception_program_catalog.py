@@ -107,15 +107,15 @@ E05_PROGRAM = {
     "label": "E05 — Incorrect FASTag issuance",
     "description": (
         "Upload lifecycle/ETC. Optionally upload a scraped IHMCL vehicle file. "
-        "If omitted, Start asks: live IHMCL scrape, or download vehicles to scrape "
-        "offline (job stops so you can attach the scrape later). "
-        "Plaza only — entity_name from plaza_entity_map.json."
+        "Select an existing Rates workbook or upload one for this job. "
+        "Without an IHMCL upload, Start offers a live scrape or an offline "
+        "vehicle export so you can attach the scrape later."
     ),
     "group_exception_codes": ["E05"],
     "group_exception_type_ids": [5],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": True,
+    "uses_entity_map": False,
     "updates_metrics": True,
     "produces_staging_invalid": False,
     "allows_staging_invalid_pick": False,
@@ -132,6 +132,13 @@ E05_PROGRAM = {
             "accept": ".xlsx,.xls,.xlsm,.csv",
         },
         {
+            "key": "rates",
+            "label": "Rates workbook",
+            "required": True,
+            "multiple": False,
+            "accept": ".xlsx,.xls,.xlsm",
+        },
+        {
             "key": "ihmcl",
             "label": "Scraped vehicle data (IHMCL) — optional",
             "required": False,
@@ -145,11 +152,19 @@ E05_PROGRAM = {
 E05_MAIN_PROCESS = E05_PROGRAM
 VALID_INVALID_PROGRAM = {
     "code": "valid_invalid_lookup",
-    "label": "Valid / Invalid Lookup (legacy)",
-    "enabled": False,
+    "label": "Valid / Invalid Lookup",
+    "description": (
+        "Split lifecycle/ETC transactions into valid and invalid tables using "
+        "checkpostmaster and plaza rates. Produces invalid_table.csv and "
+        "valid_table.csv; does not update exception metrics."
+    ),
+    "group_exception_codes": ["Valid / Invalid Lookup"],
+    "group_exception_type_ids": [],
+    "enabled": True,
     "requires_pipeline_plaza_key": False,
     "uses_entity_map": True,
     "updates_metrics": False,
+    "produces_staging_invalid": True,
     "input_slots": [
         {
             "key": "lifecycle",
@@ -350,6 +365,28 @@ E15_PROGRAM = {
     ],
 }
 
+MERGE_ALL_COLUMNS_PROGRAM = {
+    "code": "merge_all_columns",
+    "label": "Merge files (all common columns)",
+    "description": (
+        "Merge VRN, ETC, or Pass files independently. Detects each header and "
+        "keeps only columns present in every selected file, preserving all rows. "
+        "Files can be uploaded or fetched from IDR."
+    ),
+    "group_exception_codes": ["Merge files"],
+    "group_exception_type_ids": [],
+    "enabled": True,
+    "requires_pipeline_plaza_key": False,
+    "uses_entity_map": False,
+    "updates_metrics": False,
+    "require_exactly_one_slot_group": ["vrn", "etc", "pass"],
+    "input_slots": [
+        {"key": "vrn", "label": "VRN files", "required": False, "multiple": True, "accept": ".xlsx,.xls,.xlsm,.csv"},
+        {"key": "etc", "label": "ETC files", "required": False, "multiple": True, "accept": ".xlsx,.xls,.xlsm,.csv"},
+        {"key": "pass", "label": "Pass files", "required": False, "multiple": True, "accept": ".xlsx,.xls,.xlsm,.csv"},
+    ],
+}
+
 _PLACEHOLDER_PROGRAMS: list[dict] = []
 
 
@@ -359,12 +396,14 @@ def list_programs() -> list[dict]:
         FULL_EXEMPT_PROGRAM,
         E04_PROGRAM,
         E05_PROGRAM,
+        VALID_INVALID_PROGRAM,
         E06_PROGRAM,
         E07_PROGRAM,
         E09_PROGRAM,
         E10_PROGRAM,
         E11_PROGRAM,
         E15_PROGRAM,
+        MERGE_ALL_COLUMNS_PROGRAM,
         *_PLACEHOLDER_PROGRAMS,
     ]
 

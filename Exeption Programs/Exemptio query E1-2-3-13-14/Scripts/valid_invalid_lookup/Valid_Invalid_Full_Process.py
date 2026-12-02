@@ -191,6 +191,33 @@ def _read_csv_with_encoding(path: Path, **kwargs) -> pd.DataFrame:
         except UnicodeDecodeError as exc:
             last_error = exc
             continue
+        except pd.errors.ParserError as exc:
+            # ETC exports occasionally contain an unescaped comma in one row,
+            # producing one more field than the header. Retry with the Python
+            # parser, which can skip malformed rows and continue the job.
+            fallback_kwargs = {
+                key: value
+                for key, value in kwargs.items()
+                if key not in {"low_memory", "engine", "on_bad_lines"}
+            }
+            try:
+                print(
+                    f"WARNING: CSV parse error in '{path.name}' with {encoding}; "
+                    "retrying with tolerant parsing (malformed rows will be skipped)."
+                )
+                return pd.read_csv(
+                    path,
+                    encoding=encoding,
+                    engine="python",
+                    on_bad_lines="warn",
+                    **fallback_kwargs,
+                )
+            except UnicodeDecodeError as retry_exc:
+                last_error = retry_exc
+                continue
+            except pd.errors.ParserError as retry_exc:
+                last_error = retry_exc
+                continue
     if last_error is not None:
         raise last_error
     return pd.read_csv(path, **kwargs)
@@ -326,11 +353,23 @@ def _detect_lifecycle_as_of_date(lifecycle_path) -> date | None:
 
 def build_rates_df_from_plaza(plaza_name: str, as_of_date: date | None = None) -> pd.DataFrame:
     """
-    Build the melted rates DataFrame that Valid/Invalid expects, from plaza_rates.py.
+    Build the melted rates DataFrame that Valid/Invalid expects.
 
     Attributes use canonical names already:
       Single Journey / Cont. Journey / Local Conti/Single
     """
+    uploaded_path = os.environ.get("VALID_INVALID_RATES_PATH", "").strip()
+    if uploaded_path:
+        path = Path(uploaded_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Rates workbook not found: {path}")
+        rates_df = load_rates_from_file(path)
+        print(f"Valid/Invalid Lookup: using uploaded rates workbook {path.name}.")
+        return rates_df
+
+    if not plaza_name:
+        raise ValueError("Choose a plaza rates file or configure an entity name.")
+
     plaza_data, source = resolve_plaza_rates_dict(plaza_name, as_of_date=as_of_date)
     if plaza_data is None:
         available = ", ".join(sorted(get_all_plaza_names()))
@@ -569,6 +608,24 @@ def _resolve_rates_journey_columns(df: pd.DataFrame) -> pd.DataFrame:
         dest = rename_lookup.get(normalize_header_match(col))
         if dest and dest != col:
             rename[col] = dest
+
+    # Plaza rate sheets use several local-rate labels. If the configured
+    # aliases did not identify one, infer the local rate column only when a
+    # single unambiguous local/single/conti/rate header exists.
+    local_name = UPDATED_JOURNEY_TYPE_LOCAL
+    if local_name not in df.columns and local_name not in rename.values():
+        local_candidates = []
+        for col in df.columns:
+            key = normalize_header_match(col)
+            if col in id_cols or col in rename:
+                continue
+            if "local" in key and (
+                key == "local"
+                or any(term in key for term in ("single", "conti", "journey", "rate"))
+            ):
+                local_candidates.append(col)
+        if len(local_candidates) == 1:
+            rename[local_candidates[0]] = local_name
     return df.rename(columns=rename) if rename else df
 
 
@@ -576,6 +633,54 @@ def rates(df):
     df = _resolve_rates_id_columns(df)
     df = _resolve_rates_journey_columns(df)
     return df.melt(id_vars=["TC Class", "Weight/Capacity", "Vehicle Class"], var_name="Attribute")
+
+
+def load_rates_from_file(path: Path) -> pd.DataFrame:
+    """Read an uploaded rates workbook and return Valid/Invalid's normalized rows.
+
+    Plaza rate workbooks commonly include a title row (for example, the plaza
+    name) above the actual table headers. Scan a small prefix of each sheet so
+    those workbooks do not depend on the header being in Excel row one.
+    """
+    melted = None
+    last_error = None
+    excel = pd.ExcelFile(path)
+    for sheet_name in excel.sheet_names:
+        for header_row in range(25):
+            try:
+                raw = pd.read_excel(
+                    excel, sheet_name=sheet_name, header=header_row
+                )
+                candidate = rates(raw)
+                melted = candidate
+                break
+            except (KeyError, ValueError, IndexError) as exc:
+                last_error = exc
+        if melted is not None:
+            break
+    if melted is None:
+        raise ValueError(
+            f"Could not find a rates table with TC Class, Weight/Capacity, "
+            f"and Vehicle Class headers in the first 25 rows of {path.name}. "
+            f"Last parse error: {last_error}"
+        ) from last_error
+    melted["value"] = pd.to_numeric(melted["value"], errors="coerce")
+    melted = melted.dropna(subset=["value"])
+    if melted.empty:
+        raise ValueError(f"Rates workbook has no numeric rates: {path.name}")
+    required_attributes = {
+        UPDATED_JOURNEY_TYPE_SINGLE,
+        UPDATED_JOURNEY_TYPE_CONT,
+        UPDATED_JOURNEY_TYPE_LOCAL,
+    }
+    missing_attributes = sorted(required_attributes - set(melted["Attribute"].dropna()))
+    if missing_attributes:
+        raise ValueError(
+            "Rates workbook is missing journey rate column(s): "
+            + ", ".join(missing_attributes)
+            + f". Available rate columns: {sorted(set(melted['Attribute'].dropna()))}"
+        )
+    return melted
 
 
 def get_rate_from_rates(tc_class, journey_type, rates_df):
@@ -737,9 +842,10 @@ def process_vehicle_classification(df):
 def main():
     print("Valid/Invalid Lookup: loading input data and plaza rates.")
     plaza_name = PLAZA_NAME
-    if not plaza_name:
+    uploaded_rates_path = os.environ.get("VALID_INVALID_RATES_PATH", "").strip()
+    if not plaza_name and not uploaded_rates_path:
         raise ValueError(
-            "VALID_INVALID_PLAZA_NAME is required. Select a plaza on the Valid/Invalid Lookup form."
+            "Select a plaza with server rates or provide an uploaded Rates workbook."
         )
 
     as_of_date = _detect_lifecycle_as_of_date(LIFECYCLE_INPUT_PATH)

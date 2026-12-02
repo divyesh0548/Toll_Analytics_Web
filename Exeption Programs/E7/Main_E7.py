@@ -25,6 +25,7 @@ Run:
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -246,7 +247,11 @@ def detect_header_row(df_raw: pd.DataFrame, keywords: list[str]) -> int:
 def read_pass_file(path: Path, keywords: list[str]) -> pd.DataFrame:
     print(f"Reading: {path.name}")
     if path.suffix.lower() == ".csv":
-        raw = pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
+        with path.open(encoding="utf-8-sig", newline="") as source:
+            rows = list(csv.reader(source))
+        width = max((len(row) for row in rows), default=0)
+        padded_rows = [row + [""] * (width - len(row)) for row in rows]
+        raw = pd.DataFrame(padded_rows, dtype=str)
     else:
         raw = pd.read_excel(path, sheet_name=0, header=None, dtype=str)
     if raw.empty:
@@ -255,6 +260,17 @@ def read_pass_file(path: Path, keywords: list[str]) -> pd.DataFrame:
     headers = [_header_cell(value) for value in raw.iloc[header_idx].tolist()]
     while headers and headers[-1] == "":
         headers.pop()
+    trailing = raw.iloc[header_idx + 1 :, len(headers) :]
+    if not trailing.empty:
+        rows_with_extra_fields = trailing.apply(
+            lambda column: column.map(_header_cell).ne("")
+        ).any(axis=1)
+        extra_count = int(rows_with_extra_fields.sum())
+        if extra_count:
+            print(
+                f"  Warning: Ignoring unlabeled trailing fields in "
+                f"{extra_count} data row(s)."
+            )
     body = raw.iloc[header_idx + 1 :, : len(headers)].copy()
     body.columns = headers
     body = body.dropna(how="all").reset_index(drop=True)

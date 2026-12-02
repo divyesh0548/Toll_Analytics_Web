@@ -47,6 +47,15 @@ class Config:
     # 1 = upload exception outputs to S3 and write metrics tables.
     # 0 = leave generated files on the server and offer a download instead.
     PUBLISH_EXCEPTION_RESULTS = _env_flag("PUBLISH_EXCEPTION_RESULTS", True)
+    # IDR Portal integration (File Upload can fetch documents). Key stays server-side.
+    IDR_BASE_URL = (
+        os.getenv("IDR_BASE_URL", "").strip()
+        or os.getenv("IDR_INTEGRATION_BASE_URL", "").strip()
+    )
+    IDR_API_KEY = (
+        os.getenv("IDR_API_KEY", "").strip()
+        or os.getenv("INTEGRATION_API_KEY", "").strip()
+    )
 
 
 class DevelopmentConfig(Config):

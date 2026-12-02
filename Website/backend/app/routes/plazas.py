@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from io import BytesIO
+from pathlib import Path
+import json
+import os
+import tempfile
 
 from flask import Blueprint, jsonify, request, send_file
 
@@ -11,6 +15,8 @@ from app.extensions import db
 from app.models.calendar_event import PlazaCalendarEvent
 from app.models.plaza import Plaza
 from app.models.spv import Spv
+from app.models.exception_job import ExceptionJob, ExceptionJobFile
+from app.models.exception_pipeline import ExceptionPipelineBatch
 from app.services.audit_exceptions import (
     audit_exceptions_workbook,
     build_plaza_audit_exceptions,
@@ -349,3 +355,169 @@ def update_plaza(plaza_identifier: str):
         return jsonify({"error": str(exc)}), 400
     log_ok(f"{plaza.plaza_name} updated successfully")
     return jsonify(plaza.to_dict())
+
+
+@plazas_bp.delete("/<plaza_identifier>")
+def delete_plaza(plaza_identifier: str):
+    """Delete a plaza and its plaza-scoped data, uploaded objects, and job workspaces."""
+    plaza = Plaza.query.filter_by(plaza_identifier=plaza_identifier).first_or_404()
+    active_statuses = ("queued", "running")
+    active_job = ExceptionJob.query.filter(
+        ExceptionJob.plaza_identifier == plaza_identifier,
+        ExceptionJob.status.in_(active_statuses),
+    ).first()
+    active_batch = ExceptionPipelineBatch.query.filter(
+        ExceptionPipelineBatch.plaza_identifier == plaza_identifier,
+        ExceptionPipelineBatch.status.in_(active_statuses),
+    ).first()
+    if active_job or active_batch:
+        return jsonify({"error": "Stop or wait for this plaza's active jobs before deleting it."}), 409
+
+    # Collect related objects and local workspaces before removing their rows.
+    object_keys: set[str] = set()
+    tables = list(db.metadata.sorted_tables)
+    for table in tables:
+        if "plaza_identifier" in table.c and "s3_key" in table.c:
+            object_keys.update(
+                str(key)
+                for key in db.session.execute(
+                    db.select(table.c.s3_key).where(
+                        table.c.plaza_identifier == plaza_identifier
+                    )
+                ).scalars()
+                if key
+            )
+
+    jobs = ExceptionJob.query.filter_by(plaza_identifier=plaza_identifier).all()
+    job_ids = [job.id for job in jobs]
+    workspace_paths = []
+    try:
+        from app.services.exception_job_cleanup import _local_job_workspace
+
+        workspace_paths = [
+            path for path in (_local_job_workspace(job) for job in jobs) if path
+        ]
+    except Exception as exc:  # noqa: BLE001
+        log_fail(f"plaza delete workspace discovery failed: {exc}")
+    if job_ids:
+        object_keys.update(
+            str(key)
+            for key in db.session.execute(
+                db.select(ExceptionJobFile.s3_key).where(
+                    ExceptionJobFile.job_id.in_(job_ids)
+                )
+            ).scalars()
+            if key
+        )
+
+    # Delete every mapped table that directly records this identifier, which
+    # includes the analytical distribution tables without FK constraints.
+    try:
+        for table in reversed(tables):
+            if table.name == Plaza.__tablename__ or "plaza_identifier" not in table.c:
+                continue
+            db.session.execute(
+                table.delete().where(table.c.plaza_identifier == plaza_identifier)
+            )
+        db.session.delete(plaza)
+        db.session.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.session.rollback()
+        log_fail(f"plaza delete database operation failed for {plaza_identifier}: {exc}")
+        return jsonify({"error": "Could not delete plaza data. No changes were committed."}), 500
+
+    cleanup_warnings = []
+    try:
+        from app.services.exception_job_s3 import delete_keys
+
+        delete_keys(sorted(object_keys))
+    except Exception as exc:  # noqa: BLE001
+        cleanup_warnings.append("Some stored files could not be removed.")
+        log_fail(f"plaza delete object cleanup failed for {plaza_identifier}: {exc}")
+    import shutil
+
+    for path in workspace_paths:
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+        except OSError as exc:
+            cleanup_warnings.append("Some local job files could not be removed.")
+            log_fail(f"plaza delete local workspace cleanup failed at {path}: {exc}")
+
+    try:
+        from app.services.analytics_db import delete_plaza_analytics
+
+        analytics_rows = delete_plaza_analytics(plaza_identifier)
+        log_ok(f"deleted {analytics_rows} external analytics row(s) for {plaza_identifier}")
+    except Exception as exc:  # noqa: BLE001
+        cleanup_warnings.append("Analytics database rows may still remain.")
+        log_fail(f"plaza delete analytics cleanup failed for {plaza_identifier}: {exc}")
+
+    # Remove UUID-keyed exception-program config entries as well as DB records.
+    try:
+        from app.services.repo_paths import exception_programs_root
+        from app.services.exception_program_catalog import exempt_portal_root
+
+        def save_json(path: Path, payload: dict) -> None:
+            if not path.is_file():
+                return
+            fd, temp_name = tempfile.mkstemp(prefix=f"{path.stem}_", suffix=".tmp", dir=path.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                os.replace(temp_name, path)
+            finally:
+                if os.path.exists(temp_name):
+                    os.unlink(temp_name)
+
+        entity_map_path = exception_programs_root() / "common" / "plaza_entity_map.json"
+        if entity_map_path.is_file():
+            entity_map = json.loads(entity_map_path.read_text(encoding="utf-8"))
+            (entity_map.get("plaza_identifier_to_entity_name") or {}).pop(
+                plaza_identifier, None
+            )
+            save_json(entity_map_path, entity_map)
+
+        annexure_path = (
+            exempt_portal_root()
+            / "Scripts" / "Excempy_Query" / "Final_7_scripts"
+            / "annexure_plaza_config.json"
+        )
+        if annexure_path.is_file():
+            annexure = json.loads(annexure_path.read_text(encoding="utf-8"))
+            identifiers = annexure.get("plaza_identifiers") or {}
+            matching_keys = [
+                key for key, value in identifiers.items()
+                if str(value or "").strip() == plaza_identifier
+            ]
+            configured_files = []
+            for key in matching_keys:
+                identifiers.pop(key, None)
+                rates_files = annexure.get("rates_files") or {}
+                approved_files = annexure.get("approved_exemption_files") or {}
+                configured_files.extend(
+                    [
+                        (key, "RatesAfter April", rates_files.pop(key, None)),
+                        (key, "Approved Exmption", approved_files.pop(key, None)),
+                    ]
+                )
+            save_json(annexure_path, annexure)
+            for key, folder, filename in configured_files:
+                if not filename:
+                    continue
+                remaining = annexure.get(
+                    "rates_files" if folder == "RatesAfter April" else "approved_exemption_files"
+                ) or {}
+                if filename in remaining.values():
+                    continue
+                candidate = (annexure_path.parent.parent / folder / Path(filename).name).resolve()
+                safe_root = (annexure_path.parent.parent / folder).resolve()
+                if safe_root == candidate.parent and candidate.is_file():
+                    candidate.unlink()
+    except Exception as exc:  # noqa: BLE001
+        cleanup_warnings.append("Some plaza-specific program configuration could not be removed.")
+        log_fail(f"plaza delete config cleanup failed for {plaza_identifier}: {exc}")
+
+    log_ok(f"deleted plaza {plaza_identifier}; removed {len(object_keys)} stored file(s)")
+    return jsonify({"deleted": True, "file_count": len(object_keys), "warnings": cleanup_warnings})

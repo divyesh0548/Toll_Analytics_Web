@@ -6,8 +6,7 @@ E4 — Pass merge → Trips taken (ETC if needed) → VRN TC Class → rates →
 2. If Trips taken missing: download/merge ETC for the Start Effective Date
    range (earliest → latest after merge) and count trips.
 3. Download/merge VRN for the same date range; map TC Class onto pass vehicles.
-   VRN date order is the entities list in vrn_merge_config.json
-   (dd/mm/yyyy or mm/dd/yyyy). That list is not used for pass or ETC dates.
+   Pass and VRN date order is inferred once per file from date values.
 4. Map TC Class → index → single journey rate (PLAZA_RATES vs Apr26 onwards by
    validity end date). Total Charge = Trips × Rate; Loss = Total Charge − Issuance Fee
    (default fee from config if fee column/value missing). Missing other columns/keywords
@@ -24,6 +23,7 @@ Run:
 
 from __future__ import annotations
 
+import csv
 import importlib.util
 import json
 import os
@@ -198,7 +198,13 @@ def read_first_sheet_raw(path: Path) -> pd.DataFrame:
     """Load first sheet (or CSV) with no header so we can locate it ourselves."""
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        return pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
+        with path.open(encoding="utf-8-sig", newline="") as source:
+            rows = list(csv.reader(source))
+        width = max((len(row) for row in rows), default=0)
+        if not width:
+            return pd.DataFrame()
+        padded_rows = [row + [""] * (width - len(row)) for row in rows]
+        return pd.DataFrame(padded_rows, dtype=str)
     # sheet_name=0 → first sheet only
     return pd.read_excel(path, sheet_name=0, header=None, dtype=str)
 
@@ -213,6 +219,18 @@ def dataframe_from_header(
         headers.pop()
     if not any(headers):
         raise ValueError("Detected header row is empty")
+
+    trailing = df_raw.iloc[header_idx + 1 :, len(headers) :]
+    if not trailing.empty:
+        rows_with_extra_fields = trailing.apply(
+            lambda column: column.map(_normalize_header_cell).ne("")
+        ).any(axis=1)
+        extra_count = int(rows_with_extra_fields.sum())
+        if extra_count:
+            print(
+                f"Warning: Ignoring unlabeled trailing fields in "
+                f"{extra_count} data row(s)."
+            )
 
     body = df_raw.iloc[header_idx + 1 :, : len(headers)].copy()
     body.columns = headers
@@ -309,7 +327,7 @@ def drop_pass_report_junk_rows(df: pd.DataFrame, config: dict) -> pd.DataFrame:
         )
 
     junk = work[pass_col].map(_is_pass_report_junk_pass_type)
-    removed_junk = int(junk.sum())
+    removed_junk = int(junk.astype(bool).sum())
     work = work.loc[~junk].reset_index(drop=True)
     print(
         f"Pass report junk filter on {pass_col!r}: "
@@ -585,36 +603,11 @@ def resolve_entity_name() -> str:
     return name
 
 
-def pass_date_order(config: dict, entity_name: str) -> str:
-    """Pass files only. Example 18-03-2026 00:00:00 is dd/mm/yyyy."""
-    allowed = {"dd/mm/yyyy", "mm/dd/yyyy", "dd-mmm-yyyy"}
-    key = str(entity_name or "").strip().casefold()
-    for row in config.get("entities") or []:
-        name = str(row.get("entity_name") or "").strip().casefold()
-        if name != key:
-            continue
-        order = str(row.get("date_format") or "").strip().casefold()
-        if order not in allowed:
-            raise RuntimeError(
-                f"Set date_format for {entity_name!r} in config.json entities "
-                "to dd/mm/yyyy, mm/dd/yyyy, or dd-mmm-yyyy. "
-                "18-03-2026 00:00:00 is dd/mm/yyyy."
-            )
-        return order
-    raise RuntimeError(
-        f"Add {entity_name!r} to the entities list in config.json "
-        "and set date_format for pass files."
-    )
-
-
 def parse_datetime_series(series: pd.Series, date_order: str | None = None) -> pd.Series:
-    """Pass dates use date_order. Other files keep pandas' own parse."""
+    """Parse pass dates using one inferred file order; ambiguous dates default day-first."""
     text = series.astype(str).str.strip()
     text = text.replace({"": pd.NA, "nan": pd.NA, "NaT": pd.NA, "None": pd.NA})
-    if date_order:
-        return parse_ordered_datetime_series(text, date_order)
-    parsed = pd.to_datetime(text, errors="coerce")
-    return parsed
+    return parse_ordered_datetime_series(text, date_order)
 
 
 def months_from_pass_start(df: pd.DataFrame, config: dict) -> list[tuple[int, int]]:
@@ -1221,8 +1214,10 @@ def main() -> int:
     _apply_runtime_env_overrides()
     config = load_config()
     entity_name = resolve_entity_name()
-    config["pass_date_order"] = pass_date_order(config, entity_name)
-    print(f"Pass date order for {entity_name}: {config['pass_date_order']}")
+    print(
+        f"Pass date order for {entity_name}: auto-detected from date values "
+        "(ambiguous numeric dates default to day-first)"
+    )
     output_path, merged, months_hint = merge_pass_folder(config)
 
     # Filters removed every row — still mark start-date months as processed zeros.

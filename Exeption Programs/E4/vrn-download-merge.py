@@ -112,7 +112,6 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     return overlay_shared_config(config, header_source="vrn", match_source="vrn_thin")
 
 
-_DATE_ORDERS = {"dd/mm/yyyy", "mm/dd/yyyy", "dd-mmm-yyyy"}
 _BLANK_DATE = {"", "na", "n/a", "null", "none", "nat", "nan", "-"}
 _DAY_FIRST_FORMATS = (
     "%d-%m-%Y %H:%M:%S",
@@ -151,35 +150,15 @@ _PLAIN_FORMATS = (
 ) + _NAMED_MONTH_FORMATS
 
 
-def date_order_for(entity_name: str, config: dict) -> str:
-    """VRN files only. dd/mm/yyyy, mm/dd/yyyy, or dd-mmm-yyyy."""
-    key = str(entity_name or "").strip().casefold()
-    for row in config.get("entities") or []:
-        name = str(row.get("entity_name") or "").strip().casefold()
-        if name != key:
-            continue
-        order = str(row.get("date_format") or "").strip().casefold()
-        if order not in _DATE_ORDERS:
-            raise RuntimeError(
-                f"Set date_format for {entity_name!r} in vrn_merge_config.json "
-                "to dd/mm/yyyy, mm/dd/yyyy, or dd-mmm-yyyy "
-                "(example 27-Apr-2026 08:01:54 AM is dd-mmm-yyyy)."
-            )
-        return order
-    raise RuntimeError(
-        f"Add {entity_name!r} to the entities list in vrn_merge_config.json "
-        "and set date_format to dd/mm/yyyy, mm/dd/yyyy, or dd-mmm-yyyy."
-    )
-
-
-def parse_vrn_date(value, date_order: str) -> datetime | None:
+def parse_vrn_date(value, date_order: str = "") -> datetime | None:
     text = _normalize_header_cell(value)
     if text.casefold() in _BLANK_DATE:
         return None
-    if date_order == "dd-mmm-yyyy":
+    order = str(date_order or "").strip().casefold()
+    if order == "dd-mmm-yyyy":
         formats = _NAMED_MONTH_FORMATS + _PLAIN_FORMATS
         dayfirst = True
-    elif date_order == "mm/dd/yyyy":
+    elif order == "mm/dd/yyyy":
         formats = _MONTH_FIRST_FORMATS + _PLAIN_FORMATS
         dayfirst = False
     else:
@@ -413,7 +392,7 @@ def resolve_column(headers: list[str], aliases: list[str]) -> str | None:
 
 def _format_date_values(values: pd.Series, canonical: str, date_order: str) -> list[str]:
     texts = values.astype(str).tolist()
-    if date_order not in _DATE_ORDERS or "date" not in canonical.casefold():
+    if "date" not in canonical.casefold():
         return texts
     programs = Path(__file__).resolve().parents[1]
     if str(programs) not in sys.path:
@@ -698,8 +677,8 @@ def run_vrn_download_merge(
 
     load_env()
     config = load_config()
-    date_order = date_order_for(name, config)
-    print(f"VRN date order for {name}: {date_order}")
+    date_order = ""
+    print(f"VRN date order for {name}: auto-detected from date values")
 
     print("Connecting to DB for VRN…")
     with psycopg2.connect(**connection_kwargs()) as conn:

@@ -18,7 +18,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run Valid/Invalid Lookup for a Website job")
     parser.add_argument("--lifecycle-file", required=True)
     parser.add_argument("--plaza-identifier", required=True)
-    parser.add_argument("--entity-name", required=True, help="plaza_rates key from plaza_entity_map")
+    parser.add_argument("--entity-name", default="", help="Legacy plaza_rates key")
+    parser.add_argument("--rates-file", default="", help="Uploaded plaza rates workbook")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--upload-staging", default="1")
     args = parser.parse_args()
@@ -30,16 +31,27 @@ def main() -> int:
 
     plaza_identifier = str(args.plaza_identifier).strip()
     entity_name = str(args.entity_name).strip()
-    if not plaza_identifier or not entity_name:
-        print("ERROR: plaza_identifier and entity_name are required")
+    rates_file = Path(args.rates_file).expanduser().resolve() if args.rates_file else None
+    if not plaza_identifier or (not entity_name and rates_file is None):
+        print("ERROR: plaza_identifier and either entity_name or rates-file are required")
+        return 1
+    if rates_file is not None and not rates_file.is_file():
+        print(f"ERROR: rates workbook not found: {rates_file}")
         return 1
 
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     os.environ["VALID_INVALID_LIFECYCLE_PATH"] = str(lifecycle)
-    os.environ["VALID_INVALID_PLAZA_NAME"] = entity_name
     os.environ["VALID_INVALID_OUTPUT_DIR"] = str(output_dir)
+    if entity_name:
+        os.environ["VALID_INVALID_PLAZA_NAME"] = entity_name
+    else:
+        os.environ.pop("VALID_INVALID_PLAZA_NAME", None)
+    if rates_file is not None:
+        os.environ["VALID_INVALID_RATES_PATH"] = str(rates_file)
+    else:
+        os.environ.pop("VALID_INVALID_RATES_PATH", None)
 
     here = Path(__file__).resolve().parent
     scripts_dir = here.parent
@@ -52,7 +64,8 @@ def main() -> int:
 
     print(
         f"Starting Valid/Invalid Lookup lifecycle={lifecycle} "
-        f"entity_name={entity_name!r} plaza_identifier={plaza_identifier}"
+        f"rates_file={str(rates_file) if rates_file else 'server table'} "
+        f"plaza_identifier={plaza_identifier}"
     )
 
     import Valid_Invalid_Full_Process as vil  # noqa: WPS433
@@ -107,6 +120,15 @@ def main() -> int:
                 month_label = month_label_from_periods(sorted(periods))
     except Exception as exc:  # noqa: BLE001
         print(f"WARNING: could not derive month_label from invalid table ({exc})")
+
+    if str(os.getenv("SEPARATE_EXCEPTION_JOB", "0")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        print("Separate Exception Job: skipping month-based staging S3 upload.")
+        return 0
 
     plaza_safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in entity_name)
     print(

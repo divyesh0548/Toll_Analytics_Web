@@ -4,8 +4,8 @@ E6 — Local ETC + permit folder + local VRN → single rates/Loss → DB.
 1) Merge ETC Excel/CSV from ETC_INPUT_FOLDER (no download)
 2) Remove ETC rows whose Vehicle Class is Car/Jeep (index 1) or tc_class_skip_list
 3) Keep only Reason = "Discount Local Price"
-4) Join permit columns from PERMIT_FOLDER by vehicle number
-   (if no folder: permit_scrape_cache table → scrape only missing VRNs)
+4) Join permit columns from PERMIT_FOLDER and recent shared caches by vehicle
+   number; scrape only missing VRNs
 5) Keep only rows whose Permit Type is "NATIONAL PERMIT"
 6) Merge VRN from VRN_INPUT_FOLDER; attach TC Class
 7) Applicable Rate = always single-journey rate for TC Class index; Loss = Rate − settlement
@@ -25,7 +25,7 @@ import json
 import os
 import re
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -839,16 +839,111 @@ def unique_vehicle_frame(df: pd.DataFrame, vehicle_col: str) -> pd.DataFrame:
     )
 
 
+def _permit_data_rows(frame: pd.DataFrame, columns_cfg: dict) -> pd.DataFrame:
+    """Keep distinct vehicles with at least one useful permit field."""
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    work = frame.copy()
+    work.columns = [_normalize_header_cell(column) for column in work.columns]
+    source_vehicle_col = resolve_vehicle_column(work, columns_cfg)
+    permit_cols = list(
+        dict.fromkeys(
+            [
+                *PERMIT_FIELDS,
+                str(columns_cfg.get("permit_type") or "").strip(),
+                str(columns_cfg.get("permit_no") or "").strip(),
+                str(columns_cfg.get("permit_validity") or "").strip(),
+            ]
+        )
+    )
+    permit_cols = [column for column in permit_cols if column and column in work.columns]
+    if not permit_cols:
+        return pd.DataFrame()
+
+    useful = pd.Series(False, index=work.index, dtype=bool)
+    empty_values = {"", "none", "nan", "null", "na", "nat", "-"}
+    for column in permit_cols:
+        values = work[column].fillna("").astype(str).str.strip().str.casefold()
+        useful |= ~values.isin(empty_values)
+
+    work["_permit_cache_key"] = work[source_vehicle_col].map(normalize_vehicle_number)
+    work = work.loc[useful & work["_permit_cache_key"].ne("")]
+    return (
+        work.drop_duplicates(subset=["_permit_cache_key"], keep="last")
+        .drop(columns=["_permit_cache_key"])
+        .reset_index(drop=True)
+    )
+
+
+def _permit_vehicle_keys(frame: pd.DataFrame, columns_cfg: dict) -> set[str]:
+    useful = _permit_data_rows(frame, columns_cfg)
+    if useful.empty:
+        return set()
+    vehicle_col = resolve_vehicle_column(useful, columns_cfg)
+    return {
+        key
+        for key in useful[vehicle_col].map(normalize_vehicle_number)
+        if key
+    }
+
+
+def _canonical_permit_cache_frame(
+    frame: pd.DataFrame,
+    columns_cfg: dict,
+) -> pd.DataFrame:
+    """Normalize permit input columns for the shared DB and S3 cache."""
+    work = frame.copy()
+    work.columns = [_normalize_header_cell(column) for column in work.columns]
+    source_vehicle_col = resolve_vehicle_column(work, columns_cfg)
+    rename = {}
+    if source_vehicle_col != "Veh Reg No":
+        rename[source_vehicle_col] = "Veh Reg No"
+    for field, config_key in (
+        (PERMIT_FIELDS[0], "permit_type"),
+        (PERMIT_FIELDS[1], "permit_no"),
+        (PERMIT_FIELDS[2], "permit_validity"),
+    ):
+        configured = str(columns_cfg.get(config_key) or "").strip()
+        if field not in work.columns and configured in work.columns:
+            rename[configured] = field
+    work = work.rename(columns=rename)
+    for field in PERMIT_FIELDS:
+        if field not in work.columns:
+            work[field] = ""
+    return work[["Veh Reg No", *PERMIT_FIELDS]]
+
+
+def _permit_cache_directory() -> Path | None:
+    raw = str(os.environ.get("E6_PERMIT_CACHE_DIR") or "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def load_permit_cache(cache_dir: Path, config: dict) -> pd.DataFrame:
+    """Load downloaded shared permit-cache files from one E6 job workspace."""
+    if not cache_dir.is_dir():
+        return pd.DataFrame()
+    paths = sorted(
+        path
+        for path in cache_dir.iterdir()
+        if path.is_file()
+        and path.suffix.lower() in PERMIT_FILE_EXTENSIONS
+        and not path.name.startswith(("~$", "permit_scrape_delta_"))
+    )
+    frames = [load_permit_file(path, config) for path in paths]
+    frames = [frame for frame in frames if frame is not None and not frame.empty]
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True, sort=False)
+
+
 def scrape_permit_for_etc(
     etc_df: pd.DataFrame,
     vehicle_col: str,
     config: dict,
+    provided_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """
-    Permit lookup for unique ETC VRNs:
-      1) permit_scrape_cache table (cross-plaza, kept until replaced)
-      2) Parivahan scrape for remaining VRNs only
-      3) save new scrapes into that table
+    Resolve permit rows from the upload, recent shared caches, then scrape misses.
     """
     from web_scrap_for_permit import scrape_vehicle_details_for_permit
 
@@ -862,13 +957,18 @@ def scrape_permit_for_etc(
         for v in unique_df[vehicle_col].tolist()
         if normalize_vehicle_number(v)
     }
-    cache_hits = pd.DataFrame()
-    hit_keys: set[str] = set()
-    if needed_keys:
+    provided_keys = _permit_vehicle_keys(provided_df, config.get("columns") or {})
+    db_hits = pd.DataFrame()
+    db_hit_keys: set[str] = set()
+    db_query_keys = needed_keys - provided_keys
+    if db_query_keys:
         try:
             from common.permit_scrape_store import fetch_cached_permits
 
-            db_hits = fetch_cached_permits(needed_keys, vehicle_col=vehicle_col)
+            db_hits = fetch_cached_permits(
+                db_query_keys,
+                vehicle_col=vehicle_col,
+            )
         except Exception as exc:  # noqa: BLE001
             print(f"WARNING permit database lookup failed: {exc}", flush=True)
             db_hits = pd.DataFrame()
@@ -876,17 +976,49 @@ def scrape_permit_for_etc(
             db_hits = db_hits.copy()
             db_hits["_key"] = db_hits[vehicle_col].map(normalize_vehicle_number)
             db_hits = (
-                db_hits.loc[db_hits["_key"].isin(needed_keys)]
+                db_hits.loc[db_hits["_key"].isin(db_query_keys)]
                 .drop_duplicates(subset=["_key"], keep="last")
                 .reset_index(drop=True)
             )
-            hit_keys = set(db_hits["_key"].tolist())
-            cache_hits = db_hits.drop(columns=["_key"], errors="ignore")
+            db_hit_keys = set(db_hits["_key"].tolist())
+            db_hits = db_hits.drop(columns=["_key"], errors="ignore")
             print(
-                f"Permit database hits: {len(hit_keys):,} / {len(needed_keys):,}",
+                f"Permit database hits: {len(db_hit_keys):,}",
                 flush=True,
             )
 
+    s3_hits = pd.DataFrame()
+    s3_hit_keys: set[str] = set()
+    cache_dir = _permit_cache_directory()
+    cache_query_keys = needed_keys - provided_keys - db_hit_keys
+    if cache_dir is not None and cache_query_keys:
+        cached = load_permit_cache(cache_dir, config)
+        if not cached.empty:
+            cache_vehicle_col = resolve_vehicle_column(
+                cached,
+                config.get("columns") or {},
+            )
+            cached = _permit_data_rows(cached, config.get("columns") or {})
+            if not cached.empty:
+                cached["_key"] = cached[cache_vehicle_col].map(
+                    normalize_vehicle_number
+                )
+                s3_hits = (
+                    cached.loc[cached["_key"].isin(cache_query_keys)]
+                    .drop_duplicates(subset=["_key"], keep="last")
+                    .drop(columns=["_key"])
+                    .reset_index(drop=True)
+                )
+                if cache_vehicle_col != vehicle_col:
+                    s3_hits = s3_hits.rename(
+                        columns={cache_vehicle_col: vehicle_col}
+                    )
+                s3_hit_keys = _permit_vehicle_keys(
+                    s3_hits,
+                    config.get("columns") or {},
+                )
+
+    hit_keys = provided_keys | db_hit_keys | s3_hit_keys
     remaining = unique_df.copy()
     remaining["_key"] = remaining[vehicle_col].map(normalize_vehicle_number)
     remaining = (
@@ -948,14 +1080,60 @@ def scrape_permit_for_etc(
         )
         if scraped is None:
             scraped = pd.DataFrame()
-        if not scraped.empty:
-            from common.permit_scrape_store import upsert_permit_frame
-
-            upsert_permit_frame(scraped, vehicle_col)
     else:
-        print("All VRNs found in the permit table — scrape skipped.")
+        print("All VRNs found in uploaded/shared permit caches — scrape skipped.")
 
-    frames = [f for f in (cache_hits, scraped) if f is not None and not f.empty]
+    cache_sources = [
+        frame
+        for frame in (scraped, provided_df)
+        if frame is not None and not frame.empty
+    ]
+    cache_delta_frames = [
+        _permit_data_rows(frame, config.get("columns") or {})
+        for frame in cache_sources
+    ]
+    cache_delta_frames = [
+        frame for frame in cache_delta_frames if not frame.empty
+    ]
+    if cache_delta_frames:
+        from common.permit_scrape_store import upsert_permit_frame
+
+        canonical_frames = [
+            _canonical_permit_cache_frame(frame, config.get("columns") or {})
+            for frame in cache_delta_frames
+        ]
+        for frame in canonical_frames:
+            upsert_permit_frame(frame, "Veh Reg No")
+        if cache_dir is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_delta = pd.concat(
+                canonical_frames,
+                ignore_index=True,
+                sort=False,
+            )
+            cache_delta["_key"] = cache_delta["Veh Reg No"].map(
+                normalize_vehicle_number
+            )
+            cache_delta = (
+                cache_delta.loc[cache_delta["_key"].ne("")]
+                .drop_duplicates(subset=["_key"], keep="last")
+                .drop(columns=["_key"])
+                .reset_index(drop=True)
+            )
+            delta_path = cache_dir / (
+                f"permit_scrape_delta_{datetime.now().strftime('%Y%m%dT%H%M%S')}.xlsx"
+            )
+            cache_delta.to_excel(delta_path, index=False)
+            print(
+                f"Wrote {len(cache_delta):,} permit cache row(s): {delta_path}",
+                flush=True,
+            )
+
+    frames = [
+        frame
+        for frame in (db_hits, s3_hits, scraped)
+        if frame is not None and not frame.empty
+    ]
     if not frames:
         return pd.DataFrame()
     if len(frames) == 1:
@@ -1088,19 +1266,44 @@ def attach_permit_data(
 ) -> pd.DataFrame:
     """
     Join permits onto ETC by vehicle number.
-    Prefer PERMIT_FOLDER files; if none, scrape Parivahan.
+    Combine uploaded/shared cached permits and scrape only missing vehicles.
     """
     paths = resolve_permit_paths()
-    if paths:
-        scraped = load_permit_frames(config, paths=paths)
-        print("Using uploaded permit files for this run.")
-    else:
-        print(
-            "No PERMIT_FOLDER upload — using the permit table, "
-            "then scraping remaining VRNs."
+    provided = (
+        _permit_data_rows(
+            load_permit_frames(config, paths=paths),
+            columns_cfg,
         )
-        scraped = scrape_permit_for_etc(etc_df, vehicle_col, config)
-        print(f"Permit rows (table + scrape): {len(scraped):,}")
+        if paths
+        else pd.DataFrame()
+    )
+    if not provided.empty:
+        provided_vehicle_col = resolve_vehicle_column(provided, columns_cfg)
+        if provided_vehicle_col != vehicle_col:
+            provided = provided.rename(
+                columns={provided_vehicle_col: vehicle_col}
+            )
+    if paths:
+        print("Using uploaded permit files alongside recent shared cache data.")
+    else:
+        print("No PERMIT_FOLDER upload — checking shared permit caches.")
+    cached_and_scraped = scrape_permit_for_etc(
+        etc_df,
+        vehicle_col,
+        config,
+        provided_df=provided,
+    )
+    frames = [
+        frame
+        for frame in (provided, cached_and_scraped)
+        if frame is not None and not frame.empty
+    ]
+    scraped = (
+        pd.concat(frames, ignore_index=True, sort=False)
+        if frames
+        else pd.DataFrame()
+    )
+    print(f"Permit rows (upload + cache + scrape): {len(scraped):,}")
 
     enriched = merge_permit_into_etc(etc_df, scraped, vehicle_col, columns_cfg)
     matched = 0

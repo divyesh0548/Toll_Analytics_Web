@@ -215,7 +215,7 @@ def coerce_datetime_value(value) -> Optional[datetime]:
 
 _TIME_HEADER_KEYS = {
     normalize_header_match(name)
-    for name in ("Time", "Txn Time", "Transaction Time")
+    for name in ("Time", "Txn Time", "Transaction Time", "Txn TIME", "TIME")
 }
 _DATE_TIME_HEADER_KEY = normalize_header_match("Date & Time")
 
@@ -496,17 +496,61 @@ def normalize_xlsx_file(file_path: Path, normalization_lookup) -> int:
             sheet_changes = 0
             header_columns: Dict[int, str] = {}
             rows_to_delete: List[int] = []
+            # IDR / plaza exports often use separate DATE + TIME columns.
+            time_col_idx_0: Optional[int] = None
+            date_time_join_logged = False
 
             for row_idx, row in enumerate(
                 ws.iter_rows(min_row=1, max_row=ws.max_row, max_col=ws.max_column),
                 start=1,
             ):
                 row_values = [cell.value for cell in row]
+                if time_col_idx_0 is None:
+                    for idx, value in enumerate(row_values):
+                        if normalize_text(value) in _TIME_HEADER_KEYS:
+                            time_col_idx_0 = idx
+                            break
+
+                # Join clock time into Date & Time before coerce/normalize.
+                joined_write = None
+                if header_columns and time_col_idx_0 is not None:
+                    date_col_0 = next(
+                        (
+                            idx - 1
+                            for idx, name in header_columns.items()
+                            if name == "Date & Time"
+                        ),
+                        None,
+                    )
+                    if (
+                        date_col_0 is not None
+                        and date_col_0 < len(row_values)
+                        and time_col_idx_0 < len(row_values)
+                    ):
+                        combined = _combine_date_and_clock(
+                            row_values[date_col_0],
+                            row_values[time_col_idx_0],
+                        )
+                        if combined is not None:
+                            row_values[date_col_0] = combined
+                            joined_write = (date_col_0 + 1, combined)
+                            if not date_time_join_logged:
+                                print(
+                                    f"[DATE+TIME] Joining TIME into Date & Time "
+                                    f"on {file_path.name} -> {ws.title}.",
+                                    flush=True,
+                                )
+                                date_time_join_logged = True
+
                 updates, drop_row = process_row_values(
                     row_values,
                     normalization_lookup,
                     header_columns,
                 )
+                if joined_write is not None:
+                    join_col, join_value = joined_write
+                    updates = [(c, v) for c, v in updates if c != join_col]
+                    updates.append(joined_write)
 
                 if drop_row:
                     rows_to_delete.append(row_idx)

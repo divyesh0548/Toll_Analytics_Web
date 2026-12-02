@@ -18,4 +18,4 @@ def log_fail(message: str) -> None:
 
 
 def log_api(method: str, path: str, status: int) -> None:
-    print(f"{_ts()}  API {method} {path} → {status}", flush=True)
+    print(f"{_ts()}  API {method} {path} -> {status}", flush=True)

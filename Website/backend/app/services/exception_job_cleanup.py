@@ -18,6 +18,7 @@ from app.models.exception_pipeline import (
     PipelineAuditExceptionOutputFile,
     PlazaMonthlyExceptionInput,
 )
+from app.models.plaza_reference_file import PlazaReferenceFile
 from app.services.exception_job_s3 import delete_keys
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ _WEBSITE_JOB_DIR_RE = re.compile(
 )
 
 # Job-file slots kept on S3 when a job is deleted (outputs for reuse / audit).
-_KEEP_JOB_FILE_SLOTS = frozenset({"output"})
+_KEEP_JOB_FILE_SLOTS = frozenset()
 _SCRAPE_MODE_PN_RE = re.compile(r"\|sm=(live|export)$", re.I)
 
 
@@ -62,7 +63,28 @@ def _protected_output_s3_keys() -> set[str]:
         for row in PipelineAuditExceptionOutputFile.query.all()
         if row.s3_key
     }
-    return staging_keys | monthly_input_keys | final_output_keys | pipeline_output_keys
+    # Separate-job outputs are attached to ExceptionJobFile(slot="output").
+    # They are not audit/pipeline history tables, so protect them explicitly.
+    separate_job_output_keys = {
+        row.s3_key
+        for row in ExceptionJobFile.query.filter(
+            ExceptionJobFile.slot.in_(("output", "full_exempt_final"))
+        ).all()
+        if row.s3_key
+    }
+    reference_keys = {
+        row.s3_key
+        for row in PlazaReferenceFile.query.all()
+        if row.s3_key
+    }
+    return (
+        staging_keys
+        | monthly_input_keys
+        | final_output_keys
+        | pipeline_output_keys
+        | separate_job_output_keys
+        | reference_keys
+    )
 
 
 def _local_job_workspace(job: ExceptionJob) -> Path | None:
@@ -89,6 +111,7 @@ def _local_job_workspace(job: ExceptionJob) -> Path | None:
     code = str(job.program_code or "").strip().lower()
     roots: dict[str, Path] = {
         "e04": e4_program_root() / "jobs",
+        "merge_all_columns": e4_program_root() / "jobs",
         "e05": e5_program_root() / "jobs",
         "e05_group": e5_program_root() / "jobs",
         "e06": e6_program_root() / "jobs",
@@ -146,6 +169,37 @@ def list_local_job_outputs(job: ExceptionJob) -> list[dict]:
             }
         )
     return files
+
+
+def clear_local_job_outputs(job: ExceptionJob) -> None:
+    """Remove generated local outputs for one job without touching staged inputs."""
+    root = _local_job_workspace(job)
+    if root is None:
+        return
+
+    final_path = None
+    if str(job.program_code or "").strip().lower() == "full_exempt_e1_e2_e3_e13_e14":
+        from app.services.exception_pipeline_service import find_full_exempt_final_path
+
+        final_path = find_full_exempt_final_path(
+            root,
+            _SCRAPE_MODE_PN_RE.sub("", str(job.process_name or "")).rstrip("|"),
+        )
+
+    output_dir = root / "output"
+    if output_dir.is_symlink():
+        output_dir.unlink()
+    elif output_dir.is_dir():
+        shutil.rmtree(output_dir)
+    elif output_dir.exists():
+        output_dir.unlink()
+
+    if final_path is not None and final_path.is_file():
+        resolved_root = root.resolve()
+        resolved_final = final_path.resolve()
+        if resolved_root not in resolved_final.parents:
+            raise PermissionError("Full Exempt output is outside the job workspace.")
+        resolved_final.unlink()
 
 
 def resolve_local_job_output(job: ExceptionJob, relative_path: str) -> Path:
@@ -270,7 +324,8 @@ def delete_exception_job(job: ExceptionJob) -> dict:
 
 def cleanup_expired_exception_jobs(*, retention_days: int = JOB_RETENTION_DAYS) -> int:
     """
-    Remove exception_jobs (any status) older than retention_days.
+    Remove old non-successful exception_jobs.
+    Successful jobs and their attached output files are retained indefinitely.
 
     - Deletes DB job rows (cascades exception_job_files).
     - Deletes job input objects from S3 when safe.
@@ -282,7 +337,10 @@ def cleanup_expired_exception_jobs(*, retention_days: int = JOB_RETENTION_DAYS) 
     days = max(1, int(retention_days))
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     jobs = (
-        ExceptionJob.query.filter(ExceptionJob.created_at < cutoff)
+        ExceptionJob.query.filter(
+            ExceptionJob.created_at < cutoff,
+            ExceptionJob.status != "succeeded",
+        )
         .order_by(ExceptionJob.id.asc())
         .all()
     )

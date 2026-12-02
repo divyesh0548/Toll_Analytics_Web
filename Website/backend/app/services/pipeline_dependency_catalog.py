@@ -87,6 +87,18 @@ MONTHLY_INPUT_SLOTS: list[dict] = [
         "accept": ".xlsx,.xls,.xlsm",
         "user_upload": False,  # system-produced; not a primary upload slot
     },
+    {
+        "key": "invalid_table",
+        "label": "Valid / Invalid — invalid table",
+        "description": (
+            "Produced by Valid / Invalid Lookup and reused by E05 "
+            "when both processes are selected."
+        ),
+        "required_hint": "Produced by Valid / Invalid Lookup → reused by E05",
+        "multiple": False,
+        "accept": ".csv",
+        "user_upload": False,
+    },
 ]
 
 # program_code → required monthly slots + mapping into exception_job file slots.
@@ -119,6 +131,16 @@ PIPELINE_PROGRAMS: list[dict] = [
         "produces_slots": [],
     },
     {
+        "code": "valid_invalid_lookup",
+        "label": "Valid / Invalid Lookup",
+        "sort_order": 25,
+        "requires_pipeline_plaza_key": False,
+        "required_slots": ["etc"],
+        "optional_slots": [],
+        "slot_map": {"etc": "lifecycle"},
+        "produces_slots": ["invalid_table"],
+    },
+    {
         "code": "e05",
         "label": "E05 — Incorrect FASTag issuance",
         "sort_order": 30,
@@ -126,10 +148,11 @@ PIPELINE_PROGRAMS: list[dict] = [
         # ETC is required. A scraped IHMCL file is optional; without it the
         # worker live-scrapes so a scrape run can be tested.
         "required_slots": ["etc"],
-        "optional_slots": ["scraped"],
+        "optional_slots": ["scraped", "invalid_table"],
         "slot_map": {
             "etc": "lifecycle",
             "scraped": "ihmcl",
+            "invalid_table": "invalid_table",
         },
         "produces_slots": [],
     },

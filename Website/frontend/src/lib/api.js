@@ -171,6 +171,10 @@ export function updatePlaza(plazaIdentifier, payload) {
   })
 }
 
+export function deletePlaza(plazaIdentifier) {
+  return request(`/api/plazas/${plazaIdentifier}`, { method: 'DELETE' })
+}
+
 export function getPlazaNumbers(plazaIdentifier, period = 'mtd', range = {}) {
   const params = new URLSearchParams()
   params.set('period', period)
@@ -230,12 +234,20 @@ export function getExceptionPipelineCatalog() {
   return request('/api/exception-pipeline/catalog')
 }
 
-export function getExceptionPipelinePeriod({ plazaIdentifier, year, month }) {
+export function getExceptionPipelinePeriod({
+  plazaIdentifier,
+  year,
+  month,
+  pruneMissing = true,
+  includeScrapePreview = true,
+} = {}) {
   const params = new URLSearchParams({
     plaza_identifier: plazaIdentifier,
     year: String(year),
     month: String(month),
   })
+  params.set('prune_missing', pruneMissing ? '1' : '0')
+  params.set('include_scrape_preview', includeScrapePreview ? '1' : '0')
   return request(`/api/exception-pipeline/period?${params.toString()}`)
 }
 
@@ -300,6 +312,60 @@ export async function uploadExceptionPipelineInput({
 
 export function deleteExceptionPipelineInput(fileId) {
   return request(`/api/exception-pipeline/inputs/${fileId}`, { method: 'DELETE' })
+}
+
+export function downloadExceptionPipelineInput(fileId) {
+  return request(`/api/exception-pipeline/inputs/${fileId}/download`)
+}
+
+export function getIdrStatus() {
+  return request('/api/idr/status')
+}
+
+export function listIdrPlazas() {
+  return request('/api/idr/plazas')
+}
+
+export function listIdrScopes() {
+  return request('/api/idr/scopes')
+}
+
+export function listIdrIntervals({ plazaName, scopeName } = {}) {
+  const params = new URLSearchParams({
+    plaza_name: plazaName || '',
+    scope_name: scopeName || '',
+  })
+  return request(`/api/idr/intervals?${params.toString()}`)
+}
+
+export function listIdrDocuments({
+  plazaName,
+  scopeName,
+  year,
+  month,
+  reqId,
+} = {}) {
+  const params = new URLSearchParams({
+    plaza_name: plazaName || '',
+    scope_name: scopeName || '',
+    year: String(year || ''),
+    month: String(month || ''),
+  })
+  if (reqId) params.set('req_id', reqId)
+  return request(`/api/idr/documents?${params.toString()}`)
+}
+
+export function importIdrDocuments({ plazaIdentifier, year, month, jobUuid, items }) {
+  return request('/api/idr/import', {
+    method: 'POST',
+    body: JSON.stringify({
+      plaza_identifier: plazaIdentifier,
+      job_uuid: jobUuid,
+      year,
+      month,
+      items,
+    }),
+  })
 }
 
 export function createExceptionPipelineBatch(payload) {
@@ -455,10 +521,20 @@ export function listExemptFinalFiles(plazaIdentifier, limit = 20) {
   return request(`/api/exception-jobs/exempt-final-files?${params.toString()}`)
 }
 
-export function attachExemptFinalFile(jobUuid, monthlyInputId) {
+export function attachExceptionJobReference(jobUuid, referenceId, kind) {
+  return request(`/api/exception-jobs/${jobUuid}/attach-reference`, {
+    method: 'POST',
+    body: JSON.stringify({ reference_id: referenceId, kind }),
+  })
+}
+
+export function attachExemptFinalFile(jobUuid, monthlyInputId, jobFileId) {
   return request(`/api/exception-jobs/${jobUuid}/attach-exempt-final`, {
     method: 'POST',
-    body: JSON.stringify({ monthly_input_id: monthlyInputId }),
+    body: JSON.stringify({
+      monthly_input_id: monthlyInputId,
+      job_file_id: jobFileId,
+    }),
   })
 }
 
@@ -552,10 +628,11 @@ export function deleteExceptionJob(jobUuid) {
   })
 }
 
-export function startExceptionJob(jobUuid, { scrapeMode } = {}) {
+export function startExceptionJob(jobUuid, { scrapeMode, rerun = false } = {}) {
   const mode = String(scrapeMode || '').trim().toLowerCase()
   const body = {
     scrape_mode: mode === 'export' ? 'export' : 'live',
+    ...(rerun ? { rerun: true } : {}),
   }
   return request(`/api/exception-jobs/${jobUuid}/start`, {
     method: 'POST',
@@ -598,6 +675,36 @@ export async function downloadExceptionJobOutput(jobUuid, relativePath, fileName
   const link = document.createElement('a')
   link.href = url
   link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+
+export async function downloadExceptionJobOutputsZip(jobUuid, files) {
+  const params = new URLSearchParams()
+  for (const file of files) {
+    if (file.s3_key && file.id != null) params.append('output_id', String(file.id))
+    else if (file.relative_path) params.append('path', file.relative_path)
+  }
+  const token = getToken()
+  const response = await fetch(
+    `${API_BASE}/api/exception-jobs/${jobUuid}/outputs/download-zip?${params.toString()}`,
+    { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+  )
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}))
+    const error = new Error(data.error || `Request failed (${response.status})`)
+    error.status = response.status
+    throw error
+  }
+  const blob = await response.blob()
+  const disposition = response.headers.get('Content-Disposition') || ''
+  const match = disposition.match(/filename="?([^";]+)"?/)
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = match?.[1] || 'job_outputs.zip'
   document.body.appendChild(link)
   link.click()
   link.remove()
