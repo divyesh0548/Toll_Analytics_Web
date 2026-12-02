@@ -32,6 +32,9 @@ class Plaza(db.Model):
     )
     plaza_name = db.Column(db.String(255), nullable=False)
     plaza_code = db.Column(db.String(100), nullable=True)
+    # Exception-program identifiers formerly maintained in shared JSON files.
+    entity_name = db.Column(db.String(100), nullable=True, index=True)
+    pipeline_plaza_key = db.Column(db.String(100), nullable=True, index=True)
     chainage = db.Column(db.String(100), nullable=True)
     district_state = db.Column(db.String(255), nullable=True)
     latitude = db.Column(db.String(50), nullable=True)
@@ -67,6 +70,8 @@ class Plaza(db.Model):
             "spv_identifier": self.spv_identifier,
             "plaza_name": self.plaza_name,
             "plaza_code": self.plaza_code,
+            "entity_name": self.entity_name,
+            "pipeline_plaza_key": self.pipeline_plaza_key,
             "chainage": self.chainage,
             "district_state": self.district_state,
             "latitude": self.latitude,

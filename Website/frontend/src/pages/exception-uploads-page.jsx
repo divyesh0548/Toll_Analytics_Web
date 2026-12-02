@@ -18,6 +18,8 @@ import { SearchableSelect } from '@/components/ui/searchable-select'
 import { useAuth } from '@/components/auth-provider'
 import { LocalOutputDownloads } from '@/components/local-output-downloads'
 import { IdrFetchDialog } from '@/components/idr-fetch-dialog'
+import { MappingConfigDialog } from '@/components/mapping-config-dialog'
+import { PlazaReferenceFilesDialog } from '@/components/plaza-reference-files-dialog'
 import {
   attachExemptFinalFile,
   attachExceptionJobReference,
@@ -174,7 +176,7 @@ function SlotPendingUpload({
 }
 
 export function ExceptionUploadsPage() {
-  const { publishExceptionResults } = useAuth()
+  const { canWrite, publishExceptionResults } = useAuth()
   const [programs, setPrograms] = useState([])
   const [pipelineKeys, setPipelineKeys] = useState([])
   const [plazaPipelineMap, setPlazaPipelineMap] = useState({})
@@ -212,6 +214,8 @@ export function ExceptionUploadsPage() {
   const [jobSelectMode, setJobSelectMode] = useState(false)
   const [selectedJobUuids, setSelectedJobUuids] = useState(() => new Set())
   const [idrOpen, setIdrOpen] = useState(false)
+  const [configOpen, setConfigOpen] = useState(false)
+  const [referenceFilesOpen, setReferenceFilesOpen] = useState(false)
 
   const activeProcess = selectedProcess || processesFor(selectedProgram)[0] || null
   const recentJobs = useMemo(() => jobs.slice(0, 20), [jobs])
@@ -1037,7 +1041,33 @@ export function ExceptionUploadsPage() {
             ), then start a job. E01–E03 / E13–E14 share one Full Exempt pipeline.
           </p>
         </div>
+        {canWrite ? (
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" onClick={() => setConfigOpen(true)}>
+              Config
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setReferenceFilesOpen(true)}
+            >
+              Configure rates and other files
+            </Button>
+          </div>
+        ) : null}
       </div>
+
+      {canWrite ? (
+        <>
+          <MappingConfigDialog open={configOpen} onClose={() => setConfigOpen(false)} />
+          <PlazaReferenceFilesDialog
+            open={referenceFilesOpen}
+            onClose={() => setReferenceFilesOpen(false)}
+            plazas={plazas}
+            initialPlazaIdentifier={plazaIdentifier}
+          />
+        </>
+      ) : null}
 
       {error ? (
         <Card>
@@ -1234,10 +1264,9 @@ export function ExceptionUploadsPage() {
                         onChange={setPlazaIdentifier}
                         placeholder="Select plaza…"
                       />
-                      {(activeProcess?.uses_entity_map ?? selectedProgram.uses_entity_map) ? (
+                      {(activeProcess?.requires_entity_name ?? selectedProgram.requires_entity_name) ? (
                         <p className="text-small text-muted-foreground">
-                          Entity name for rates / downloads is resolved from{' '}
-                          <code className="text-small">plaza_entity_map.json</code>.
+                          Entity name for rates and downloads is configured on the plaza record.
                         </p>
                       ) : null}
                     </div>

@@ -17,7 +17,7 @@ FULL_EXEMPT_PROGRAM = {
     "enabled": True,
     # Needs codes_dump / annexure plaza key in addition to Website plaza.
     "requires_pipeline_plaza_key": True,
-    "uses_entity_map": False,
+    "requires_entity_name": False,
     "input_slots": [
         {
             "key": "lc_etc",
@@ -67,11 +67,10 @@ FULL_EXEMPT_PROGRAM = {
 }
 
 # Placeholders for other exception programs (wired later).
-# uses_entity_map=True → Website only asks for plaza; entity_name comes from
-# Exeption Programs/common/plaza_entity_map.json.
+# requires_entity_name=True → Website gets entity_name from the plaza master record.
 _PLACEHOLDER_DEFAULTS = {
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": True,
+    "requires_entity_name": True,
     "input_slots": [],
 }
 
@@ -81,13 +80,13 @@ E04_PROGRAM = {
     "description": (
         "Upload pass files; ETC/VRN are downloaded automatically when needed. "
         "Updates E04 metrics and uploads merged output to S3. "
-        "Plaza only — entity_name from plaza_entity_map.json."
+        "Plaza only — exception entity name is stored on the plaza record."
     ),
     "group_exception_codes": ["E04"],
     "group_exception_type_ids": [4],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": True,
+    "requires_entity_name": True,
     "updates_metrics": True,
     "input_slots": [
         {
@@ -115,7 +114,7 @@ E05_PROGRAM = {
     "group_exception_type_ids": [5],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": False,
+    "requires_entity_name": False,
     "updates_metrics": True,
     "produces_staging_invalid": False,
     "allows_staging_invalid_pick": False,
@@ -162,7 +161,7 @@ VALID_INVALID_PROGRAM = {
     "group_exception_type_ids": [],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": True,
+    "requires_entity_name": True,
     "updates_metrics": False,
     "produces_staging_invalid": True,
     "input_slots": [
@@ -184,13 +183,13 @@ E06_PROGRAM = {
         "If omitted, Start asks: live Parivahan scrape, or download vehicles to "
         "scrape offline (job stops so you can attach permits later). "
         "Updates E06 metrics and uploads enriched output to S3. "
-        "Plaza only — entity_name from plaza_entity_map.json."
+        "Plaza only — exception entity name is stored on the plaza record."
     ),
     "group_exception_codes": ["E06"],
     "group_exception_type_ids": [6],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": True,
+    "requires_entity_name": True,
     "updates_metrics": True,
     "may_live_scrape": True,
     "scrape_slot": "permit",
@@ -231,7 +230,7 @@ E07_PROGRAM = {
     "group_exception_type_ids": [7],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": False,
+    "requires_entity_name": False,
     "updates_metrics": True,
     "input_slots": [
         {
@@ -256,7 +255,7 @@ E09_PROGRAM = {
     "group_exception_type_ids": [9],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": False,
+    "requires_entity_name": False,
     "updates_metrics": True,
     "input_slots": [
         {
@@ -275,13 +274,13 @@ E11_PROGRAM = {
     "description": (
         "Upload VRN files. Builds monthly AVC pivot by vehicle, stores the "
         "right-class percentage for E11 metrics, and uploads monthly_right_avc.csv "
-        "to S3. Plaza only — entity_name from plaza_entity_map.json."
+        "to S3. Plaza only — exception entity name is stored on the plaza record."
     ),
     "group_exception_codes": ["E11"],
     "group_exception_type_ids": [11],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": True,
+    "requires_entity_name": True,
     "updates_metrics": True,
     "input_slots": [
         {
@@ -301,13 +300,13 @@ E10_PROGRAM = {
         "Upload VRN and ETC for the same period. Attaches checkpost weight, "
         "computes overweight segments E10-A/B/C, updates metrics for E10 and "
         "segments, and uploads three segment CSVs to S3 (not one combined file). "
-        "Plaza only — entity_name from plaza_entity_map.json."
+        "Plaza only — exception entity name is stored on the plaza record."
     ),
     "group_exception_codes": ["E10", "E10-A", "E10-B", "E10-C"],
     "group_exception_type_ids": [10],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": True,
+    "requires_entity_name": True,
     "updates_metrics": True,
     "input_slots": [
         {
@@ -334,14 +333,14 @@ E15_PROGRAM = {
         "Upload From-plaza exempt files and To-plaza VRN. Merges on vehicle + "
         "side, keeps MATCH=Yes and non-EXEMPT payment, applies To-plaza rates, "
         "updates E15 metrics, and uploads from_to_combined.xlsx to S3 "
-        "(month from Date & Time). Plaza only — entity_name from plaza_entity_map. "
+        "(month from Date & Time). Plaza only — exception entity name is stored on the plaza record. "
         "From-plaza can reuse a Full Exempt *_final.xlsx already generated for this plaza."
     ),
     "group_exception_codes": ["E15"],
     "group_exception_type_ids": [15],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": True,
+    "requires_entity_name": True,
     "updates_metrics": True,
     # Reuse Full Exempt finals registered as plaza_monthly_exception_inputs
     # (slot=full_exempt_final) after Exempt Query — Full Process succeeds.
@@ -377,7 +376,7 @@ MERGE_ALL_COLUMNS_PROGRAM = {
     "group_exception_type_ids": [],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "uses_entity_map": False,
+    "requires_entity_name": False,
     "updates_metrics": False,
     "require_exactly_one_slot_group": ["vrn", "etc", "pass"],
     "input_slots": [
@@ -540,27 +539,14 @@ def load_pipeline_plaza_keys() -> list[str]:
 
 def load_plaza_identifier_to_pipeline_key() -> dict[str, str]:
     """
-    plaza_identifier UUID → Full Exempt plaza key (BASSI, ODAKHI, …).
-    Sourced from annexure_plaza_config.json plaza_identifiers (non-empty only).
+    plaza_identifier UUID → Full Exempt plaza key stored on the plaza record.
     """
-    import sys
+    from app.models.plaza import Plaza
 
-    final_dir = (
-        exempt_portal_root()
-        / "Scripts"
-        / "Excempy_Query"
-        / "Final_7_scripts"
-    )
-    if str(final_dir) not in sys.path:
-        sys.path.insert(0, str(final_dir))
-    try:
-        from annexure_plaza_config import get_plaza_identifier_map  # noqa: WPS433
-    except Exception:  # noqa: BLE001
-        return {}
     return {
-        str(identifier).strip(): str(plaza_key).strip().upper()
-        for plaza_key, identifier in get_plaza_identifier_map().items()
-        if str(identifier).strip() and str(plaza_key).strip()
+        str(row.plaza_identifier).strip(): str(row.pipeline_plaza_key).strip().upper()
+        for row in Plaza.query.filter(Plaza.pipeline_plaza_key.isnot(None)).all()
+        if str(row.pipeline_plaza_key or "").strip()
     }
 
 

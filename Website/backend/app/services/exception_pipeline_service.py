@@ -218,8 +218,8 @@ def create_batch(
             pipeline_plaza_key or ""
         ).strip():
             raise ValueError(
-                f"No Full Exempt plaza key mapped for this plaza. "
-                f"Set plaza_identifiers in annexure_plaza_config.json "
+                f"No Full Exempt program key is configured for this plaza. "
+                f"Edit the plaza and set its Full Exempt program key "
                 f"(required for {code})."
             )
         if code == "full_exempt_e1_e2_e3_e13_e14":

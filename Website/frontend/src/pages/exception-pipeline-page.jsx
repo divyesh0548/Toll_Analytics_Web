@@ -893,7 +893,7 @@ export function ExceptionPipelinePage() {
             <p className="w-full text-small text-muted-foreground">
               {mappedPipelineKey
                 ? `Full Exempt key: ${mappedPipelineKey} (from plaza)`
-                : 'No Full Exempt key mapped for this plaza yet — Full Exempt checks will need annexure_plaza_config.json.'}
+                : 'No Full Exempt program key is configured for this plaza yet. Edit the plaza to set it.'}
             </p>
           ) : null}
         </CardContent>

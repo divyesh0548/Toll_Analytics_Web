@@ -69,7 +69,7 @@ from app.services.exception_program_catalog import (
     exempt_portal_root,
     valid_invalid_script_dir,
 )
-from app.services.plaza_entity_map import require_entity_name
+from app.services.plaza_program_settings import require_entity_name
 from app.services.staging_output_cleanup import cleanup_expired_staging_outputs
 
 logger = logging.getLogger(__name__)
@@ -1613,6 +1613,7 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
     output_file = output_dir / "merged_pass_files.xlsx"
     env = _build_e4_subprocess_env()
+    env["E4_ENTITY_NAME"] = entity_name
     child = _popen_job(
         [
             sys.executable,

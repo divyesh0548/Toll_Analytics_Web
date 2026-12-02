@@ -4,10 +4,6 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from io import BytesIO
-from pathlib import Path
-import json
-import os
-import tempfile
 
 from flask import Blueprint, jsonify, request, send_file
 
@@ -85,6 +81,10 @@ def _apply_plaza_fields(plaza: Plaza, data: dict) -> None:
     plaza.spv_identifier = spv_identifier
     plaza.plaza_name = plaza_name
     plaza.plaza_code = (data.get("plaza_code") or "").strip() or None
+    plaza.entity_name = (data.get("entity_name") or "").strip() or None
+    plaza.pipeline_plaza_key = (
+        (data.get("pipeline_plaza_key") or "").strip().upper() or None
+    )
     plaza.chainage = (data.get("chainage") or "").strip() or None
     plaza.district_state = (data.get("district_state") or "").strip() or None
     plaza.latitude = (data.get("latitude") or "").strip() or None
@@ -452,72 +452,6 @@ def delete_plaza(plaza_identifier: str):
     except Exception as exc:  # noqa: BLE001
         cleanup_warnings.append("Analytics database rows may still remain.")
         log_fail(f"plaza delete analytics cleanup failed for {plaza_identifier}: {exc}")
-
-    # Remove UUID-keyed exception-program config entries as well as DB records.
-    try:
-        from app.services.repo_paths import exception_programs_root
-        from app.services.exception_program_catalog import exempt_portal_root
-
-        def save_json(path: Path, payload: dict) -> None:
-            if not path.is_file():
-                return
-            fd, temp_name = tempfile.mkstemp(prefix=f"{path.stem}_", suffix=".tmp", dir=path.parent)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(payload, handle, ensure_ascii=False, indent=2)
-                    handle.write("\n")
-                os.replace(temp_name, path)
-            finally:
-                if os.path.exists(temp_name):
-                    os.unlink(temp_name)
-
-        entity_map_path = exception_programs_root() / "common" / "plaza_entity_map.json"
-        if entity_map_path.is_file():
-            entity_map = json.loads(entity_map_path.read_text(encoding="utf-8"))
-            (entity_map.get("plaza_identifier_to_entity_name") or {}).pop(
-                plaza_identifier, None
-            )
-            save_json(entity_map_path, entity_map)
-
-        annexure_path = (
-            exempt_portal_root()
-            / "Scripts" / "Excempy_Query" / "Final_7_scripts"
-            / "annexure_plaza_config.json"
-        )
-        if annexure_path.is_file():
-            annexure = json.loads(annexure_path.read_text(encoding="utf-8"))
-            identifiers = annexure.get("plaza_identifiers") or {}
-            matching_keys = [
-                key for key, value in identifiers.items()
-                if str(value or "").strip() == plaza_identifier
-            ]
-            configured_files = []
-            for key in matching_keys:
-                identifiers.pop(key, None)
-                rates_files = annexure.get("rates_files") or {}
-                approved_files = annexure.get("approved_exemption_files") or {}
-                configured_files.extend(
-                    [
-                        (key, "RatesAfter April", rates_files.pop(key, None)),
-                        (key, "Approved Exmption", approved_files.pop(key, None)),
-                    ]
-                )
-            save_json(annexure_path, annexure)
-            for key, folder, filename in configured_files:
-                if not filename:
-                    continue
-                remaining = annexure.get(
-                    "rates_files" if folder == "RatesAfter April" else "approved_exemption_files"
-                ) or {}
-                if filename in remaining.values():
-                    continue
-                candidate = (annexure_path.parent.parent / folder / Path(filename).name).resolve()
-                safe_root = (annexure_path.parent.parent / folder).resolve()
-                if safe_root == candidate.parent and candidate.is_file():
-                    candidate.unlink()
-    except Exception as exc:  # noqa: BLE001
-        cleanup_warnings.append("Some plaza-specific program configuration could not be removed.")
-        log_fail(f"plaza delete config cleanup failed for {plaza_identifier}: {exc}")
 
     log_ok(f"deleted plaza {plaza_identifier}; removed {len(object_keys)} stored file(s)")
     return jsonify({"deleted": True, "file_count": len(object_keys), "warnings": cleanup_warnings})

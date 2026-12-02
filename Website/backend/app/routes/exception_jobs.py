@@ -41,7 +41,7 @@ from app.services.exception_program_catalog import (
     load_plaza_identifier_to_pipeline_key,
     resolve_pipeline_plaza_key,
 )
-from app.services.plaza_entity_map import resolve_entity_name
+from app.services.plaza_program_settings import resolve_entity_name
 from app.utils.api_log import log_fail, log_ok
 from config import Config
 
@@ -480,16 +480,15 @@ def create_job():
                 400,
             )
     else:
-        # E4-style programs: Website plaza only; entity_name from shared map.
+        # Entity-dependent programs read their entity key from plaza master.
         pipeline_plaza_key = pipeline_plaza_key or str(plaza.plaza_name or "").strip().upper()
-        if program.get("uses_entity_map") and not resolve_entity_name(plaza_identifier):
+        if program.get("requires_entity_name") and not resolve_entity_name(plaza_identifier):
             return (
                 jsonify(
                     {
                         "error": (
-                            f"No entity_name mapped for plaza {plaza.plaza_name!r} "
-                            f"({plaza_identifier}). Add it in "
-                            "Exeption Programs/common/plaza_entity_map.json."
+                            f"No exception entity name configured for plaza {plaza.plaza_name!r} "
+                            f"({plaza_identifier}). Edit the plaza and set its Exception entity name."
                         ),
                     }
                 ),

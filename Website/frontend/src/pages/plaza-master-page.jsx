@@ -23,6 +23,8 @@ const emptyForm = () => ({
   spv_identifier: '',
   plaza_name: '',
   plaza_code: '',
+  entity_name: '',
+  pipeline_plaza_key: '',
   chainage: '',
   district_state: '',
   latitude: '',
@@ -42,6 +44,8 @@ function toForm(plaza) {
     spv_identifier: plaza.spv_identifier || '',
     plaza_name: plaza.plaza_name || '',
     plaza_code: plaza.plaza_code || '',
+    entity_name: plaza.entity_name || '',
+    pipeline_plaza_key: plaza.pipeline_plaza_key || '',
     chainage: plaza.chainage || '',
     district_state: plaza.district_state || '',
     latitude: plaza.latitude || '',
@@ -267,6 +271,20 @@ export function PlazaMasterPage() {
             <Input
               value={form.plaza_code}
               onChange={(e) => updateField('plaza_code', e.target.value)}
+            />
+          </Field>
+          <Field label="Exception entity name">
+            <Input
+              value={form.entity_name}
+              onChange={(e) => updateField('entity_name', e.target.value)}
+              placeholder="Used by programs that need a data entity key"
+            />
+          </Field>
+          <Field label="Full Exempt program key">
+            <Input
+              value={form.pipeline_plaza_key}
+              onChange={(e) => updateField('pipeline_plaza_key', e.target.value.toUpperCase())}
+              placeholder="For example, BASSI"
             />
           </Field>
           <Field label="Chainage">
