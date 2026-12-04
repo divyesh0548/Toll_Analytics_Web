@@ -972,11 +972,6 @@ export function ExceptionUploadsPage() {
   const ratesDefault = serverDefaults?.rates
   const approvedDefault = serverDefaults?.approved_exemption
   const hasRatesForStart = jobSlots.has('rates')
-  const needsApprovedForStart =
-    Boolean(approvedDefault?.uses_approved_script)
-  const hasApprovedForStart =
-    jobSlots.has('approved_exemption') ||
-    Boolean(approvedDefault?.exists)
   const hasUnattachedReferenceSelection = Object.entries(
     selectedReferenceIds,
   ).some(
@@ -986,7 +981,6 @@ export function ExceptionUploadsPage() {
     selectedProgram?.code === FULL_EXEMPT_CODE &&
     (
       !hasRatesForStart ||
-      (needsApprovedForStart && !hasApprovedForStart) ||
       hasUnattachedReferenceSelection
     )
 
@@ -1642,13 +1636,11 @@ export function ExceptionUploadsPage() {
                         ) : null}
 
                         {slot.key === 'approved_exemption' &&
-                        selectedProgram?.code !== FULL_EXEMPT_CODE &&
-                        defaults?.uses_approved_script &&
+                        selectedProgram?.code === FULL_EXEMPT_CODE &&
                         !hasServerFile &&
                         !hasOverrideUpload ? (
-                          <p className="text-small text-destructive">
-                            This plaza cannot run Exempt Query until an Approved exemption
-                            file that covers the period is uploaded.
+                          <p className="text-small text-muted-foreground">
+                            Optional. Exempt Query can run without an Approved exemption workbook.
                           </p>
                         ) : null}
 

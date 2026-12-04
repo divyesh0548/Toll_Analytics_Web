@@ -507,18 +507,13 @@ export function ExceptionPipelinePage() {
 
   const analyticsReady = Boolean(period?.analytics_ready)
   const fullExemptSelected = selectedCodes.includes(FULL_EXEMPT_CODE)
-  const approvedBlocksRun = Boolean(
-    fullExemptSelected && referenceStatus?.approved_exemption?.blocks_run,
-  )
   const ratesBlockRun = Boolean(
     fullExemptSelected &&
       referenceStatus &&
       !referenceStatus.rates?.exists,
   )
-  const referenceBlockMessage = approvedBlocksRun
-    ? 'Exempt Query needs an Approved exemption file that covers this month. Upload it with Configure rates and other files.'
-    : ratesBlockRun
-      ? 'A Rates workbook covering this month is required. Upload or attach one with Configure rates and other files.'
+  const referenceBlockMessage = ratesBlockRun
+    ? 'A Rates workbook covering this month is required. Upload or attach one with Configure rates and other files.'
       : ''
   const canStart =
     Boolean(plazaIdentifier) &&
@@ -1162,9 +1157,6 @@ export function ExceptionPipelinePage() {
                     'No Full Exempt file for this month. Select E15 to run Full Exempt as well.'
                 } else if (!p.enabled) {
                   statusText = `Missing: ${(p.missing_slots || []).map(slotLabel).join(', ') || 'inputs'}`
-                } else if (p.code === FULL_EXEMPT_CODE && approvedBlocksRun) {
-                  statusText =
-                    'Needs an Approved exemption file that covers this month. Upload it with Configure rates and other files.'
                 } else if (p.code === FULL_EXEMPT_CODE && ratesBlockRun) {
                   statusText =
                     'A Rates workbook covering this month is required. Upload or attach one with Configure rates and other files.'
@@ -1185,7 +1177,7 @@ export function ExceptionPipelinePage() {
                   key={p.code}
                   className={`flex items-start gap-3 rounded-sm border border-border p-3 ${
                     choosable &&
-                    !(p.code === FULL_EXEMPT_CODE && (approvedBlocksRun || ratesBlockRun))
+                    !(p.code === FULL_EXEMPT_CODE && ratesBlockRun)
                       ? ''
                       : 'opacity-55'
                   }`}
@@ -1198,13 +1190,13 @@ export function ExceptionPipelinePage() {
                       busy ||
                       (!choosable && !selectedCodes.includes(p.code)) ||
                       (p.code === FULL_EXEMPT_CODE &&
-                        (approvedBlocksRun || ratesBlockRun) &&
+                        ratesBlockRun &&
                         !selectedCodes.includes(p.code))
                     }
                     onChange={() => {
                       if (
                         p.code === FULL_EXEMPT_CODE &&
-                        (approvedBlocksRun || ratesBlockRun) &&
+                        ratesBlockRun &&
                         !selectedCodes.includes(p.code)
                       ) {
                         return

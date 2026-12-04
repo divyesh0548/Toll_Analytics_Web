@@ -23,13 +23,14 @@ from app.services.pipeline_dependency_catalog import (
     evaluate_program_availability,
     get_pipeline_program,
 )
+from app.services.worker_settings import exception_job_max_parallel
 
 ANALYTICS_PROGRAM_CODE = ANALYTICS_VRN_ETC_PROGRAM["code"]
 ANALYTICS_SLOT_MAP = {"vrn": "vrn", "etc": "etc"}
 
 # Match exception_job_worker max_parallel: keep this many exception steps in flight.
 # (Plaza analytics is a separate parallel track and shares the same workers.)
-PIPELINE_EXCEPTION_MAX_PARALLEL = 2
+PIPELINE_EXCEPTION_MAX_PARALLEL = exception_job_max_parallel()
 
 logger = logging.getLogger(__name__)
 

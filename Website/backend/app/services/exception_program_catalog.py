@@ -616,7 +616,7 @@ def load_annexure_server_defaults(
     rates_payload = _file_cover_payload(rates)
     approved_payload = _file_cover_payload(approved)
     approved_payload["uses_approved_script"] = uses_approved
-    approved_payload["blocks_run"] = bool(uses_approved and approved is None)
+    approved_payload["blocks_run"] = False
     return {
         "pipeline_plaza_key": key,
         "plaza_identifier": identifier or None,

@@ -142,22 +142,11 @@ def full_exempt_reference_block_reason(
     """
     Website Exempt Query does not read local rate or approved-exemption workbooks.
 
-    A user-uploaded rates workbook must cover the period. A plaza that needs
-    an approved-exemption file cannot run unless that file was uploaded.
+    A user-uploaded rates workbook must cover the period. Approved-exemption
+    workbooks are optional inputs; the selected annexure script can skip
+    approved-file separation when none is supplied.
     """
-    key = str(pipeline_plaza_key or "").strip().upper()
     identifier = str(plaza_identifier or "").strip()
-    if plaza_requires_approved_exemption(key):
-        approved = (
-            find_covering(identifier, "approved_exemption", start, end)
-            if identifier and not has_approved_upload
-            else None
-        )
-        if not has_approved_upload and approved is None:
-            return (
-                "This plaza’s Exempt Query needs an Approved exemption file that "
-                "covers this period. Upload it with Configure rates and other files."
-            )
     rates = (
         find_covering(identifier, "rates", start, end)
         if identifier and not has_rates_upload

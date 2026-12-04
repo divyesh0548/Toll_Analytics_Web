@@ -71,6 +71,7 @@ from app.services.exception_program_catalog import (
 )
 from app.services.plaza_program_settings import require_entity_name
 from app.services.staging_output_cleanup import cleanup_expired_staging_outputs
+from app.services.worker_settings import exception_job_max_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ _active_children: set[subprocess.Popen] = set()
 _pending_scrape_modes_lock = threading.Lock()
 # Survives progress_message overwrites within this process (gunicorn 1 worker).
 _pending_scrape_modes: dict[str, str] = {}
-_WORKER_MAX_PARALLEL = 2
+_WORKER_MAX_PARALLEL = exception_job_max_parallel()
 _last_staging_cleanup_at: float = 0.0
 _STAGING_CLEANUP_INTERVAL_SEC = 3600
 _last_job_cleanup_at: float = 0.0

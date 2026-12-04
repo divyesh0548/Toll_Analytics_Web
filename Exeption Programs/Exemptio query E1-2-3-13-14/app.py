@@ -2339,11 +2339,6 @@ def _run_annexure_after_final(
         use_approved = approved_file is not None or uses_approved_exemption_script(
             plaza_name
         )
-        if use_approved and approved_file is None:
-            return False, (
-                f"Plaza '{plaza_name}' needs an Approved Exemption file that covers "
-                "this period. Upload it with Configure rates and other files."
-            )
     else:
         use_approved = uses_approved_exemption_script(plaza_name)
         approved_file = None
@@ -2351,11 +2346,6 @@ def _run_annexure_after_final(
             approved_file = resolve_approved_exemption_file(
                 plaza_name, approved_override
             )
-            if not approved_file:
-                return False, (
-                    f"Plaza '{plaza_name}' requires an Approved Exemption file. "
-                    "Upload one, or add/fix the default mapping in annexure_plaza_config.json."
-                )
 
     annexure_output_dir = Path(annexure_output_dir)
     annexure_output_dir.mkdir(parents=True, exist_ok=True)
@@ -4428,11 +4418,6 @@ def _annexure_ready_for_plaza(plaza_name, concessionaire_files, rates_override_f
     if not concessionaire_files:
         return False, "Upload at least one Concessionaire / Project Vehicle file."
     from_s3 = os.environ.get("FULL_EXEMPT_REFERENCE_FROM_S3", "").strip() == "1"
-    if from_s3 and uses_approved_exemption_script(plaza_name) and not approved_override_files:
-        return False, (
-            f"Plaza '{plaza_name}' needs an Approved Exemption file that covers this period. "
-            "Upload it with Configure rates and other files."
-        )
     rates_ok = (
         bool(rates_override_files)
         or (not from_s3 and bool(resolve_rates_file(plaza_name)))
@@ -4442,15 +4427,6 @@ def _annexure_ready_for_plaza(plaza_name, concessionaire_files, rates_override_f
         return False, (
             f"No rates file for plaza '{plaza_name}', and that plaza is not in plaza_rates.py."
         )
-    if not from_s3 and uses_approved_exemption_script(plaza_name):
-        approved_ok = bool(approved_override_files) or bool(
-            resolve_approved_exemption_file(plaza_name)
-        )
-        if not approved_ok:
-            return False, (
-                f"Plaza '{plaza_name}' needs an Approved Exemption file. "
-                "Upload one or map a default."
-            )
     return True, ""
 
 
