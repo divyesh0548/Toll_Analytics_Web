@@ -191,7 +191,12 @@ export function ExceptionUploadsPage() {
   const [plazaIdentifier, setPlazaIdentifier] = useState('')
   const [jobDisplayNameInput, setJobDisplayNameInput] = useState('')
   const [mergeFileType, setMergeFileType] = useState('vrn')
-  const [activeJob, setActiveJob] = useState(null)
+  const [activeJob, setActiveJobState] = useState(null)
+  const activeJobUuidRef = useRef(null)
+  const setActiveJob = useCallback((job) => {
+    activeJobUuidRef.current = job?.job_uuid || null
+    setActiveJobState(job)
+  }, [])
   const [busy, setBusy] = useState(false)
   const [uploadingSlot, setUploadingSlot] = useState(null)
   const [pendingBySlot, setPendingBySlot] = useState({})
@@ -472,12 +477,14 @@ export function ExceptionUploadsPage() {
     const timer = setInterval(async () => {
       try {
         const data = await getExceptionJob(activeJob.job_uuid)
+        if (activeJobUuidRef.current !== activeJob.job_uuid) return
         setActiveJob(data.job)
         if (['succeeded', 'failed'].includes(data.job.status)) {
           const jobData = await listExceptionJobs(
             undefined,
             jobFilterCode(selectedProgram),
           )
+          if (activeJobUuidRef.current !== activeJob.job_uuid) return
           setJobs(jobData.jobs || [])
         }
       } catch {
@@ -928,10 +935,12 @@ export function ExceptionUploadsPage() {
     [exemptFinalFiles],
   )
   async function openJob(jobUuid) {
+    activeJobUuidRef.current = jobUuid
     setBusy(true)
     setError('')
     try {
       const data = await getExceptionJob(jobUuid)
+      if (activeJobUuidRef.current !== jobUuid) return
       setActiveJob(data.job)
       setPendingBySlot({})
       setStagingFileId('')
@@ -956,9 +965,11 @@ export function ExceptionUploadsPage() {
       }
       setPlazaIdentifier(data.job.plaza_identifier)
     } catch (err) {
-      setError(err.message || 'Could not load job')
+      if (activeJobUuidRef.current === jobUuid) {
+        setError(err.message || 'Could not load job')
+      }
     } finally {
-      setBusy(false)
+      if (activeJobUuidRef.current === jobUuid) setBusy(false)
     }
   }
 

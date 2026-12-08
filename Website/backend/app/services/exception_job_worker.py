@@ -1520,31 +1520,42 @@ def _run_full_exempt_job(
     env["FULL_EXEMPT_REFERENCE_FROM_S3"] = "1"
     if _job_output_upload_arg(job) == "0":
         env["SEPARATE_EXCEPTION_JOB"] = "1"
-    child = _popen_job(
-        [
-            sys.executable,
-            str(runner),
-            "--process-name",
-            process_name,
-            "--plaza-key",
-            job.pipeline_plaza_key,
-            "--plaza-identifier",
-            job.plaza_identifier,
-            "--update-metrics",
-            _publish_arg(),
-        ],
-        cwd=str(portal),
-        env=env,
-    )
-    _register_active_child(child)
-
+    # Capture output to a regular file and wait on the runner process itself.
+    # communicate() on a PIPE can wait indefinitely if a multiprocessing child
+    # inherits the pipe handle, even after the runner has exited and written all
+    # outputs. That leaves the DB job marked running despite completed work.
+    runner_log = process_dir / "full_exempt_runner.log"
+    command = [
+        sys.executable,
+        str(runner),
+        "--process-name",
+        process_name,
+        "--plaza-key",
+        job.pipeline_plaza_key,
+        "--plaza-identifier",
+        job.plaza_identifier,
+        "--update-metrics",
+        _publish_arg(),
+    ]
+    child: subprocess.Popen | None = None
     try:
-        stdout, _ = child.communicate()
+        with runner_log.open("w", encoding="utf-8", errors="replace") as log_file:
+            child = subprocess.Popen(
+                command,
+                cwd=str(portal),
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            _register_active_child(child)
+            child.wait()
     except Exception:
-        _kill_process_tree(child)
+        if child is not None:
+            _kill_process_tree(child)
         raise
 
-    combined = (stdout or "").strip()
+    combined = runner_log.read_text(encoding="utf-8", errors="replace").strip()
     if combined:
         job.progress_message = combined[-4000:]
         db.session.commit()
