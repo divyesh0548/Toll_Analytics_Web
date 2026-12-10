@@ -27,6 +27,7 @@ DOMAIN_LABELS = {
     "tc_index": "TC class index",
     "journey_type": "Journey type",
     "pass_type": "Pass type",
+    "valid_invalid_lookup": "Valid/Invalid Lookup",
 }
 
 LIST_LABELS = {
@@ -192,7 +193,7 @@ def add_alias(canonical_id: int):
         return {"error": "Alias is required"}, 400
     normalized = normalize_alias(alias)
     existing = MappingAlias.query.filter_by(
-        canonical_id=canonical.id,
+        domain_id=canonical.domain_id,
         alias_normalized=normalized,
     ).first()
     if existing and existing.is_active:
@@ -242,7 +243,7 @@ def update_alias(alias_id: int):
         return {"error": "Alias is required"}, 400
     normalized = normalize_alias(alias)
     clash = MappingAlias.query.filter(
-        MappingAlias.canonical_id == row.canonical_id,
+        MappingAlias.domain_id == row.domain_id,
         MappingAlias.alias_normalized == normalized,
         MappingAlias.id != row.id,
     ).first()

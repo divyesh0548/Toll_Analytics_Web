@@ -127,3 +127,29 @@ def _register_mapping_cli(app: Flask) -> None:
                 click.echo(f"  {line}")
             if len(skipped) > 40:
                 click.echo(f"  … and {len(skipped) - 40} more")
+
+    @app.cli.command("seed-valid-invalid-header-mapping")
+    def seed_valid_invalid_header_mapping_command() -> None:
+        """Add Valid/Invalid header aliases without replacing other mappings."""
+        from app.services.mapping_config_seed import (
+            seed_valid_invalid_header_mapping,
+        )
+
+        try:
+            result = seed_valid_invalid_header_mapping()
+        except (RuntimeError, FileNotFoundError) as exc:
+            raise SystemExit(str(exc)) from exc
+        click.echo(
+            "Seeded Valid/Invalid header mapping from {source}\n"
+            "  canonicals added: {canonicals}\n"
+            "  aliases added: {aliases}".format(
+                source=result["source"], **result["counts"]
+            )
+        )
+        skipped = result.get("skipped") or []
+        if skipped:
+            click.echo(f"Skipped {len(skipped)} duplicate aliases:")
+            for line in skipped[:40]:
+                click.echo(f"  {line}")
+            if len(skipped) > 40:
+                click.echo(f"  … and {len(skipped) - 40} more")

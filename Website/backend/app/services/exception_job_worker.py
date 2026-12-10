@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import logging
 import os
 import re
@@ -390,6 +391,28 @@ def _build_job_subprocess_env(*, require_rds: bool = False) -> dict[str, str]:
 def _build_full_exempt_subprocess_env() -> dict[str, str]:
     """Full Exempt: RDS nhit for headers + Toll_Analytics_DB for metrics."""
     return _build_job_subprocess_env(require_rds=True)
+
+
+def _apply_valid_invalid_header_mapping(env: dict[str, str]) -> None:
+    """Pass the editable Valid/Invalid header aliases to its subprocess."""
+    env.pop("VALID_INVALID_HEADER_MAPPING_JSON", None)
+    try:
+        from app.services.mapping_config_runtime import (
+            valid_invalid_header_mapping,
+        )
+
+        mapping = valid_invalid_header_mapping()
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Could not load Valid/Invalid header aliases from the mapping database; "
+            "the subprocess will use its bundled defaults."
+        )
+        return
+    if mapping is not None:
+        env["VALID_INVALID_HEADER_MAPPING_JSON"] = json.dumps(
+            mapping,
+            ensure_ascii=False,
+        )
 
 
 def _build_e4_subprocess_env() -> dict[str, str]:
@@ -1683,6 +1706,7 @@ def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | 
         raise RuntimeError(f"Valid/Invalid runner missing: {runner}")
 
     env = _build_full_exempt_subprocess_env()
+    _apply_valid_invalid_header_mapping(env)
     # Entity / plaza rates key from shared map (not Scripts plaza_rates).
     env["VALID_INVALID_PLAZA_NAME"] = entity_name
     if _job_output_upload_arg(job) == "0":
@@ -1808,6 +1832,7 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             raise RuntimeError(f"Valid/Invalid runner missing: {vil_runner}")
 
         vil_env = _build_full_exempt_subprocess_env()
+        _apply_valid_invalid_header_mapping(vil_env)
         vil_env["VALID_INVALID_RATES_PATH"] = str(rates_dest)
         if _job_output_upload_arg(job) == "0":
             vil_env["SEPARATE_EXCEPTION_JOB"] = "1"

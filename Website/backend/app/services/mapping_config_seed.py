@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,6 +32,7 @@ DOMAINS: list[tuple[str, str, int]] = [
     ("tc_index", "TC class index", 50),
     ("journey_type", "Journey type", 60),
     ("pass_type", "Pass type values", 70),
+    ("valid_invalid_lookup", "Valid/Invalid Lookup", 80),
 ]
 
 # filename, domain code, list keys that are not canonical buckets
@@ -57,6 +59,33 @@ def normalize_alias(value: str) -> str:
 
 def shared_config_dir() -> Path:
     return exception_programs_root() / "common" / "shared_config"
+
+
+def valid_invalid_header_mapping_path() -> Path:
+    return (
+        exception_programs_root()
+        / "Exemptio query E1-2-3-13-14"
+        / "Header_Mapping"
+        / "header_mapping.py"
+    )
+
+
+def _load_valid_invalid_header_mapping() -> dict[str, list[str]]:
+    path = valid_invalid_header_mapping_path()
+    if not path.is_file():
+        raise FileNotFoundError(f"Valid/Invalid header mapping not found: {path}")
+    namespace = runpy.run_path(str(path))
+    mapping = namespace.get("VALID_INVALID_LOOKUP_HEADER_MAPPING")
+    if not isinstance(mapping, dict):
+        raise RuntimeError(
+            f"{path.name} must define VALID_INVALID_LOOKUP_HEADER_MAPPING"
+        )
+    result: dict[str, list[str]] = {}
+    for canonical, aliases in mapping.items():
+        if not isinstance(aliases, list):
+            raise RuntimeError(f"Header aliases for {canonical!r} must be a list")
+        result[str(canonical)] = [str(alias) for alias in aliases]
+    return result
 
 
 def _load_json(path: Path) -> dict:
@@ -216,6 +245,68 @@ def _seed_alias_list_file(
                 counts["aliases"] += 1
 
 
+def _seed_valid_invalid_header_mapping(
+    domain: MappingDomain,
+    *,
+    counts: dict[str, int],
+    skipped: list[str],
+) -> None:
+    """Seed canonical Valid/Invalid input columns and their source aliases."""
+    seen: set[str] = set()
+    for sort_order, (key, aliases) in enumerate(
+        _load_valid_invalid_header_mapping().items(), start=1
+    ):
+        canonical = MappingCanonical.query.filter_by(
+            domain_id=domain.id,
+            canonical_key=key,
+        ).first()
+        if canonical is None:
+            canonical = MappingCanonical(
+                domain_id=domain.id,
+                canonical_key=key,
+                db_column=None,
+                sort_order=sort_order,
+                is_active=True,
+            )
+            db.session.add(canonical)
+            db.session.flush()
+            counts["canonicals"] += 1
+        else:
+            canonical.is_active = True
+            canonical.sort_order = sort_order
+
+        for alias in aliases:
+            raw = str(alias or "").strip()
+            normalized = normalize_alias(raw)
+            if not raw or not normalized:
+                continue
+            if normalized in seen:
+                skipped.append(f"{domain.code}: duplicate alias {raw!r}")
+                continue
+            seen.add(normalized)
+            existing = MappingAlias.query.filter_by(
+                domain_id=domain.id,
+                alias_normalized=normalized,
+            ).first()
+            if existing is not None:
+                if existing.canonical_id != canonical.id:
+                    skipped.append(
+                        f"{domain.code}: alias {raw!r} already belongs to "
+                        f"{existing.canonical.canonical_key!r}"
+                    )
+                continue
+            db.session.add(
+                MappingAlias(
+                    domain_id=domain.id,
+                    canonical_id=canonical.id,
+                    alias=raw,
+                    alias_normalized=normalized,
+                    is_active=True,
+                )
+            )
+            counts["aliases"] += 1
+
+
 def _seed_settings(path: Path, counts: dict[str, int]) -> None:
     data = _load_json(path)
     now = datetime.now(timezone.utc)
@@ -288,6 +379,38 @@ def seed_shared_config(*, replace: bool = False) -> dict:
             counts=counts,
         )
 
+    _seed_valid_invalid_header_mapping(
+        domains["valid_invalid_lookup"],
+        counts=counts,
+        skipped=skipped,
+    )
+
     _seed_settings(root / "detection_defaults.json", counts)
     db.session.commit()
     return {"root": str(root), "counts": counts, "skipped": skipped}
+
+
+def seed_valid_invalid_header_mapping() -> dict:
+    """Add the Valid/Invalid header aliases without replacing other mappings."""
+    domain = MappingDomain.query.filter_by(code="valid_invalid_lookup").first()
+    if domain is None:
+        domain = MappingDomain(
+            code="valid_invalid_lookup",
+            label="Valid/Invalid Lookup",
+            sort_order=80,
+        )
+        db.session.add(domain)
+        db.session.flush()
+    else:
+        domain.label = "Valid/Invalid Lookup"
+        domain.sort_order = 80
+
+    counts = {"canonicals": 0, "aliases": 0}
+    skipped: list[str] = []
+    _seed_valid_invalid_header_mapping(domain, counts=counts, skipped=skipped)
+    db.session.commit()
+    return {
+        "source": str(valid_invalid_header_mapping_path()),
+        "counts": counts,
+        "skipped": skipped,
+    }

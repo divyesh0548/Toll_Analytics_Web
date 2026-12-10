@@ -144,8 +144,9 @@ _CSV_ENCODINGS = ("utf-8-sig", "utf-8", "cp1252", "latin-1")
 
 
 def _lifecycle_header_candidates():
+    header_mapping = _effective_valid_invalid_header_mapping()
     candidates = []
-    for aliases in VALID_INVALID_LOOKUP_HEADER_MAPPING.values():
+    for aliases in header_mapping.values():
         candidates.extend(aliases)
     candidates.extend(_DATE_COLUMN_CANDIDATES)
     candidates.extend(
@@ -159,6 +160,27 @@ def _lifecycle_header_candidates():
         )
     )
     return candidates
+
+
+def _effective_valid_invalid_header_mapping() -> dict[str, list[str]]:
+    """Use Website-seeded aliases when provided, otherwise bundled defaults."""
+    raw = os.environ.get("VALID_INVALID_HEADER_MAPPING_JSON", "").strip()
+    if not raw:
+        return VALID_INVALID_LOOKUP_HEADER_MAPPING
+    try:
+        configured = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("VALID_INVALID_HEADER_MAPPING_JSON is not valid JSON") from exc
+    if not isinstance(configured, dict):
+        raise ValueError("VALID_INVALID_HEADER_MAPPING_JSON must be a JSON object")
+    result: dict[str, list[str]] = {}
+    for canonical, aliases in configured.items():
+        if not isinstance(aliases, list):
+            raise ValueError(
+                f"Valid/Invalid aliases for {canonical!r} must be a JSON list"
+            )
+        result[str(canonical)] = [str(alias) for alias in aliases]
+    return result
 
 
 def _detect_header_row_index(df_raw: pd.DataFrame, header_keywords, min_matches: int = 2):
@@ -502,9 +524,10 @@ def process_vehicle(lifecycle_input_path):
 
     df_l.columns = df_l.columns.str.strip()
 
+    header_mapping = _effective_valid_invalid_header_mapping()
     rename_map = {
         canonical: [candidate for candidate in candidates if candidate != canonical]
-        for canonical, candidates in VALID_INVALID_LOOKUP_HEADER_MAPPING.items()
+        for canonical, candidates in header_mapping.items()
     }
 
     user_renames = {}

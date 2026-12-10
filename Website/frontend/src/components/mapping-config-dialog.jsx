@@ -21,6 +21,7 @@ const ALIAS_LABEL = {
   tc_index: 'Class names for this index',
   journey_type: 'Names that map to this journey',
   pass_type: 'Accepted values',
+  valid_invalid_lookup: 'Lifecycle input header names',
 }
 
 const SETTING_HELP = {
