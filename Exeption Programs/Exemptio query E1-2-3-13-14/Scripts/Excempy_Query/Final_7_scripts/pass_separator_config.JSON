@@ -10,6 +10,8 @@
       "Payment Mode",
       "Agency Code",
       "Vehicle Reg No",
+      "Licence Plate No",
+      "Licence Plate No.",
       "Issued Date",
       "Transaction ID",
       "Pass Scheme"
@@ -40,7 +42,9 @@
       "Chassis Vehicle No",
       "Vehicle No",
       "Vehicle Reg No",
-      "Veh Reg No"
+      "Veh Reg No",
+      "Licence Plate No",
+      "Licence Plate No."
     ],
     "PASS_START_DATE_COLUMN_NAMES": [
       "Start Date",
@@ -57,4 +61,3 @@
     "HEADER_SCAN_ROWS": 25,
     "MIN_HEADER_MATCHES": 3
   }
-  

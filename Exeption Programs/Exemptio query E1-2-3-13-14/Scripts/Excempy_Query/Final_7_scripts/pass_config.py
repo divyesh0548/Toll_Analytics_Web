@@ -34,6 +34,8 @@ _DEFAULT_VALUES: Dict[str, Any] = {
         "Payment Mode",
         "Agency Code",
         "Vehicle Reg No",
+        "Licence Plate No",
+        "Licence Plate No.",
         "Issued Date",
     ],
     "PASS_TYPE_COLUMN_NAMES": ["Pass Type", "PassType", "PASS_TYPE"],
@@ -56,6 +58,8 @@ _DEFAULT_VALUES: Dict[str, Any] = {
         "Chassis Vehicle No",
         "Vehicle No",
         "Vehicle Reg No",
+        "Licence Plate No",
+        "Licence Plate No.",
     ],
     "PASS_START_DATE_COLUMN_NAMES": [
         "Start Date",
@@ -205,6 +209,73 @@ def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:
     return data
 
 
+def _load_database_values() -> Dict[str, Any]:
+    """Load editable Pass aliases and values from the Website mapping tables."""
+    import psycopg2
+
+    required = ("DB_HOST", "DB_USER", "DB_NAME")
+    if any(not os.environ.get(key, "").strip() for key in required):
+        return {}
+
+    connection = {
+        "host": os.environ["DB_HOST"].strip(),
+        "port": int(os.environ.get("DB_PORT", "5432").strip() or "5432"),
+        "user": os.environ["DB_USER"].strip(),
+        "password": os.environ.get("DB_PASSWORD", ""),
+        "dbname": os.environ["DB_NAME"].strip(),
+    }
+    values: Dict[str, Any] = {}
+    domain_groups: Dict[Tuple[str, str], List[str]] = {}
+    with psycopg2.connect(**connection) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT d.code, c.canonical_key, a.alias
+                FROM mapping_domains d
+                JOIN mapping_canonicals c ON c.domain_id = d.id AND c.is_active
+                JOIN mapping_aliases a ON a.canonical_id = c.id AND a.is_active
+                WHERE d.code IN ('column_alias', 'header_keyword', 'pass_type')
+                ORDER BY d.code, c.sort_order, a.alias
+                """
+            )
+            for domain, key, alias in cursor.fetchall():
+                domain_groups.setdefault((domain, key), []).append(alias)
+
+            cursor.execute(
+                "SELECT key, value_json FROM mapping_settings "
+                "WHERE key IN ('header_scan_rows', 'min_header_matches')"
+            )
+            settings = dict(cursor.fetchall())
+
+    field_map = {
+        "PASS_TYPE_COLUMN_NAMES": ("column_alias", "pass_type"),
+        "PASS_START_DATE_COLUMN_NAMES": ("column_alias", "pass_start_date"),
+        "PASS_END_DATE_COLUMN_NAMES": ("column_alias", "pass_end_date"),
+        "HEADER_KEYWORDS": ("header_keyword", "pass"),
+        "MP_PASS_TYPE_VALUES": ("pass_type", "mp_pass_type_values"),
+        "LT_PASS_TYPE_VALUES": ("pass_type", "lt_pass_type_values"),
+    }
+    for field, group in field_map.items():
+        aliases = domain_groups.get(group)
+        if aliases:
+            values[field] = aliases
+
+    # The website's shared mapping editor presents the vehicle identifier under
+    # its common "Vehicle registration number" key. Include those aliases for
+    # the Pass chassis/vehicle field as well as any pass-specific aliases.
+    pass_vehicle_aliases = domain_groups.get(("column_alias", "pass_chassis"), [])
+    vehicle_reg_aliases = domain_groups.get(("column_alias", "vehicle_reg_no"), [])
+    combined = list(dict.fromkeys([*pass_vehicle_aliases, *vehicle_reg_aliases]))
+    if combined:
+        values["PASS_CHASSIS_COLUMN_NAMES"] = combined
+
+    if "header_scan_rows" in settings:
+        values["HEADER_SCAN_ROWS"] = settings["header_scan_rows"]
+    if "min_header_matches" in settings:
+        values["MIN_HEADER_MATCHES"] = settings["min_header_matches"]
+    return values
+
+
 def load_config_values() -> Tuple[Dict[str, Any], bool]:
     defaults = get_default_values()
     try:
@@ -217,6 +288,14 @@ def load_config_values() -> Tuple[Dict[str, Any], bool]:
     for key in _DEFAULT_VALUES:
         if key in stored:
             merged[key] = stored[key]
+    # Website-managed mappings are authoritative when present. Keep the JSON
+    # file as a fallback for standalone runs or groups not yet seeded in DB.
+    try:
+        merged.update(_load_database_values())
+    except Exception:
+        # A detached/standalone Exempt Query checkout may not have Website DB
+        # credentials; local saved config still needs to work in that case.
+        pass
     try:
         return validate_and_normalize_values(merged), True
     except ValueError:

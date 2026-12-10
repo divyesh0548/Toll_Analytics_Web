@@ -47,6 +47,9 @@ SETTING_LABELS = {
 
 COLUMN_LABELS = {
     "vehicle_reg_no": "Vehicle registration number",
+    "pass_chassis": "Pass chassis / vehicle number",
+    "pass_start_date": "Pass start date",
+    "pass_end_date": "Pass end date",
     "transaction_date": "Transaction date",
     "transaction_time": "Transaction time",
     "transaction_datetime": "Transaction date and time",
