@@ -15,10 +15,6 @@ from app.models.audit_exception import (
     AuditExceptionOutputFile,
     AuditExceptionType,
 )
-from app.models.exception_pipeline import (
-    PipelineAuditExceptionMetric,
-    PipelineAuditExceptionOutputFile,
-)
 from app.services.audit_exception_bootstrap import ensure_audit_exception_types
 from app.utils.analytics_config import REVENUE_DISTRIBUTION_PER_CLASS_TABLE
 
@@ -126,9 +122,7 @@ def _output_file_matches(
 
 
 def _metric_models(*, metrics_source: str):
-    """manual = legacy single-run tables; pipeline = one-click tables."""
-    if str(metrics_source or "").strip().lower() == "pipeline":
-        return PipelineAuditExceptionMetric, PipelineAuditExceptionOutputFile
+    """All job entry points now share the audit exception tables."""
     return AuditExceptionMetric, AuditExceptionOutputFile
 
 
@@ -199,10 +193,10 @@ def build_plaza_audit_exceptions(
     - year + month: single calendar month
     - year only (month is None): sum metrics across all months in that year
     - neither: default to the current calendar month
-    - metrics_source: "manual" (legacy tables) or "pipeline" (one-click tables)
+    - metrics_source: accepted for API compatibility; all jobs use audit tables.
     """
     ensure_audit_exception_types()
-    source = "pipeline" if str(metrics_source or "").strip().lower() == "pipeline" else "manual"
+    source = "manual"
     Metric, _Output = _metric_models(metrics_source=source)
 
     today = date.today()

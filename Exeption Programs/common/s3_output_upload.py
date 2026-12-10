@@ -61,11 +61,7 @@ _TABLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def output_files_table_name() -> str:
-    """
-    Target table for output-file history rows.
-    One-click pipeline sets EXCEPTION_OUTPUT_FILES_TABLE to
-    pipeline_audit_exception_output_files; single-run keeps the default.
-    """
+    """Target table for output-file history rows (audit table for all jobs)."""
     name = (
         os.getenv("EXCEPTION_OUTPUT_FILES_TABLE", "").strip()
         or os.getenv("Exception_Output_Files_Table", "").strip()
@@ -103,8 +99,8 @@ def load_env() -> None:
     In Docker the file is not copied into the image — Compose injects the same
     keys into the process environment. Do not require the file in that case.
 
-    Preserve metrics/output-table routing from the website worker so File Upload
-    stays on pipeline_* tables and the Exceptions page stays on audit_exception_*.
+    Preserve metrics/output-table routing from the website worker. All query
+    entry points now write to audit_exception_* tables.
     """
     preserved = {
         key: os.environ[key]
@@ -281,7 +277,9 @@ def build_output_file_name(
     Example:
       E01_Bassi_LNC_CT_2026-Apr-May_20261009_143022.xlsx
     """
-    stamp = (when or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    # Include microseconds so reruns for the same plaza/month and concurrent
+    # uploads cannot replace an earlier S3 object with the same output name.
+    stamp = (when or datetime.now()).strftime("%Y%m%d_%H%M%S_%f")
     suffix = original_suffix if original_suffix.startswith(".") else f".{original_suffix}"
     if not suffix or suffix == ".":
         suffix = ".xlsx"

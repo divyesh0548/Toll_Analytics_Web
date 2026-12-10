@@ -20,6 +20,7 @@ VALID_INVALID_LOOKUP_HEADER_MAPPING = {
         "Mapper Vehicle Class",
         "Vehicle Class",
         "mapper vehicle class",
+        "NPCI Veh Class",
     ],
     "Veh Reg No.": [
         "Veh Reg No.",

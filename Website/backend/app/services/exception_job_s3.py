@@ -233,12 +233,20 @@ def presign_put_upload(
     """
     bucket = bucket_name()
     region = _require_env("AWS_REGION")
-    key = build_input_key(
-        plaza_name=plaza_name,
-        job_uuid=job_uuid,
-        slot=slot,
-        original_file_name=original_file_name,
-    )
+    if str(slot).strip().lower() == "outputs":
+        # Preserve every output upload, including retries of the same job UUID.
+        key = build_job_output_key(
+            plaza_name=plaza_name,
+            job_uuid=job_uuid,
+            original_file_name=original_file_name,
+        )
+    else:
+        key = build_input_key(
+            plaza_name=plaza_name,
+            job_uuid=job_uuid,
+            slot=slot,
+            original_file_name=original_file_name,
+        )
     params: dict = {"Bucket": bucket, "Key": key}
     ctype = str(content_type or "").strip()
     if ctype:

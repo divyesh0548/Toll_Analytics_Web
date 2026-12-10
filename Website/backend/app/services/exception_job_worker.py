@@ -291,8 +291,8 @@ def _backend_env_path() -> Path:
     return backend_env_path()
 
 
-# Per worker-thread: File Upload jobs use pipeline_* tables; separate
-# Exceptions-page jobs use audit_exception_*. Never mix the two in one run.
+# Per worker-thread job mode. Result writes from both entry points now target
+# audit_exception_*; this flag only marks pipeline-specific processing behavior.
 _job_run_state = threading.local()
 
 _LEGACY_METRICS_TABLE = "audit_exception_metrics"
@@ -308,24 +308,15 @@ def _job_uses_pipeline_tables() -> bool:
 
 
 def _apply_result_table_env(env: dict[str, str], *, use_pipeline: bool) -> None:
-    """Metrics and output-file tables always move together."""
-    from app.services.pipeline_dependency_catalog import (
-        PIPELINE_METRICS_TABLE,
-        PIPELINE_OUTPUT_FILES_TABLE,
-    )
-
-    if use_pipeline:
-        env["Exception_Metrics_Table"] = PIPELINE_METRICS_TABLE
-        env["EXCEPTION_METRICS_TABLE"] = PIPELINE_METRICS_TABLE
-        env["EXCEPTION_OUTPUT_FILES_TABLE"] = PIPELINE_OUTPUT_FILES_TABLE
-        env["Exception_Output_Files_Table"] = PIPELINE_OUTPUT_FILES_TABLE
-        env["PIPELINE_BATCH_MODE"] = "1"
-        return
+    """All query entry points write to the shared audit exception tables."""
     env["Exception_Metrics_Table"] = _LEGACY_METRICS_TABLE
     env["EXCEPTION_METRICS_TABLE"] = _LEGACY_METRICS_TABLE
     env["EXCEPTION_OUTPUT_FILES_TABLE"] = _LEGACY_OUTPUT_FILES_TABLE
     env["Exception_Output_Files_Table"] = _LEGACY_OUTPUT_FILES_TABLE
-    env.pop("PIPELINE_BATCH_MODE", None)
+    if use_pipeline:
+        env["PIPELINE_BATCH_MODE"] = "1"
+    else:
+        env.pop("PIPELINE_BATCH_MODE", None)
 
 
 def _build_job_subprocess_env(*, require_rds: bool = False) -> dict[str, str]:
@@ -335,9 +326,8 @@ def _build_job_subprocess_env(*, require_rds: bool = False) -> dict[str, str]:
     Do not load Exeption Programs/.env or E4/.env — merge those keys into
     backend/.env instead (see backend/.env.example).
 
-    Result tables are chosen per job thread (File Upload → pipeline_*,
-    Exceptions page → audit_exception_*), after .env is merged, so a stale
-    Exception_Metrics_Table in .env cannot split metrics from output files.
+    Result tables are set after .env is merged so a stale table name in .env
+    cannot split metrics from output history. All Website jobs use audit_*.
     """
     from app.services.repo_paths import (
         backend_root,
@@ -450,22 +440,6 @@ def _publish_separate_job_outputs(job: ExceptionJob, process_dir: Path) -> int:
         and process_dir.is_dir()
     ):
         return 0
-
-    old_outputs = ExceptionJobFile.query.filter(
-        ExceptionJobFile.job_id == job.id,
-        ExceptionJobFile.slot.in_(("output", "full_exempt_final")),
-    ).all()
-    old_keys: set[str] = set()
-    for old in old_outputs:
-        if old.s3_key:
-            old_keys.add(old.s3_key)
-        db.session.delete(old)
-    if old_keys:
-        try:
-            delete_keys(sorted(old_keys))
-        except Exception:  # noqa: BLE001
-            logger.exception("Could not replace old separate-job output keys")
-    db.session.flush()
 
     plaza_name = (
         job.plaza.plaza_name
@@ -2271,26 +2245,6 @@ def _run_e7_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         "--upload-output",
         _job_output_upload_arg(job),
     ]
-    # Full pipeline: roll metrics + S3 label into the batch year/month so the
-    # pipeline metrics view and download match this run (even when Loss is 0).
-    try:
-        from app.services.exception_pipeline_service import find_batch_step_for_job
-
-        step = find_batch_step_for_job(job.job_uuid)
-        if step is not None and step.batch is not None:
-            cmd.extend(
-                [
-                    "--period-year",
-                    str(int(step.batch.year)),
-                    "--period-month",
-                    str(int(step.batch.month)),
-                ]
-            )
-    except Exception:  # noqa: BLE001
-        logger.exception(
-            "E07 could not resolve pipeline period for job %s", job.job_uuid
-        )
-
     child = _popen_job(
         cmd,
         cwd=str(e7_root),
@@ -2534,24 +2488,6 @@ def _run_e11_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         "--upload-output",
         _job_output_upload_arg(job),
     ]
-    try:
-        from app.services.exception_pipeline_service import find_batch_step_for_job
-
-        step = find_batch_step_for_job(job.job_uuid)
-        if step is not None and step.batch is not None:
-            cmd.extend(
-                [
-                    "--period-year",
-                    str(int(step.batch.year)),
-                    "--period-month",
-                    str(int(step.batch.month)),
-                ]
-            )
-    except Exception:  # noqa: BLE001
-        logger.exception(
-            "E11 could not resolve pipeline period for job %s", job.job_uuid
-        )
-
     child = _popen_job(
         cmd,
         cwd=str(e11_root),
@@ -2640,24 +2576,6 @@ def _run_e15_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         "--upload-output",
         _job_output_upload_arg(job),
     ]
-    try:
-        from app.services.exception_pipeline_service import find_batch_step_for_job
-
-        step = find_batch_step_for_job(job.job_uuid)
-        if step is not None and step.batch is not None:
-            cmd.extend(
-                [
-                    "--period-year",
-                    str(int(step.batch.year)),
-                    "--period-month",
-                    str(int(step.batch.month)),
-                ]
-            )
-    except Exception:  # noqa: BLE001
-        logger.exception(
-            "E15 could not resolve pipeline period for job %s", job.job_uuid
-        )
-
     child = _popen_job(
         cmd,
         cwd=str(e15_root),

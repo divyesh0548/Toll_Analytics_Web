@@ -18,8 +18,6 @@ from app.models.plaza import Plaza
 from app.services.analytics_program_catalog import ANALYTICS_VRN_ETC_PROGRAM
 from app.services.exception_program_catalog import resolve_pipeline_plaza_key
 from app.services.pipeline_dependency_catalog import (
-    PIPELINE_METRICS_TABLE,
-    PIPELINE_OUTPUT_FILES_TABLE,
     evaluate_program_availability,
     get_pipeline_program,
 )
@@ -715,39 +713,19 @@ def find_batch_step_for_job(job_uuid: str) -> ExceptionPipelineBatchStep | None:
     return ExceptionPipelineBatchStep.query.filter_by(child_job_uuid=job_uuid).first()
 
 
-# Env keys that must point at pipeline_* tables for File Upload child jobs.
-_PIPELINE_TABLE_ENV_KEYS = (
-    "Exception_Metrics_Table",
-    "EXCEPTION_METRICS_TABLE",
-    "EXCEPTION_OUTPUT_FILES_TABLE",
-    "Exception_Output_Files_Table",
-    "PIPELINE_BATCH_MODE",
-)
-
-
 def apply_pipeline_env_for_job(job: ExceptionJob) -> bool:
     """
-    If this job belongs to a pipeline batch, point metrics/output writers
-    at the parallel pipeline_* tables. Returns True when applied.
-    """
-    import os
+    Return whether this job is part of a pipeline batch.
 
-    step = find_batch_step_for_job(job.job_uuid)
-    if step is None:
-        return False
-    os.environ["Exception_Metrics_Table"] = PIPELINE_METRICS_TABLE
-    os.environ["EXCEPTION_METRICS_TABLE"] = PIPELINE_METRICS_TABLE
-    os.environ["EXCEPTION_OUTPUT_FILES_TABLE"] = PIPELINE_OUTPUT_FILES_TABLE
-    os.environ["Exception_Output_Files_Table"] = PIPELINE_OUTPUT_FILES_TABLE
-    os.environ["PIPELINE_BATCH_MODE"] = "1"
-    return True
+    Do not mutate os.environ here: the worker runs jobs concurrently, and
+    process-specific output routing is applied to each subprocess environment.
+    """
+    return find_batch_step_for_job(job.job_uuid) is not None
 
 
 def clear_pipeline_env() -> None:
-    import os
-
-    for key in _PIPELINE_TABLE_ENV_KEYS:
-        os.environ.pop(key, None)
+    """Compatibility no-op; no job-specific process env is mutated globally."""
+    return None
 
 
 def find_full_exempt_final_path(process_dir, process_name: str | None = None):

@@ -500,7 +500,7 @@ export function PlazaDetailPage() {
           metricsSource={
             developmentExceptions ? auditDraft.metricsSource || 'manual' : 'manual'
           }
-          showMetricsSource={Boolean(developmentExceptions)}
+          showMetricsSource={false}
           canApply={
             auditDraft.year !== auditApplied.year ||
             auditDraft.month !== auditApplied.month ||
