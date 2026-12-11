@@ -18,11 +18,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import dotenv_values
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, OperationalError, PendingRollbackError
 
 from app.extensions import db
 from app.models.exception_job import ExceptionJob, ExceptionJobFile
+from app.models.ihmcl_scrape_cache import IhmclScrapeCacheFile
 from app.models.plaza import Plaza
 from app.services.analytics_program_catalog import (
     ANALYTICS_VRN_ETC_PROGRAM,
@@ -1187,19 +1189,38 @@ def _maybe_cleanup_ihmcl_scrape_cache() -> None:
                 ),
                 ExceptionJobFile.created_at < cutoff,
             )
+            .with_entities(ExceptionJobFile.id, ExceptionJobFile.s3_key)
             .all()
         )
+        expired_cache_ids = [
+            row[0]
+            for row in IhmclScrapeCacheFile.query.filter(
+                IhmclScrapeCacheFile.created_at < cutoff
+            )
+            .with_entities(IhmclScrapeCacheFile.id)
+            .all()
+        ]
+        db.session.commit()
         if expired_rows:
-            delete_keys([row.s3_key for row in expired_rows if row.s3_key])
-            for row in expired_rows:
-                db.session.delete(row)
+            delete_keys([row[1] for row in expired_rows if row[1]])
+        if expired_rows:
+            output_ids = [row[0] for row in expired_rows]
+            ExceptionJobFile.query.filter(
+                ExceptionJobFile.id.in_(output_ids)
+            ).delete(synchronize_session=False)
+        if expired_cache_ids:
+            IhmclScrapeCacheFile.query.filter(
+                IhmclScrapeCacheFile.id.in_(expired_cache_ids)
+            ).delete(synchronize_session=False)
+        if expired_rows or expired_cache_ids:
             db.session.commit()
-        if removed or expired_rows:
+        if removed or expired_rows or expired_cache_ids:
             logger.info(
                 "IHMCL scrape retention removed %s shared object(s) and "
-                "%s job output(s)",
+                "%s job output(s) and %s cache record(s)",
                 removed,
                 len(expired_rows),
+                len(expired_cache_ids),
             )
     except Exception:  # noqa: BLE001
         db.session.rollback()
@@ -1244,7 +1265,9 @@ def _download_recent_ihmcl_scrape_cache(dest_dir: Path) -> int:
     """Stage shared cache entries and recent legacy E05 output files locally."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
-    for index, item in enumerate(list_ihmcl_scrape_cache_objects()):
+    cache_objects = list_ihmcl_scrape_cache_objects()
+    _track_ihmcl_scrape_cache_objects(cache_objects)
+    for index, item in enumerate(cache_objects):
         key = str(item.get("Key") or "")
         if not key:
             continue
@@ -1265,8 +1288,16 @@ def _download_recent_ihmcl_scrape_cache(dest_dir: Path) -> int:
             ~ExceptionJobFile.s3_key.startswith("local:"),
         )
         .order_by(ExceptionJobFile.created_at.asc(), ExceptionJobFile.id.asc())
+        .with_entities(
+            ExceptionJobFile.id,
+            ExceptionJobFile.original_file_name,
+            ExceptionJobFile.s3_key,
+            ExceptionJobFile.created_at,
+        )
         .all()
     )
+    # End the read transaction before downloading these potentially large files.
+    db.session.commit()
     for row in legacy_rows:
         created_at = row.created_at
         if created_at.tzinfo is None:
@@ -1298,7 +1329,56 @@ def _download_recent_permit_scrape_cache(dest_dir: Path) -> int:
     return count
 
 
-def _publish_new_ihmcl_scrape_cache(output_dir: Path) -> int:
+def _track_ihmcl_scrape_cache_objects(
+    objects: list[dict], *, source_job_uuid: str | None = None
+) -> None:
+    """Index shared IHMCL cache objects in the DB; also backfill older S3 files."""
+    values = []
+    for item in objects:
+        key = str(item.get("Key") or "").strip()
+        if not key:
+            continue
+        created_at = item.get("LastModified") or _utc_now()
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        values.append(
+            {
+                "source_job_uuid": source_job_uuid,
+                "original_file_name": Path(key).name,
+                "s3_key": key,
+                "file_size_bytes": item.get("Size"),
+                "created_at": created_at,
+            }
+        )
+    if not values:
+        return
+
+    for attempt in range(1, 4):
+        try:
+            statement = pg_insert(IhmclScrapeCacheFile).values(values)
+            statement = statement.on_conflict_do_nothing(
+                index_elements=[IhmclScrapeCacheFile.s3_key]
+            )
+            db.session.execute(statement)
+            db.session.commit()
+            return
+        except Exception as exc:  # noqa: BLE001
+            db.session.rollback()
+            db.session.remove()
+            if not _is_database_connection_error(exc) or attempt >= 3:
+                raise
+            logger.warning(
+                "Database connection lost while indexing IHMCL cache files; "
+                "retry %s/2: %s",
+                attempt,
+                exc,
+            )
+            time.sleep(attempt)
+
+
+def _publish_new_ihmcl_scrape_cache(
+    output_dir: Path, job: ExceptionJob
+) -> int:
     """Persist newly scraped/uploaded IHMCL cache deltas in shared S3."""
     if not output_dir.is_dir():
         return 0
@@ -1307,6 +1387,16 @@ def _publish_new_ihmcl_scrape_cache(output_dir: Path) -> int:
         stored = upload_ihmcl_scrape_cache(
             body=path.read_bytes(),
             original_file_name=path.name,
+        )
+        _track_ihmcl_scrape_cache_objects(
+            [
+                {
+                    "Key": stored["s3_key"],
+                    "Size": stored.get("file_size_bytes"),
+                    "LastModified": _utc_now(),
+                }
+            ],
+            source_job_uuid=str(job.job_uuid),
         )
         logger.info("Published IHMCL cache delta to S3: %s", stored["s3_key"])
     return len(paths)
@@ -2486,7 +2576,7 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
-    cached_count = _publish_new_ihmcl_scrape_cache(e5_output_dir)
+    cached_count = _publish_new_ihmcl_scrape_cache(e5_output_dir, job)
     if cached_count:
         logger.info(
             "Added %s new IHMCL cache delta(s) for E05 job %s",

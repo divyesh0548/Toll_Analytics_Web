@@ -13,7 +13,7 @@ E5 — Invalid lookup query (IHMCL class check for 2-axle and above).
    indexes, Exception Value = Correct single rate - NPCI single rate
 7) Optionally upsert audit_exception_metrics (exception id 5) for all months:
      - Upto Lcv: all rows, Impact by Reader Read Time month
-     - 2-axel and above: Matched=yes only, same aggregation
+     - 2-axel and above: Matched=yes only, same aggregation     
      - Always overwrite existing month with the new count and amount
 8) Optional S3 upload of the workbook when UPLOAD_OUTPUT_TO_S3=True:
      - Before upload, drop 2-axel rows where Matched is empty or No
@@ -667,9 +667,13 @@ def scrape_via_grid(
             stop_managed_nodes(managed_nodes)
 
     if failures:
-        print("Some grid chunks failed:")
-        for chunk_id, err in failures:
-            print(f"  - Chunk {chunk_id}: {err}")
+        detail = "; ".join(
+            f"chunk {chunk_id}: {err}" for chunk_id, err in failures
+        )
+        raise RuntimeError(
+            f"IHMCL scraping failed for {len(failures)} Selenium Grid chunk(s): "
+            f"{detail}"
+        )
 
     frames = [f for f in results if f is not None and not f.empty]
     if not frames:
@@ -960,11 +964,20 @@ def main() -> int:
                 vehicle_column=vehicle_col,
             )
             return announce_scrape_export_and_exit(export_path)
-        if not missing_df.empty and not SKIP_SCRAPE:
+        if not missing_df.empty and SKIP_SCRAPE:
+            raise RuntimeError(
+                "IHMCL scraping is disabled, but "
+                f"{len(missing_df):,} vehicle(s) are missing from the uploaded "
+                "file and recent cache. E05 cannot produce a complete output."
+            )
+        if not missing_df.empty:
             scrape_cfg = load_scrape_config()
             fresh_scraped = scrape_vehicles(missing_df, vehicle_col, scrape_cfg)
             if fresh_scraped is None:
-                fresh_scraped = pd.DataFrame()
+                raise RuntimeError(
+                    "IHMCL scraping returned no result object. E05 stopped before "
+                    "writing output."
+                )
             print(f"Newly scraped rows: {len(fresh_scraped):,}")
 
         # Only new IHMCL rows are written as cache deltas. The worker stores

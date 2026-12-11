@@ -18,6 +18,7 @@ from app.models.exception_pipeline import (
     PlazaMonthlyExceptionInput,
 )
 from app.models.gap_distribution import GapDistributionPerLane
+from app.models.ihmcl_scrape_cache import IhmclScrapeCacheFile
 from app.models.mapping_config import (
     MappingAlias,
     MappingAudit,
@@ -49,6 +50,7 @@ __all__ = [
     "ClassDistributionPerLane",
     "MopDistributionPerLane",
     "GapDistributionPerLane",
+    "IhmclScrapeCacheFile",
     "AuditExceptionType",
     "AuditExceptionMetric",
     "AuditExceptionOutputFile",

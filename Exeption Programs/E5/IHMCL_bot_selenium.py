@@ -923,12 +923,43 @@ def scrape_ihmcl_for_dataframe(
             headless=headless,
         )
 
+        progress_df = pd.read_excel(tmp_input_file, dtype=str).fillna("")
+        if "processed" not in progress_df.columns:
+            raise RuntimeError(
+                "IHMCL scraper did not save per-vehicle completion status; "
+                "the website lookup did not complete."
+            )
+        completed = (
+            progress_df["processed"].astype(str).str.strip().str.casefold() == "done"
+        )
+        if not completed.all():
+            pending_count = int((~completed).sum())
+            source_vehicle_col = find_vehicle_number_column(
+                df, vehicle_column_names
+            )
+            pending_vehicles = (
+                progress_df.loc[~completed, source_vehicle_col]
+                .astype(str)
+                .head(5)
+                .tolist()
+                if source_vehicle_col in progress_df.columns
+                else []
+            )
+            raise RuntimeError(
+                "IHMCL scraper did not complete all requested vehicle lookups "
+                f"({int(completed.sum())}/{len(progress_df)} completed; "
+                f"{pending_count} incomplete). The portal may be unavailable, "
+                f"captcha may have failed, or the lookup table did not load. "
+                f"Examples: {pending_vehicles}"
+            )
+
         # Read the resulting output Excel into a DataFrame
-        if os.path.exists(tmp_output_file):
-            result_df = pd.read_excel(tmp_output_file)
-        else:
-            print(f"[IHMCL] Output file {tmp_output_file} not found, returning empty DataFrame")
-            result_df = pd.DataFrame()
+        if not os.path.exists(tmp_output_file):
+            raise RuntimeError(
+                "IHMCL scraper marked the lookups complete but did not create "
+                "its results workbook."
+            )
+        result_df = pd.read_excel(tmp_output_file)
 
         return result_df
     finally:

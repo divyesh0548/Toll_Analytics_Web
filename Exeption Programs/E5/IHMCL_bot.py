@@ -11,6 +11,8 @@ import io
 from ocr_module import extract_text, special_character_remover
 import pandas as pd
 import os
+import tempfile
+from pathlib import Path
 from vehicle_number_utils import is_vehicle_number_eligible, normalize_vehicle_number
 
 
@@ -793,9 +795,10 @@ def scrape_ihmcl_for_dataframe(
     - Runs the existing automation logic using temporary Excel files internally
     - Returns a DataFrame with the scraped IHMCL data (same structure as the usual output Excel)
     """
-    # Use temporary filenames so we don't collide with real files
-    tmp_input_file = "_ihmcl_tmp_input.xlsx"
-    tmp_output_file = "_ihmcl_tmp_output.xlsx"
+    # Isolate concurrent E05 jobs so their scrape inputs/results cannot overlap.
+    tmp_dir = tempfile.mkdtemp(prefix="ihmcl_")
+    tmp_input_file = str(Path(tmp_dir) / "input.xlsx")
+    tmp_output_file = str(Path(tmp_dir) / "output.xlsx")
 
     # Make a copy so we don't mutate the caller's DataFrame
     df = df_input.copy()
@@ -833,12 +836,43 @@ def scrape_ihmcl_for_dataframe(
             plaza_name=plaza_name,
         )
 
+        progress_df = pd.read_excel(tmp_input_file, dtype=str).fillna("")
+        if "processed" not in progress_df.columns:
+            raise RuntimeError(
+                "IHMCL scraper did not save per-vehicle completion status; "
+                "the website lookup did not complete."
+            )
+        completed = (
+            progress_df["processed"].astype(str).str.strip().str.casefold() == "done"
+        )
+        if not completed.all():
+            pending_count = int((~completed).sum())
+            source_vehicle_col = find_vehicle_number_column(
+                df, vehicle_column_names
+            )
+            pending_vehicles = (
+                progress_df.loc[~completed, source_vehicle_col]
+                .astype(str)
+                .head(5)
+                .tolist()
+                if source_vehicle_col in progress_df.columns
+                else []
+            )
+            raise RuntimeError(
+                "IHMCL scraper did not complete all requested vehicle lookups "
+                f"({int(completed.sum())}/{len(progress_df)} completed; "
+                f"{pending_count} incomplete). The portal may be unavailable, "
+                f"captcha may have failed, or the lookup table did not load. "
+                f"Examples: {pending_vehicles}"
+            )
+
         # Read the resulting output Excel into a DataFrame
-        if os.path.exists(tmp_output_file):
-            result_df = pd.read_excel(tmp_output_file)
-        else:
-            print(f"[IHMCL] Output file {tmp_output_file} not found, returning empty DataFrame")
-            result_df = pd.DataFrame()
+        if not os.path.exists(tmp_output_file):
+            raise RuntimeError(
+                "IHMCL scraper marked the lookups complete but did not create "
+                "its results workbook."
+            )
+        result_df = pd.read_excel(tmp_output_file)
 
         return result_df
     finally:
@@ -850,6 +884,10 @@ def scrape_ihmcl_for_dataframe(
             except Exception:
                 # If cleanup fails, it's non-fatal
                 pass
+        try:
+            os.rmdir(tmp_dir)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
