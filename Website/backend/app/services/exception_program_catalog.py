@@ -391,6 +391,8 @@ _PLACEHOLDER_PROGRAMS: list[dict] = []
 
 def list_programs() -> list[dict]:
     """Top-level cards on the Exceptions upload page (groups expand in-page)."""
+    from app.services.analytics_program_catalog import list_analytics_programs
+
     return [
         FULL_EXEMPT_PROGRAM,
         E04_PROGRAM,
@@ -403,6 +405,7 @@ def list_programs() -> list[dict]:
         E11_PROGRAM,
         E15_PROGRAM,
         MERGE_ALL_COLUMNS_PROGRAM,
+        *list_analytics_programs(),
         *_PLACEHOLDER_PROGRAMS,
     ]
 

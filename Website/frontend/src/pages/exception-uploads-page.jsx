@@ -54,6 +54,7 @@ const PROGRAM_SHORT = {
   e09: 'E09 Unsettled',
   e10: 'E10 Overload',
   e15: 'E15 From-To',
+  analytics_vrn_etc: 'Plaza Analytical',
 }
 
 function jobFilterCode(program) {
@@ -234,6 +235,22 @@ export function ExceptionUploadsPage() {
   )?.slot || mergeFileType
   const visibleInputSlots = (activeProcess?.input_slots || selectedProgram?.input_slots || [])
     .filter((slot) => !isAllColumnsMerge || slot.key === selectedMergeSlot)
+  const requiredAnySlots = activeProcess?.require_any_slots || selectedProgram?.require_any_slots || []
+  const hasAnyRequiredSlotFile = requiredAnySlots.some((slotKey) =>
+    (activeJob?.files || []).some((file) => file.slot === slotKey),
+  )
+  const missingAnyRequiredSlot = requiredAnySlots.length > 0 && !hasAnyRequiredSlotFile
+  const requiredAnySlotLabels = requiredAnySlots
+    .map((slotKey) =>
+      (activeProcess?.input_slots || selectedProgram?.input_slots || []).find(
+        (slot) => slot.key === slotKey,
+      )?.label || slotKey,
+    )
+    .join(' or ')
+  const isAnalyticsProgram = Boolean(
+    activeProcess?.is_analytics || selectedProgram?.is_analytics ||
+      activeJob?.program_code === 'analytics_vrn_etc',
+  )
   const scrapeSlotKey =
     activeProcess?.scrape_slot ||
     selectedProgram?.scrape_slot ||
@@ -1129,8 +1146,10 @@ export function ExceptionUploadsPage() {
                 </CardHeader>
                 <CardContent>
                   <p className="text-small text-muted-foreground">
-                    Codes: {(program.group_exception_codes || []).join(', ')}
-                    {program.is_process_group && program.processes?.length
+                    {program.is_analytics
+                      ? 'Updates plaza analytical data · no output files'
+                      : `Codes: ${(program.group_exception_codes || []).join(', ')}`}
+                    {!program.is_analytics && program.is_process_group && program.processes?.length
                       ? ` · ${program.processes.length} processes`
                       : ''}
                   </p>
@@ -1147,7 +1166,9 @@ export function ExceptionUploadsPage() {
                 <div>
                   <CardTitle>{selectedProgram.label}</CardTitle>
                   <CardDescription>
-                    {`Metrics: ${(selectedProgram.group_exception_codes || []).join(', ')}`}
+                    {selectedProgram.is_analytics
+                      ? 'Updates analytical data for the selected plaza. No output file is generated.'
+                      : `Metrics: ${(selectedProgram.group_exception_codes || []).join(', ')}`}
                     {selectedProgram.description ? (
                       <span className="mt-1 block text-muted-foreground">
                         {selectedProgram.description}
@@ -1710,6 +1731,12 @@ export function ExceptionUploadsPage() {
                     )
                   })}
 
+                  {missingAnyRequiredSlot ? (
+                    <p className="text-small text-muted-foreground">
+                      Add {requiredAnySlotLabels} to this job before starting. Each input type accepts multiple files, including files from different months.
+                    </p>
+                  ) : null}
+
                   {['draft', 'failed'].includes(activeJob.status) ? (
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
@@ -1738,7 +1765,7 @@ export function ExceptionUploadsPage() {
                       </Button>
                       <Button
                         type="button"
-                        disabled={busy || isUploading || exemptReferenceBlocksStart || e05RatesMissing}
+                        disabled={busy || isUploading || exemptReferenceBlocksStart || e05RatesMissing || missingAnyRequiredSlot}
                         onClick={handleStart}
                       >
                         {busy && !isUploading ? (
@@ -1805,11 +1832,13 @@ export function ExceptionUploadsPage() {
                   ) : null}
 
                   {activeJob.status === 'succeeded' ? (
-                    <LocalOutputDownloads
-                      key={`${activeJob.job_uuid}-${activeJob.status}`}
-                      jobUuid={activeJob.job_uuid}
-                      enabled
-                    />
+                    isAnalyticsProgram ? null : (
+                      <LocalOutputDownloads
+                        key={`${activeJob.job_uuid}-${activeJob.status}`}
+                        jobUuid={activeJob.job_uuid}
+                        enabled
+                      />
+                    )
                   ) : null}
 
                   {activeJob.progress_message ? (

@@ -53,7 +53,7 @@ export default function App() {
                     <Route path="exceptions/pipeline" element={<ExceptionPipelinePage />} />
                     <Route
                       path="analytics/uploads"
-                      element={<Navigate to="/exceptions/pipeline" replace />}
+                      element={<Navigate to="/exceptions/uploads" replace />}
                     />
 
                     <Route element={<WriteProtectedRoute />}>

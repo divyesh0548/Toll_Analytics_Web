@@ -436,12 +436,8 @@ def _publish_arg() -> str:
 
 
 def _job_output_upload_arg(job: ExceptionJob) -> str:
-    """Separate jobs upload through job records; pipeline jobs keep existing publishing."""
-    from app.services.exception_pipeline_service import find_batch_step_for_job
-
-    if find_batch_step_for_job(job.job_uuid) is not None:
-        return _publish_arg()
-    return "0"
+    """Publish query outputs to the shared audit S3/table path for every job."""
+    return _publish_arg()
 
 
 def _publish_separate_job_outputs(job: ExceptionJob, process_dir: Path) -> int:
@@ -1283,7 +1279,12 @@ def _process_claimed_job(job_id: int) -> None:
             _print_job_runtime(job, time.perf_counter() - t0, ok=False)
         else:
             job.status = "succeeded"
-            if publish_exception_results_enabled():
+            if job.program_code == ANALYTICS_VRN_ETC_PROGRAM["code"]:
+                job.progress_message = (
+                    "Completed successfully. Plaza analytical data was updated; "
+                    "this job does not generate output files."
+                )
+            elif publish_exception_results_enabled():
                 job.progress_message = "Completed successfully."
             else:
                 job.progress_message = (
@@ -1709,7 +1710,10 @@ def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | 
     _apply_valid_invalid_header_mapping(env)
     # Entity / plaza rates key from shared map (not Scripts plaza_rates).
     env["VALID_INVALID_PLAZA_NAME"] = entity_name
-    if _job_output_upload_arg(job) == "0":
+    from app.services.exception_pipeline_service import find_batch_step_for_job
+
+    if find_batch_step_for_job(job.job_uuid) is None:
+        # This output is a staging file, not a final audit exception output.
         env["SEPARATE_EXCEPTION_JOB"] = "1"
     child = _popen_job(
         [

@@ -1,16 +1,15 @@
-"""Catalog of analytics ETL programs (separate from exception uploads)."""
+"""Catalog of analytics ETL programs available as saved exception jobs."""
 
 from __future__ import annotations
 
 ANALYTICS_VRN_ETC_PROGRAM = {
     "code": "analytics_vrn_etc",
-    "label": "VRN + ETC analytics load",
+    "label": "Plaza Analytical (VRN/ETC)",
     "description": (
-        "Upload VRN and/or ETC workbooks (at least one slot required). "
-        "VRN loads hourly mop/class/lane/gap insights; ETC loads "
-        "revenue_distribution_per_class. Existing day/hour rows update only "
-        "when the new metric is greater. S3 inputs are deleted only after a "
-        "successful run; failed jobs keep files so you can fix and retry."
+        "Upload one or more VRN and/or ETC files for the selected plaza. "
+        "Multiple months can be processed in one job. At least one file type "
+        "is required. This updates the plaza's analytical data and generates "
+        "no output files."
     ),
     "group_exception_codes": [],
     "group_exception_type_ids": [],

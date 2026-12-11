@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Info, Pencil } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
 import { PageHeader } from '@/components/ui/page-header'
+import { SearchableSelect } from '@/components/ui/searchable-select'
 import { DashboardSkeleton } from '@/components/ui/skeleton'
 import {
   UnderlineTabs,
@@ -27,6 +28,7 @@ import {
   getPlazaCalendarEvents,
   getPlazaNumbers,
   getSpv,
+  listPlazas,
 } from '@/lib/api'
 import { formatLocalDateTime } from '@/lib/utils'
 
@@ -47,6 +49,7 @@ function defaultRangeForPeriod(period, availability) {
 
 export function PlazaDetailPage() {
   const { plazaIdentifier } = useParams()
+  const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const { developmentExceptions } = useAuth()
   const initialTab = TABS.some((t) => t.id === searchParams.get('tab') && t.id !== 'overall')
@@ -55,6 +58,7 @@ export function PlazaDetailPage() {
   const [company, setCompany] = useState(null)
   const [spv, setSpv] = useState(null)
   const [plaza, setPlaza] = useState(null)
+  const [spvPlazas, setSpvPlazas] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [infoOpen, setInfoOpen] = useState(false)
@@ -105,7 +109,28 @@ export function PlazaDetailPage() {
   }, [plazaIdentifier])
 
   useEffect(() => {
+    if (!spv?.spv_identifier) {
+      setSpvPlazas([])
+      return undefined
+    }
     let active = true
+    setSpvPlazas([])
+    listPlazas(spv.spv_identifier)
+      .then((data) => {
+        if (active) setSpvPlazas(data.plazas || [])
+      })
+      .catch(() => {
+        if (active) setSpvPlazas([])
+      })
+    return () => {
+      active = false
+    }
+  }, [spv?.spv_identifier])
+
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    setError('')
     ;(async () => {
       try {
         const plazaData = await getPlaza(plazaIdentifier)
@@ -390,6 +415,25 @@ export function PlazaDetailPage() {
         }
         actions={
           <>
+            <div className="w-56 space-y-1">
+              <p className="text-small text-muted-foreground">Change plaza</p>
+              <SearchableSelect
+                options={spvPlazas.map((item) => ({
+                  value: item.plaza_identifier,
+                  label: item.plaza_name,
+                  meta: item.plaza_code || '',
+                }))}
+                value={plazaIdentifier}
+                onChange={(nextPlazaIdentifier) => {
+                  if (nextPlazaIdentifier && nextPlazaIdentifier !== plazaIdentifier) {
+                    navigate(`/companies/spvs/plazas/${nextPlazaIdentifier}`)
+                  }
+                }}
+                placeholder="Select plaza…"
+                searchPlaceholder="Search plazas…"
+                disabled={spvPlazas.length === 0}
+              />
+            </div>
             <Button type="button" variant="outline" onClick={() => setInfoOpen(true)}>
               <Info className="h-4 w-4" />
               Plaza info
