@@ -9,6 +9,9 @@
     "scraped_vehicle": "Vehicle Number",
     "scraped_class": "Mapper Vehicle Class"
   },
+  "charged_class_column_aliases": [
+    "Charged Vehicle Class"
+  ],
   "class_aliases": {
     "Truck": [
       "Truck 2 Axle",

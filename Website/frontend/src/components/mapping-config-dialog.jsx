@@ -454,9 +454,16 @@ export function MappingConfigDialog({ open, onClose }) {
                 {group.notes ? (
                   <p className="text-small text-muted-foreground">{group.notes}</p>
                 ) : null}
+                {group.key === 'charged_vehicle_class' ? (
+                  <p className="text-small text-muted-foreground">
+                    E05 checks these header names, in addition to “Charged Vehicle Class,” when locating the charged-class column.
+                  </p>
+                ) : null}
               </div>
               <p className="text-small font-medium text-foreground">
-                {ALIAS_LABEL[activeDomain.code] || 'Aliases'}
+                {group.key === 'charged_vehicle_class'
+                  ? 'Alternative headers'
+                  : ALIAS_LABEL[activeDomain.code] || 'Aliases'}
               </p>
               <div className="flex flex-wrap items-start gap-1.5">
                 {(group.aliases || []).map((alias) => (

@@ -5,6 +5,11 @@ flask --app run:app db migrate -m "migration message"
 flask --app run:app db upgrade
 
 
+# Add E05 Charged Vehicle Class header aliases to the existing config database
+
+flask --app run:app seed-e05-charged-class-aliases
+
+
 
 # Run command
 

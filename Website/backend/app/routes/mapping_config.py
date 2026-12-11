@@ -55,6 +55,7 @@ COLUMN_LABELS = {
     "transaction_time": "Transaction time",
     "transaction_datetime": "Transaction date and time",
     "toll_amount": "Toll amount",
+    "charged_vehicle_class": "Charged Vehicle Class",
     "vehicle_class": "Vehicle class",
     "journey_type": "Journey type",
     "pass_type": "Pass type",
@@ -193,7 +194,7 @@ def add_alias(canonical_id: int):
         return {"error": "Alias is required"}, 400
     normalized = normalize_alias(alias)
     existing = MappingAlias.query.filter_by(
-        domain_id=canonical.domain_id,
+        canonical_id=canonical.id,
         alias_normalized=normalized,
     ).first()
     if existing and existing.is_active:
@@ -243,7 +244,7 @@ def update_alias(alias_id: int):
         return {"error": "Alias is required"}, 400
     normalized = normalize_alias(alias)
     clash = MappingAlias.query.filter(
-        MappingAlias.domain_id == row.domain_id,
+        MappingAlias.canonical_id == row.canonical_id,
         MappingAlias.alias_normalized == normalized,
         MappingAlias.id != row.id,
     ).first()

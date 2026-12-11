@@ -153,3 +153,22 @@ def _register_mapping_cli(app: Flask) -> None:
                 click.echo(f"  {line}")
             if len(skipped) > 40:
                 click.echo(f"  … and {len(skipped) - 40} more")
+
+    @app.cli.command("seed-e05-charged-class-aliases")
+    def seed_e05_charged_class_aliases_command() -> None:
+        """Add the E05 Charged Vehicle Class aliases without replacing mappings."""
+        from app.services.mapping_config_seed import (
+            seed_e05_charged_vehicle_class_aliases,
+        )
+
+        try:
+            result = seed_e05_charged_vehicle_class_aliases()
+        except (RuntimeError, FileNotFoundError) as exc:
+            raise SystemExit(str(exc)) from exc
+        click.echo(
+            "Seeded E05 charged-class aliases from {source}\n"
+            "  canonicals added: {canonicals}\n"
+            "  aliases added: {aliases}".format(
+                source=result["source"], **result["counts"]
+            )
+        )

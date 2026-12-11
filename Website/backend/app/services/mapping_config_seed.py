@@ -414,3 +414,76 @@ def seed_valid_invalid_header_mapping() -> dict:
         "counts": counts,
         "skipped": skipped,
     }
+
+
+def seed_e05_charged_vehicle_class_aliases() -> dict:
+    """Add E05 charged-class header aliases without replacing existing mappings."""
+    alias_path = shared_config_dir() / "column_aliases.json"
+    data = _load_json(alias_path)
+    aliases = data.get("charged_vehicle_class")
+    if not isinstance(aliases, list):
+        raise RuntimeError(
+            "column_aliases.json must define charged_vehicle_class as a list"
+        )
+
+    domain = MappingDomain.query.filter_by(code="column_alias").first()
+    if domain is None:
+        domain = MappingDomain(
+            code="column_alias",
+            label="Column aliases",
+            sort_order=30,
+        )
+        db.session.add(domain)
+        db.session.flush()
+
+    canonical = MappingCanonical.query.filter_by(
+        domain_id=domain.id,
+        canonical_key="charged_vehicle_class",
+    ).first()
+    if canonical is None:
+        tc_class = MappingCanonical.query.filter_by(
+            domain_id=domain.id,
+            canonical_key="tc_class",
+        ).first()
+        canonical = MappingCanonical(
+            domain_id=domain.id,
+            canonical_key="charged_vehicle_class",
+            db_column=None,
+            sort_order=(tc_class.sort_order + 1) if tc_class else 1,
+            is_active=True,
+        )
+        db.session.add(canonical)
+        db.session.flush()
+        canonical_count = 1
+    else:
+        canonical.is_active = True
+        canonical_count = 0
+
+    added = 0
+    for raw_alias in aliases:
+        alias = str(raw_alias or "").strip()
+        normalized = normalize_alias(alias)
+        if not alias or not normalized:
+            continue
+        existing = MappingAlias.query.filter_by(
+            canonical_id=canonical.id,
+            alias_normalized=normalized,
+        ).first()
+        if existing is not None:
+            continue
+        db.session.add(
+            MappingAlias(
+                domain_id=domain.id,
+                canonical_id=canonical.id,
+                alias=alias,
+                alias_normalized=normalized,
+                is_active=True,
+            )
+        )
+        added += 1
+
+    db.session.commit()
+    return {
+        "source": str(alias_path),
+        "counts": {"canonicals": canonical_count, "aliases": added},
+    }

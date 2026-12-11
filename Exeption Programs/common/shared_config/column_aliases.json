@@ -92,6 +92,22 @@
     "TAG CLASS",
     "TCCLASS"
   ],
+  "charged_vehicle_class": [
+    "Charged Vehicle Class",
+    "Charged Vehicle Class Code",
+    "Charged Class",
+    "Charged VC",
+    "Mem Tag VC",
+    "Member Tag VC",
+    "Member Tag Vehicle Class",
+    "NPCI Vehicle Type",
+    "Tag VC",
+    "Tag Class",
+    "Tag Vehicle Class",
+    "TC Class",
+    "TCCLASS",
+    "Vehicle Class Charged"
+  ],
   "npci_class": [
     "NPCI Class Desc",
     "NPCI Class",

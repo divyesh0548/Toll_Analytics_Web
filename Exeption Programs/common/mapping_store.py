@@ -26,6 +26,7 @@ _COLUMN_KEYS = {
     "trips_taken_column_names": "trips_taken",
     "mapper_vehicle_class_column_names": "npci_class",
     "tc_class_column_aliases": "tc_class",
+    "charged_class_column_aliases": "charged_vehicle_class",
     "journey_type_column_aliases": "journey_type",
     "vehicle_column_aliases": "vehicle_reg_no",
     "datetime_column_aliases": "read_datetime",

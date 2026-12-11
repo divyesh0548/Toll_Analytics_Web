@@ -870,7 +870,12 @@ def main() -> int:
 
     try:
         df = load_input(Path(INPUT_FILE))
-        charged_col = resolve_column(df, CHARGED_CLASS_COLUMN, [CHARGED_CLASS_COLUMN])
+        charged_aliases = config.get("charged_class_column_aliases") or []
+        charged_col = resolve_column(
+            df,
+            CHARGED_CLASS_COLUMN,
+            [CHARGED_CLASS_COLUMN, *charged_aliases],
+        )
         correct_col = resolve_column(
             df,
             CORRECT_CLASS_COLUMN,
