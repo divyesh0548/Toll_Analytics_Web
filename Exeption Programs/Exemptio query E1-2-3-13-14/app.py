@@ -2735,7 +2735,14 @@ def _run_full_exempt_normalize(kind_label, script_name, input_dir, output_file, 
             ):
                 fail_line = stripped
                 break
-        detail = fail_line or combined.strip()[-800:] or f"exit code {returncode}"
+        if fail_line:
+            detail = fail_line
+        else:
+            tail = combined.strip()[-800:]
+            detail = (
+                f"normalizer subprocess exited with code {returncode}"
+                + (f" before reporting an error. Last output: {tail}" if tail else ".")
+            )
         return False, f"{kind_label} normalize failed: {detail}"
 
     if not output_file.exists():
