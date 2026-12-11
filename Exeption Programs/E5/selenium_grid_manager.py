@@ -6,10 +6,9 @@ import json
 import math
 import subprocess
 import time
-import urllib.request
 from datetime import datetime
 
-from IHMCL_bot_selenium import build_grid_status_url
+from IHMCL_bot_selenium import read_grid_status
 
 # Defaults — override via function args from E5_main / runners.
 DEFAULT_REMOTE_URL = "http://localhost:4444/wd/hub"
@@ -145,9 +144,7 @@ def stop_managed_nodes(node_names):
 
 
 def assert_grid_ready(remote_url=DEFAULT_REMOTE_URL):
-    status_url = build_grid_status_url(remote_url)
-    with urllib.request.urlopen(status_url, timeout=5) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    payload, status_url = read_grid_status(remote_url, timeout=5)
 
     value = payload.get("value", {})
     ready = bool(value.get("ready"))
@@ -169,9 +166,7 @@ def wait_for_grid_ready(
     last_error = None
     while time.time() < deadline:
         try:
-            status_url = build_grid_status_url(remote_url)
-            with urllib.request.urlopen(status_url, timeout=5) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+            payload, status_url = read_grid_status(remote_url, timeout=5)
             value = payload.get("value", {})
             nodes = value.get("nodes") or []
             if value.get("ready") and len(nodes) >= needed:

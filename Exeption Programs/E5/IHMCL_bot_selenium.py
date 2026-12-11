@@ -14,6 +14,7 @@ import os
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+from urllib.error import HTTPError
 import urllib.request
 import json
 
@@ -40,12 +41,7 @@ def setup_driver(headless=False, remote_url=None):
 
 def ensure_grid_ready(remote_url, timeout=5):
     """Fail fast if Selenium Grid is reachable but has no ready nodes."""
-    status_url = build_grid_status_url(remote_url)
-    try:
-        with urllib.request.urlopen(status_url, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except Exception as exc:
-        raise RuntimeError(f"Could not reach Selenium Grid status endpoint: {status_url}. {exc}") from exc
+    payload, status_url = read_grid_status(remote_url, timeout=timeout)
 
     value = payload.get("value", {})
     ready = bool(value.get("ready"))
@@ -57,15 +53,58 @@ def ensure_grid_ready(remote_url, timeout=5):
         )
 
 
+def build_grid_status_urls(remote_url):
+    """Return Grid 3/4 status routes for a WebDriver command URL."""
+    parsed = urlsplit(str(remote_url or "").strip())
+    base_path = (parsed.path or "").rstrip("/")
+    paths = []
+
+    def add_status_path(path):
+        path = str(path or "").rstrip("/")
+        status_path = f"{path}/status" if path else "/status"
+        if not status_path.startswith("/"):
+            status_path = f"/{status_path}"
+        if status_path not in paths:
+            paths.append(status_path)
+
+    # Try the configured prefix first (supports reverse proxies), then Grid 4
+    # root status and Grid 3's /wd/hub/status compatibility route.
+    add_status_path(base_path)
+    if base_path.endswith("/wd/hub") or base_path.endswith("/wb/hub"):
+        add_status_path(base_path[:-7])
+    add_status_path("")
+    add_status_path("/wd/hub")
+
+    return [
+        urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+        for path in paths
+    ]
+
+
+def read_grid_status(remote_url, timeout=5):
+    """Fetch the first available status route among common Selenium Grid versions."""
+    status_urls = build_grid_status_urls(remote_url)
+    not_found = []
+    for status_url in status_urls:
+        try:
+            with urllib.request.urlopen(status_url, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            return payload, status_url
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            not_found.append(status_url)
+
+    tried = ", ".join(not_found or status_urls)
+    raise RuntimeError(
+        "Selenium Grid status endpoint returned 404 for all supported routes: "
+        f"{tried}. Check SCRAPE_GRID_URL and the hub's published port/path."
+    )
+
+
 def build_grid_status_url(remote_url):
-    """Convert a Grid remote URL like /wd/hub into its /status endpoint."""
-    parsed = urlsplit(remote_url)
-    path = parsed.path or ""
-    if path.endswith("/wd/hub"):
-        path = path[:-7]
-    if not path.endswith("/status"):
-        path = path.rstrip("/") + "/status"
-    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    """Return the preferred status route, retaining the configured URL prefix."""
+    return build_grid_status_urls(remote_url)[0]
 
 
 def get_captcha_image(driver, captcha_element):

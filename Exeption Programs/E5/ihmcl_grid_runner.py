@@ -16,7 +16,7 @@ import time
 
 import pandas as pd
 
-from IHMCL_bot_selenium import build_grid_status_url, scrape_ihmcl_for_dataframe
+from IHMCL_bot_selenium import read_grid_status, scrape_ihmcl_for_dataframe
 
 INPUT_EXCEL = "test_input.xlsx"
 INPUT_COLUMN = "Veh Reg No."
@@ -178,12 +178,7 @@ def save_output(df, output_prefix=OUTPUT_PREFIX):
 
 def assert_grid_ready(remote_url=SELENIUM_REMOTE_URL):
     """Stop before dispatch if Selenium Grid has no ready nodes."""
-    import json
-    import urllib.request
-
-    status_url = build_grid_status_url(remote_url)
-    with urllib.request.urlopen(status_url, timeout=5) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    payload, status_url = read_grid_status(remote_url, timeout=5)
 
     value = payload.get("value", {})
     ready = bool(value.get("ready"))
