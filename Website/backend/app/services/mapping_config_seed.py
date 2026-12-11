@@ -487,3 +487,96 @@ def seed_e05_charged_vehicle_class_aliases() -> dict:
         "source": str(alias_path),
         "counts": {"canonicals": canonical_count, "aliases": added},
     }
+
+
+def seed_e05_tc_class_index_aliases() -> dict:
+    """Add E05 NPCI vehicle-class aliases to their existing TC rate buckets."""
+    alias_path = shared_config_dir() / "tc_class_index_map.json"
+    data = _load_json(alias_path)
+    requested = {
+        "1": {"lmv", "vc4", "vc 4", "vc20", "vc 20"},
+        "2": {"vc5", "vc 5", "vc9", "vc 9"},
+        "3": {"vc7", "vc 7", "vc10", "vc 10"},
+        "4": {"vc8", "vc 8", "vc11", "vc 11"},
+        "6": {"vc16", "vc 16"},
+    }
+    additions: dict[str, list[str]] = {}
+    for canonical_key, wanted in requested.items():
+        aliases = data.get(canonical_key)
+        if not isinstance(aliases, list):
+            raise RuntimeError(
+                f"{alias_path.name} must define index {canonical_key} as a list"
+            )
+        selected = [
+            str(alias).strip()
+            for alias in aliases
+            if normalize_alias(str(alias)) in wanted
+        ]
+        found = {normalize_alias(alias) for alias in selected}
+        missing = wanted - found
+        if missing:
+            raise RuntimeError(
+                f"{alias_path.name} is missing E05 aliases for index "
+                f"{canonical_key}: {sorted(missing)}"
+            )
+        additions[canonical_key] = selected
+
+    domain = MappingDomain.query.filter_by(code="tc_index").first()
+    if domain is None:
+        domain = MappingDomain(code="tc_index", label="TC class index", sort_order=50)
+        db.session.add(domain)
+        db.session.flush()
+
+    counts = {"canonicals": 0, "aliases": 0}
+    conflicts: list[str] = []
+    for canonical_key, aliases in additions.items():
+        canonical = MappingCanonical.query.filter_by(
+            domain_id=domain.id,
+            canonical_key=canonical_key,
+        ).first()
+        if canonical is None:
+            canonical = MappingCanonical(
+                domain_id=domain.id,
+                canonical_key=canonical_key,
+                db_column=None,
+                sort_order=int(canonical_key),
+                is_active=True,
+            )
+            db.session.add(canonical)
+            db.session.flush()
+            counts["canonicals"] += 1
+        else:
+            canonical.is_active = True
+
+        for alias in aliases:
+            normalized = normalize_alias(alias)
+            existing = MappingAlias.query.filter_by(
+                domain_id=domain.id,
+                alias_normalized=normalized,
+            ).first()
+            if existing is not None:
+                if existing.canonical_id != canonical.id:
+                    conflicts.append(
+                        f"{alias!r} belongs to TC index "
+                        f"{existing.canonical.canonical_key}, expected {canonical_key}"
+                    )
+                else:
+                    existing.is_active = True
+                continue
+            db.session.add(
+                MappingAlias(
+                    domain_id=domain.id,
+                    canonical_id=canonical.id,
+                    alias=alias,
+                    alias_normalized=normalized,
+                    is_active=True,
+                )
+            )
+            counts["aliases"] += 1
+
+    db.session.commit()
+    return {
+        "source": str(alias_path),
+        "counts": counts,
+        "conflicts": conflicts,
+    }

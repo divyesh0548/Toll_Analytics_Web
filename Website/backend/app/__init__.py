@@ -172,3 +172,25 @@ def _register_mapping_cli(app: Flask) -> None:
                 source=result["source"], **result["counts"]
             )
         )
+
+    @app.cli.command("seed-e05-tc-class-aliases")
+    def seed_e05_tc_class_aliases_command() -> None:
+        """Add E05 NPCI vehicle-class values to TC rate-index aliases."""
+        from app.services.mapping_config_seed import seed_e05_tc_class_index_aliases
+
+        try:
+            result = seed_e05_tc_class_index_aliases()
+        except (RuntimeError, FileNotFoundError) as exc:
+            raise SystemExit(str(exc)) from exc
+        click.echo(
+            "Seeded E05 TC class aliases from {source}\n"
+            "  canonicals added: {canonicals}\n"
+            "  aliases added: {aliases}".format(
+                source=result["source"], **result["counts"]
+            )
+        )
+        conflicts = result.get("conflicts") or []
+        if conflicts:
+            click.echo("Skipped aliases already assigned to another TC index:")
+            for conflict in conflicts:
+                click.echo(f"  {conflict}")

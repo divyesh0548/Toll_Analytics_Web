@@ -12,6 +12,11 @@
     "car / jeep",
     "car / jeep / van",
     "car/jeep/van",
+    "LMV",
+    "VC4",
+    "VC 4",
+    "VC20",
+    "VC 20",
     "jeep",
     "van"
   ],
@@ -27,7 +32,11 @@
     "light commercial vehicle 2 axle",
     "light commercial vehicle 3 axle",
     "tata ace and similar mini light commercial vehicle",
-    "tata ace or similar mini lcv"
+    "tata ace or similar mini lcv",
+    "VC5",
+    "VC 5",
+    "VC9",
+    "VC 9"
   ],
   "3": [
     "truck",
@@ -42,7 +51,11 @@
     "truck 2 - axle",
     "trk 2 axle",
     "trk-2 axle",
-    "trk2 axle"
+    "trk2 axle",
+    "VC7",
+    "VC 7",
+    "VC10",
+    "VC 10"
   ],
   "4": [
     "bus 3 ax",
@@ -53,7 +66,11 @@
     "truck 3 - axle",
     "truck3x",
     "truck 3x",
-    "truck-3ax"
+    "truck-3ax",
+    "VC8",
+    "VC 8",
+    "VC11",
+    "VC 11"
   ],
   "5": [
     "mav",
@@ -83,6 +100,8 @@
     "osv",
     "truck 7 axle",
     "truck 7 - axle",
+    "VC16",
+    "VC 16",
     "earth moving machinery",
     "heavy construction machinery",
     "oversized vehicle",

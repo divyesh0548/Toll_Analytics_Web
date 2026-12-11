@@ -9,6 +9,9 @@ flask --app run:app db upgrade
 
 flask --app run:app seed-e05-charged-class-aliases
 
+# Add E05 NPCI vehicle-class aliases to existing TC class index groups
+flask --app run:app seed-e05-tc-class-aliases
+
 
 
 # Run command
