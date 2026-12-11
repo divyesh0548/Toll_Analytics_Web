@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import dotenv_values
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 from app.extensions import db
 from app.models.exception_job import ExceptionJob, ExceptionJobFile
@@ -30,7 +31,8 @@ from app.services.exception_job_cleanup import (
     cleanup_expired_exception_jobs,
     cleanup_expired_local_job_folders,
     cleanup_expired_monthly_inputs,
-    delete_local_job_inputs,
+    cleanup_expired_successful_job_inputs,
+    local_job_workspace,
     write_job_retention_stamp,
 )
 from app.services.exception_job_s3 import (
@@ -91,6 +93,12 @@ _active_children: set[subprocess.Popen] = set()
 _pending_scrape_modes_lock = threading.Lock()
 # Survives progress_message overwrites within this process (gunicorn 1 worker).
 _pending_scrape_modes: dict[str, str] = {}
+_pending_db_failure_lock = threading.Lock()
+# Worker threads can lose their DB connection while recording progress or a
+# terminal status. Keep these for retry from the worker loop after Postgres is
+# reachable again, instead of leaving the job permanently marked "running".
+_pending_db_failures: dict[int, tuple[str, float]] = {}
+_DB_FAILURE_RECOVERY_RETRY_SEC = 10.0
 _WORKER_MAX_PARALLEL = exception_job_max_parallel()
 _last_staging_cleanup_at: float = 0.0
 _STAGING_CLEANUP_INTERVAL_SEC = 3600
@@ -610,16 +618,155 @@ def requeue_interrupted_job(job: ExceptionJob) -> None:
     )
 
 
-def _mark_job_interrupted(job: ExceptionJob) -> None:
+def _mark_job_interrupted(
+    job: ExceptionJob,
+    *,
+    reason: str | None = None,
+) -> None:
     saved_mode = _read_scrape_mode_from_process_name(job) or "live"
     remember_scrape_mode(job.job_uuid, saved_mode)
     job.status = "interrupted"
-    job.error_message = None
+    job.error_message = reason
     job.finished_at = None
     job.progress_message = (
         f"[[scrape_mode={saved_mode}]]"
-        "Stopped when the server closed. Run this again or remove it."
+        + (
+            "Database connection was lost while this job was running. "
+            "Check any partial output before resuming."
+            if reason
+            else "Stopped when the server closed. Run this again or remove it."
+        )
     )
+
+
+def _is_database_connection_error(exc: BaseException) -> bool:
+    """Identify SQLAlchemy-wrapped DBAPI disconnects that can strand a job."""
+    if isinstance(exc, OperationalError):
+        return True
+    return isinstance(exc, DBAPIError) and bool(exc.connection_invalidated)
+
+
+def _persist_worker_db_failure(job_id: int, reason: str) -> bool:
+    """Reconnect and mark an active job interrupted, including its pipeline."""
+    from app.models.exception_pipeline import (
+        ExceptionPipelineBatch,
+        ExceptionPipelineBatchStep,
+    )
+
+    db.session.rollback()
+    db.session.remove()
+    job = db.session.get(ExceptionJob, job_id)
+    if job is None or job.status not in {"running", "queued"}:
+        return True
+
+    step = ExceptionPipelineBatchStep.query.filter_by(
+        child_job_uuid=job.job_uuid
+    ).first()
+    batch = step.batch if step is not None else None
+    if batch is None:
+        batch = ExceptionPipelineBatch.query.filter_by(
+            analytics_job_uuid=job.job_uuid
+        ).first()
+
+    _mark_job_interrupted(job, reason=reason)
+    if batch is not None and str(batch.status or "") not in {
+        "cancelled",
+        "failed",
+        "succeeded",
+    }:
+        batch.status = "interrupted"
+        batch.error_message = reason
+        batch.finished_at = None
+        batch.progress_message = (
+            "Paused because the database connection was lost. "
+            "Check partial outputs before resuming."
+        )
+        # Pause this child and queued siblings so another step cannot start
+        # after a job lost its database connection. Sibling jobs already
+        # executing keep their running state; they still have a live worker
+        # and must not be queued a second time.
+        for batch_step in batch.steps:
+            if batch_step.status != "queued" and not (
+                batch_step.status == "running"
+                and batch_step.child_job_uuid == job.job_uuid
+            ):
+                continue
+            batch_step.status = "interrupted"
+            batch_step.error_message = reason
+            if batch_step.child_job_uuid:
+                child_job = ExceptionJob.query.filter_by(
+                    job_uuid=batch_step.child_job_uuid
+                ).first()
+                if child_job is not None and child_job.status in {
+                    "running",
+                    "queued",
+                }:
+                    _mark_job_interrupted(child_job, reason=reason)
+        if batch.analytics_job_uuid:
+            analytics_job = ExceptionJob.query.filter_by(
+                job_uuid=batch.analytics_job_uuid
+            ).first()
+            if analytics_job is not None and (
+                analytics_job.status == "queued"
+                or analytics_job.job_uuid == job.job_uuid
+            ):
+                _mark_job_interrupted(analytics_job, reason=reason)
+
+    db.session.commit()
+    return True
+
+
+def _recover_worker_db_failure(job_id: int, reason: str, *, attempts: int = 3) -> bool:
+    """Try to persist a disconnect recovery; return False if DB is still down."""
+    for attempt in range(max(1, attempts)):
+        try:
+            return _persist_worker_db_failure(job_id, reason)
+        except Exception:  # noqa: BLE001
+            db.session.rollback()
+            db.session.remove()
+            if attempt + 1 >= attempts:
+                logger.exception(
+                    "Could not mark job_id=%s interrupted after database disconnect",
+                    job_id,
+                )
+                return False
+            time.sleep(0.5 * (attempt + 1))
+    return False
+
+
+def _schedule_worker_db_failure_recovery(job_id: int, exc: BaseException) -> None:
+    detail = str(exc).strip() or exc.__class__.__name__
+    reason = (
+        "Database connection was lost while the worker was processing this job: "
+        f"{detail[:1500]}"
+    )
+    with _pending_db_failure_lock:
+        _pending_db_failures[job_id] = (
+            reason,
+            time.monotonic() + _DB_FAILURE_RECOVERY_RETRY_SEC,
+        )
+    if _recover_worker_db_failure(job_id, reason):
+        with _pending_db_failure_lock:
+            _pending_db_failures.pop(job_id, None)
+
+
+def _retry_pending_worker_db_failures() -> None:
+    now = time.monotonic()
+    with _pending_db_failure_lock:
+        due = [
+            (job_id, reason)
+            for job_id, (reason, retry_at) in _pending_db_failures.items()
+            if retry_at <= now
+        ]
+        for job_id, (reason, _) in due:
+            _pending_db_failures[job_id] = (
+                reason,
+                now + _DB_FAILURE_RECOVERY_RETRY_SEC,
+            )
+    for job_id, reason in due:
+        if _recover_worker_db_failure(job_id, reason, attempts=1):
+            with _pending_db_failure_lock:
+                _pending_db_failures.pop(job_id, None)
 
 
 def recover_orphaned_running_jobs() -> int:
@@ -745,12 +892,22 @@ def _maybe_cleanup_expired_jobs() -> None:
         return
     _last_job_cleanup_at = now
     try:
-        n = cleanup_expired_exception_jobs()
-        if n:
-            logger.info("Expired job cleanup removed %s job(s)", n)
+        # Inspect the DB process_name/start time before old failed/stale job rows
+        # are deleted, so their matching local workspaces can be purged too.
         local_n = cleanup_expired_local_job_folders()
         if local_n:
             logger.info("Expired local job cleanup removed %s folder(s)", local_n)
+        n = cleanup_expired_exception_jobs()
+        if n:
+            logger.info("Expired job cleanup removed %s job(s)", n)
+        successful_inputs = cleanup_expired_successful_job_inputs()
+        if successful_inputs["files"]:
+            logger.info(
+                "Expired successful-job input cleanup removed %s attachment(s) "
+                "and %s S3 object(s)",
+                successful_inputs["files"],
+                successful_inputs["s3_objects"],
+            )
         monthly_n = cleanup_expired_monthly_inputs()
         if monthly_n:
             logger.info("Monthly input cleanup removed %s file(s)", monthly_n)
@@ -1091,8 +1248,15 @@ def start_exception_job_worker(app) -> None:
         with app.app_context():
             try:
                 _process_claimed_job(job_id)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 logger.exception("Exception job worker thread error for job_id=%s", job_id)
+                if _is_database_connection_error(exc):
+                    _schedule_worker_db_failure_recovery(job_id, exc)
+            finally:
+                # A failed transaction leaves Flask-SQLAlchemy's scoped session
+                # unusable until it is removed. The next worker task gets a fresh
+                # connection from the pool.
+                db.session.remove()
 
     def loop():
         futures: set = set()
@@ -1103,6 +1267,7 @@ def start_exception_job_worker(app) -> None:
             while True:
                 try:
                     with app.app_context():
+                        _retry_pending_worker_db_failures()
                         _maybe_cleanup_staging()
                         _maybe_cleanup_expired_jobs()
                         _maybe_cleanup_ihmcl_scrape_cache()
@@ -1165,10 +1330,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
 
 
 def _release_job_resources(process_dir: Path | None, child: subprocess.Popen | None) -> None:
-    """
-    On failure/success end: kill pipeline child (closes its file handles),
-    drop Python refs, then best-effort delete the workspace.
-    """
+    """Stop a child and immediately delete its disposable workspace."""
     if child is not None:
         _kill_process_tree(child)
     _unregister_active_child(child)
@@ -1177,6 +1339,40 @@ def _release_job_resources(process_dir: Path | None, child: subprocess.Popen | N
     time.sleep(0.4)
     if process_dir is not None:
         _safe_rmtree(process_dir)
+
+
+def _retain_failed_job_resources(
+    job: ExceptionJob,
+    process_dir: Path | None,
+    child: subprocess.Popen | None,
+) -> None:
+    """Stop the child but retain failed output/work files for seven days."""
+    if child is not None:
+        _kill_process_tree(child)
+    _unregister_active_child(child)
+    gc.collect()
+    time.sleep(0.4)
+
+    folder = process_dir or local_job_workspace(job)
+    if folder is None or not folder.is_dir():
+        return
+    try:
+        write_job_retention_stamp(
+            folder,
+            job_uuid=job.job_uuid,
+            process_name=job.process_name or folder.name,
+            status=job.status or "failed",
+            started_at=job.started_at,
+            finished_at=job.finished_at or _utc_now(),
+        )
+        logger.info(
+            "Retaining failed job workspace %s for %s days (job_uuid=%s)",
+            folder,
+            7,
+            job.job_uuid,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not stamp failed job workspace %s", folder)
 
 
 def _claim_next_queued_job_id() -> int | None:
@@ -1288,8 +1484,8 @@ def _process_claimed_job(job_id: int) -> None:
                 job.progress_message = "Completed successfully."
             else:
                 job.progress_message = (
-                    "Completed successfully. Metrics were not updated and "
-                    "output files were not uploaded. Download them below."
+                    "Completed successfully. Metrics and output files were not "
+                    "published; local job files were removed after completion."
                 )
             job.finished_at = _utc_now()
             db.session.commit()
@@ -1331,25 +1527,25 @@ def _process_claimed_job(job_id: int) -> None:
                     logger.exception("invalid_table pipeline registration failed")
             _print_job_runtime(job, time.perf_counter() - t0, ok=True)
             try:
-                # Separate jobs: stamp the local folder and delete it, output
-                # included, seven days later. Pipeline inputs are re-downloaded
-                # next run, so drop those copies now. When results were uploaded,
-                # the local pipeline folder is only a duplicate and goes now too.
-                # When upload is off, keep output/ and let the seven-day stamp
-                # remove it after the download window.
+                # Every successful job workspace is disposable after completion,
+                # independent of whether result publishing is enabled.
                 if (
                     process_dir is not None
                     and job.program_code != ANALYTICS_VRN_ETC_PROGRAM["code"]
                 ):
-                    if pipeline_mode:
-                        delete_local_job_inputs(process_dir)
-                        if publish_exception_results_enabled():
-                            _safe_rmtree(process_dir)
-                            process_dir = None
-                        else:
-                            write_job_retention_stamp(process_dir)
-                    else:
-                        write_job_retention_stamp(process_dir)
+                    if _safe_rmtree(process_dir):
+                        process_dir = None
+                    elif process_dir.is_dir():
+                        # If Windows still has a file handle open, retry through
+                        # the scheduled seven-day local-folder cleanup.
+                        write_job_retention_stamp(
+                            process_dir,
+                            job_uuid=job.job_uuid,
+                            process_name=job.process_name or process_dir.name,
+                            status="succeeded",
+                            started_at=job.started_at,
+                            finished_at=job.finished_at or _utc_now(),
+                        )
             except Exception:  # noqa: BLE001
                 logger.exception(
                     "Local file retention step failed for job %s", job.job_uuid
@@ -1384,11 +1580,10 @@ def _process_claimed_job(job_id: int) -> None:
                 on_analytics_job_finished(job)
             except Exception:  # noqa: BLE001
                 logger.exception("Pipeline analytics finish hook failed for %s", job.job_uuid)
-        # Kill leftover children so Windows releases file locks.
-        # Failure removes the workspace immediately. Success keeps it only
-        # until the retention stamp (seven days) or the pipeline input purge.
+        # Stop leftover children so Windows releases file locks. Failed/stale
+        # workspaces are retained for seven days for diagnosis.
         if failed:
-            _release_job_resources(process_dir, child)
+            _retain_failed_job_resources(job, process_dir, child)
         else:
             _unregister_active_child(child)
             gc.collect()
@@ -2704,8 +2899,20 @@ def _run_analytics_vrn_etc_job(job: ExceptionJob) -> tuple[Path, subprocess.Pope
 
     combined = (stdout or "").strip()
     if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+        job.progress_message = (
+            "Analytics ETL completed; saving plaza data."
+            if child.returncode == 0
+            else "Analytics ETL failed; recording error details."
+        )
+        try:
+            db.session.commit()
+        except Exception:  # noqa: BLE001
+            # Captured ETL logs belong in error_message, not progress_message.
+            # A progress-only write must not hide the child's real exit status.
+            db.session.rollback()
+            logger.exception(
+                "Could not save analytics progress for job %s", job.job_uuid
+            )
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)

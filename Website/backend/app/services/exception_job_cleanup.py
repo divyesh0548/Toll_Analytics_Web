@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 JOB_RETENTION_DAYS = 7
 # File Upload stores one month of inputs. Nothing in that store lives longer.
 MONTHLY_INPUT_RETENTION_DAYS = 31
+SUCCESSFUL_JOB_INPUT_RETENTION_DAYS = 31
 RETENTION_FILE_NAME = "job_retention.json"
 # Website-created run folders only. Manual process folders stay.
 _WEBSITE_JOB_DIR_RE = re.compile(
@@ -142,6 +143,11 @@ def _local_job_workspace(job: ExceptionJob) -> Path | None:
         return None
     candidate = jobs_root / process_name
     return candidate if candidate.is_dir() else None
+
+
+def local_job_workspace(job: ExceptionJob) -> Path | None:
+    """Resolve the on-disk workspace associated with an exception job."""
+    return _local_job_workspace(job)
 
 
 def list_local_job_outputs(job: ExceptionJob) -> list[dict]:
@@ -324,7 +330,7 @@ def delete_exception_job(job: ExceptionJob) -> dict:
 
 def cleanup_expired_exception_jobs(*, retention_days: int = JOB_RETENTION_DAYS) -> int:
     """
-    Remove old non-successful exception_jobs.
+    Remove non-successful exception jobs after their retention clock expires.
     Successful jobs and their attached output files are retained indefinitely.
 
     - Deletes DB job rows (cascades exception_job_files).
@@ -336,14 +342,25 @@ def cleanup_expired_exception_jobs(*, retention_days: int = JOB_RETENTION_DAYS) 
     """
     days = max(1, int(retention_days))
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    jobs = (
-        ExceptionJob.query.filter(
-            ExceptionJob.created_at < cutoff,
-            ExceptionJob.status != "succeeded",
-        )
+    candidates = (
+        ExceptionJob.query.filter(ExceptionJob.status != "succeeded")
         .order_by(ExceptionJob.id.asc())
         .all()
     )
+    jobs: list[ExceptionJob] = []
+    for job in candidates:
+        status = str(job.status or "").strip().lower()
+        if status == "running":
+            age_from = job.started_at or job.created_at
+        elif status == "queued":
+            # A resumed/edited job may be much newer than created_at.
+            age_from = job.updated_at or job.created_at
+        elif status in {"failed", "cancelled", "interrupted"}:
+            age_from = job.finished_at or job.updated_at or job.created_at
+        else:
+            age_from = job.created_at
+        if age_from is not None and _as_utc(age_from) <= cutoff:
+            jobs.append(job)
     if not jobs:
         return 0
 
@@ -409,18 +426,108 @@ def cleanup_expired_exception_jobs(*, retention_days: int = JOB_RETENTION_DAYS) 
     return len(jobs)
 
 
+def cleanup_expired_successful_job_inputs(
+    days: int = SUCCESSFUL_JOB_INPUT_RETENTION_DAYS,
+) -> dict[str, int]:
+    """Remove old input attachments from succeeded jobs, preserving outputs."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))
+    succeeded_jobs = ExceptionJob.query.filter_by(status="succeeded").all()
+    expired_job_ids: set[int] = set()
+    for job in succeeded_jobs:
+        completed_at = job.finished_at or job.updated_at or job.created_at
+        if completed_at is not None and _as_utc(completed_at) <= cutoff:
+            expired_job_ids.add(int(job.id))
+    if not expired_job_ids:
+        return {"files": 0, "s3_objects": 0}
+
+    output_slots = ("output", "full_exempt_final")
+    expired_rows = (
+        ExceptionJobFile.query.filter(
+            ExceptionJobFile.job_id.in_(expired_job_ids),
+            ~ExceptionJobFile.slot.in_(output_slots),
+        ).all()
+    )
+    if not expired_rows:
+        return {"files": 0, "s3_objects": 0}
+
+    expired_row_ids = {int(row.id) for row in expired_rows}
+    # An input S3 object can be attached to several jobs or also registered as
+    # a monthly/reference object. Keep it while any non-expiring row references it.
+    protected = _protected_output_s3_keys()
+    retained_keys = {
+        row[0]
+        for row in ExceptionJobFile.query.filter(
+            ExceptionJobFile.id.notin_(expired_row_ids)
+        ).with_entities(ExceptionJobFile.s3_key).all()
+        if row[0]
+    }
+    protected.update(retained_keys)
+
+    keys: list[str] = []
+    seen: set[str] = set()
+    for row in expired_rows:
+        key = str(row.s3_key or "").strip()
+        if key and key not in protected and key not in seen:
+            seen.add(key)
+            keys.append(key)
+
+    try:
+        if keys:
+            delete_keys(keys)
+        for row in expired_rows:
+            db.session.delete(row)
+        db.session.commit()
+    except Exception:  # noqa: BLE001
+        db.session.rollback()
+        logger.exception("Failed to remove expired successful-job inputs")
+        raise
+
+    logger.info(
+        "Removed %s input attachment(s) and %s S3 object(s) from successful jobs "
+        "older than %s days",
+        len(expired_rows),
+        len(keys),
+        days,
+    )
+    return {"files": len(expired_rows), "s3_objects": len(keys)}
+
+
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
 
 
-def write_job_retention_stamp(process_dir: Path) -> None:
-    """Record when a successful local job folder may be deleted."""
+def write_job_retention_stamp(
+    process_dir: Path,
+    *,
+    job_uuid: str | None = None,
+    process_name: str | None = None,
+    status: str = "finished",
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
+) -> None:
+    """Record job identity and when a retained local workspace may be deleted."""
     folder = Path(process_dir)
     folder.mkdir(parents=True, exist_ok=True)
+    normalized_status = str(status or "finished").strip().lower()
+    completed_at = finished_at
+    if completed_at is None and normalized_status not in {"queued", "running"}:
+        completed_at = datetime.now(timezone.utc)
     payload = {
-        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "job_uuid": str(job_uuid or "").strip() or None,
+        "process_name": str(process_name or folder.name).strip() or None,
+        "status": normalized_status,
+        "started_at": (
+            _as_utc(started_at).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if started_at is not None
+            else None
+        ),
+        "finished_at": (
+            _as_utc(completed_at).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if completed_at is not None
+            else None
+        ),
         "delete_after_days": JOB_RETENTION_DAYS,
     }
     (folder / RETENTION_FILE_NAME).write_text(
@@ -452,7 +559,9 @@ def _finished_at_from_stamp(path: Path) -> datetime | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    raw = str((data or {}).get("finished_at") or "").strip()
+    raw = str(
+        (data or {}).get("finished_at") or (data or {}).get("started_at") or ""
+    ).strip()
     if not raw:
         return None
     try:
@@ -495,23 +604,33 @@ def _local_job_parent_dirs() -> list[Path]:
     ]
 
 
-def _active_local_process_names() -> set[str]:
-    names: set[str] = set()
+def _active_local_process_started_at() -> dict[str, tuple[datetime, str | None]]:
+    active: dict[str, tuple[datetime, str | None]] = {}
     rows = ExceptionJob.query.filter(
         ExceptionJob.status.in_(("queued", "running"))
     ).all()
     for job in rows:
         raw = _SCRAPE_MODE_PN_RE.sub("", str(job.process_name or "")).rstrip("|").strip()
         if raw:
-            names.add(raw)
-    return names
+            if str(job.status or "").strip().lower() == "running":
+                started_at = job.started_at or job.created_at
+            else:
+                # Queued jobs can be resumed long after creation; use the latest
+                # persisted queue/update time to protect their workspace.
+                started_at = job.updated_at or job.created_at
+            if started_at is not None:
+                active[raw] = (
+                    _as_utc(started_at),
+                    str(job.job_uuid or "").strip() or None,
+                )
+    return active
 
 
 def cleanup_expired_local_job_folders(days: int = JOB_RETENTION_DAYS) -> int:
-    """Delete local job folders 7 days after they finished, including output."""
+    """Delete finished or stale local job folders after the retention period."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     try:
-        active = _active_local_process_names()
+        active = _active_local_process_started_at()
     except Exception:  # noqa: BLE001
         logger.exception("Could not load running jobs; skipping local folder cleanup")
         return 0
@@ -523,19 +642,44 @@ def cleanup_expired_local_job_folders(days: int = JOB_RETENTION_DAYS) -> int:
         for child in list(parent.iterdir()):
             if (
                 not child.is_dir()
-                or child.name in active
                 or _WEBSITE_JOB_DIR_RE.match(child.name) is None
             ):
                 continue
-            stamp = child / RETENTION_FILE_NAME
-            finished = _finished_at_from_stamp(stamp) if stamp.is_file() else None
-            if finished is not None:
-                expired = finished <= cutoff
+
+            active_record = active.get(child.name)
+            if active_record is not None:
+                active_started_at, active_job_uuid = active_record
+                # Do not let a stale queued/running DB row protect its workspace
+                # forever. Age it from the job's persisted start/create time.
+                expired = active_started_at <= cutoff
+                if expired:
+                    # Preserve the job identity and original age if deletion is
+                    # blocked by a transient file lock and the DB row is purged.
+                    try:
+                        write_job_retention_stamp(
+                            child,
+                            job_uuid=active_job_uuid,
+                            process_name=child.name,
+                            status="stale",
+                            started_at=active_started_at,
+                            finished_at=active_started_at,
+                        )
+                    except OSError:
+                        logger.warning(
+                            "Could not write stale-job stamp for %s",
+                            child,
+                            exc_info=True,
+                        )
             else:
-                try:
-                    expired = child.stat().st_mtime <= cutoff.timestamp()
-                except OSError:
-                    continue
+                stamp = child / RETENTION_FILE_NAME
+                finished = _finished_at_from_stamp(stamp) if stamp.is_file() else None
+                if finished is not None:
+                    expired = finished <= cutoff
+                else:
+                    try:
+                        expired = child.stat().st_mtime <= cutoff.timestamp()
+                    except OSError:
+                        continue
             if not expired:
                 continue
             shutil.rmtree(child, ignore_errors=True)

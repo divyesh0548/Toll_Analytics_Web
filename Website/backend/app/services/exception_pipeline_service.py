@@ -1109,6 +1109,20 @@ def on_analytics_job_finished(job: ExceptionJob) -> None:
         batch.finished_at = now
         db.session.commit()
         return
+    if job.status == "interrupted" or str(batch.status or "") == "interrupted":
+        # A database disconnect pauses this batch. A sibling that was already
+        # running may finish, but it must not advance the pipeline or clear the
+        # interrupted state while the user decides whether to resume it.
+        batch.status = "interrupted"
+        batch.finished_at = None
+        if job.status == "interrupted":
+            batch.error_message = job.error_message
+            batch.progress_message = (
+                "Paused because a job was interrupted. "
+                "Check partial outputs before resuming."
+            )
+        db.session.commit()
+        return
     pending = (
         ExceptionPipelineBatchStep.query.filter_by(batch_id=batch.id, status="pending")
         .count()
@@ -1173,6 +1187,35 @@ def on_pipeline_child_finished(job: ExceptionJob) -> None:
                 other.status = "cancelled"
                 other.finished_at = now
                 other.error_message = other.error_message or "Stopped by user"
+        db.session.commit()
+        return
+
+    if job.status == "interrupted":
+        step.status = "interrupted"
+        step.error_message = job.error_message or "Job interrupted"
+        step.finished_at = None
+        batch.status = "interrupted"
+        batch.error_message = step.error_message
+        batch.finished_at = None
+        batch.progress_message = (
+            "Paused because a job was interrupted. "
+            "Check partial outputs before resuming."
+        )
+        db.session.commit()
+        return
+
+    if str(batch.status or "") == "interrupted":
+        # Let an already-running sibling record its final result, but preserve
+        # the pause and do not enqueue a later step until the user resumes.
+        if job.status == "succeeded":
+            step.status = "succeeded"
+            step.error_message = None
+        else:
+            # The interrupted batch can create a fresh child for this step on
+            # resume, since this child has now terminated with a failure.
+            step.status = "interrupted"
+            step.error_message = job.error_message or f"Child job {job.status}"
+        step.finished_at = now if step.status == "succeeded" else None
         db.session.commit()
         return
 

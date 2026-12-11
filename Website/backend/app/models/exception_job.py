@@ -30,6 +30,7 @@ JOB_STATUSES = (
     "succeeded",
     "failed",
     "cancelled",
+    "interrupted",
 )
 
 
