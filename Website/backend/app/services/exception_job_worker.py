@@ -558,7 +558,8 @@ def _publish_separate_job_outputs(job: ExceptionJob, process_dir: Path) -> int:
 
 
 def _popen_job(cmd: list[str], *, cwd: str, env: dict[str, str]) -> subprocess.Popen:
-    """Start a job child; new session on Linux so we can kill the process group."""
+    """Start a child without holding a PostgreSQL connection during its run."""
+    _release_worker_db_connection()
     kwargs: dict = {
         "cwd": cwd,
         "env": env,
@@ -570,6 +571,19 @@ def _popen_job(cmd: list[str], *, cwd: str, env: dict[str, str]) -> subprocess.P
     if os.name != "nt":
         kwargs["start_new_session"] = True
     return subprocess.Popen(cmd, **kwargs)
+
+
+def _release_worker_db_connection() -> None:
+    """End the current ORM transaction before waiting on a long child process."""
+    session = db.session()
+    # Job attributes are still needed for progress and finalization after the
+    # child exits. Retain loaded values while returning the connection to pool.
+    session.expire_on_commit = False
+    try:
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
 
 
 def _stream_child_output(job: ExceptionJob, child: subprocess.Popen) -> str:
@@ -593,11 +607,7 @@ def _stream_child_output(job: ExceptionJob, child: subprocess.Popen) -> str:
             or stripped.startswith("Unique VRNs to scrape")
         )
         if promote:
-            job.progress_message = stripped[:500]
-            try:
-                db.session.commit()
-            except Exception:  # noqa: BLE001
-                db.session.rollback()
+            _save_child_output(job, stripped, limit=500)
     child.wait()
     return "".join(chunks)
 
@@ -619,24 +629,31 @@ def _save_child_output(job: ExceptionJob, output: str, *, limit: int = 4000) -> 
     text = str(output or "").strip()
     if not text:
         return None
-    job.progress_message = text[-limit:]
+    progress = text[-limit:]
+    job_id = int(job.id)
     try:
+        current_job = db.session.get(ExceptionJob, job_id)
+        if current_job is None:
+            return None
+        current_job.progress_message = progress
         db.session.commit()
+        job.progress_message = progress
         return None
     except Exception as exc:  # noqa: BLE001
         try:
             db.session.rollback()
+            db.session.remove()
         except Exception:  # noqa: BLE001
-            logger.exception("Could not rollback child output update for job %s", job.job_uuid)
+            logger.exception("Could not reset the session after output write for job_id=%s", job_id)
         if _is_database_connection_error(exc):
             logger.warning(
-                "Could not save completed child output for job %s after a database "
+                "Could not save completed child output for job_id=%s after a database "
                 "disconnect; checking the child exit status: %s",
-                job.job_uuid,
+                job_id,
                 exc,
             )
             return None
-        logger.exception("Could not save completed child output for job %s", job.job_uuid)
+        logger.exception("Could not save completed child output for job_id=%s", job_id)
         return exc
 
 
@@ -1724,6 +1741,7 @@ def _process_claimed_job(job_id: int) -> None:
             process_dir, child = _run_analytics_vrn_etc_job(job)
         else:
             raise RuntimeError(f"Program {job.program_code!r} is not wired yet.")
+        job = db.session.get(ExceptionJob, job_id) or job
         if _job_marked_cancelled(job):
             failed = True
             _apply_external_stop_status(job)
@@ -1824,6 +1842,7 @@ def _process_claimed_job(job_id: int) -> None:
             raise
         logger.exception("Job %s failed", job_uuid)
         try:
+            job = db.session.get(ExceptionJob, job_id) or job
             was_cancelled = _job_marked_cancelled(job)
         except Exception as status_read_exc:  # noqa: BLE001
             if _is_database_connection_error(status_read_exc):
@@ -2049,6 +2068,7 @@ def _run_full_exempt_job(
     child: subprocess.Popen | None = None
     try:
         with runner_log.open("w", encoding="utf-8", errors="replace") as log_file:
+            _release_worker_db_connection()
             child = subprocess.Popen(
                 command,
                 cwd=str(portal),

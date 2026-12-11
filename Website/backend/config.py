@@ -35,6 +35,14 @@ class Config:
     SQLALCHEMY_ENGINE_OPTIONS = {
         "pool_pre_ping": True,
         "pool_recycle": int(os.getenv("DB_POOL_RECYCLE_SEC", "280")),
+        "connect_args": {
+            "connect_timeout": 15,
+            "application_name": "toll_analytics_backend",
+            "keepalives": 1,
+            "keepalives_idle": 60,
+            "keepalives_interval": 30,
+            "keepalives_count": 5,
+        },
     }
     JSON_SORT_KEYS = False
     # Large exception job inputs (ETC/VRN); unset = no Flask limit.

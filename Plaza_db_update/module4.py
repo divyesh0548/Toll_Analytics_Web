@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -477,6 +478,57 @@ def upsert_revenue_if_greater(conn, rows: list[dict]) -> tuple[int, int]:
     return inserted, updated
 
 
+_REVENUE_DB_RETRIES = 3
+_REVENUE_DISCONNECT_MARKERS = (
+    "server closed the connection unexpectedly",
+    "connection reset by peer",
+    "connection already closed",
+    "connection is closed",
+    "ssl connection has been closed",
+    "could not connect to server",
+    "connection refused",
+    "connection timed out",
+    "timeout expired",
+    "no route to host",
+    "network is unreachable",
+    "could not translate host name",
+    "eof detected",
+)
+
+
+def upsert_revenue_with_retry(rows: list[dict]) -> tuple[int, int]:
+    """Retry the idempotent greater-only revenue upsert after a DB disconnect."""
+    if not rows:
+        return 0, 0
+    kwargs = get_analytics_db_connection_kwargs()
+    for attempt in range(1, _REVENUE_DB_RETRIES + 1):
+        conn = None
+        try:
+            conn = psycopg2.connect(**kwargs)
+            return upsert_revenue_if_greater(conn, rows)
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            if not any(marker in str(exc).casefold() for marker in _REVENUE_DISCONNECT_MARKERS):
+                raise
+            if attempt >= _REVENUE_DB_RETRIES:
+                raise
+            print(
+                "  [DB] Revenue connection dropped; reconnecting and replaying "
+                f"the idempotent batch ({attempt}/{_REVENUE_DB_RETRIES - 1} retries): {exc}"
+            )
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(attempt * 2)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
 class SkipEtcFile(Exception):
     """User chose to skip a file whose columns do not match known keywords."""
 
@@ -661,9 +713,13 @@ def run_local_etc_folder(
     analytics_conn = None
     if not dry_run:
         analytics_conn = psycopg2.connect(**get_analytics_db_connection_kwargs())
-        ensure_revenue_distribution_per_class_table(
-            analytics_conn, REVENUE_DISTRIBUTION_PER_CLASS_TABLE
-        )
+        try:
+            ensure_revenue_distribution_per_class_table(
+                analytics_conn, REVENUE_DISTRIBUTION_PER_CLASS_TABLE
+            )
+        finally:
+            analytics_conn.close()
+            analytics_conn = None
 
     acc: dict[tuple, dict] = {}
     stats = {
@@ -707,7 +763,7 @@ def run_local_etc_folder(
                 print(f"  DRY RUN upsert {len(batch)} cumulative key(s)")
                 continue
 
-            inserted, updated = upsert_revenue_if_greater(analytics_conn, batch)
+            inserted, updated = upsert_revenue_with_retry(batch)
             stats["inserted"] += inserted
             stats["updated"] += updated
             print(f"  DB upsert: inserted={inserted}, updated={updated}")
@@ -763,9 +819,13 @@ def run() -> None:
     analytics_conn = None
     if not DRY_RUN:
         analytics_conn = psycopg2.connect(**get_analytics_db_connection_kwargs())
-        ensure_revenue_distribution_per_class_table(
-            analytics_conn, REVENUE_DISTRIBUTION_PER_CLASS_TABLE
-        )
+        try:
+            ensure_revenue_distribution_per_class_table(
+                analytics_conn, REVENUE_DISTRIBUTION_PER_CLASS_TABLE
+            )
+        finally:
+            analytics_conn.close()
+            analytics_conn = None
 
     acc: dict[tuple, dict] = {}
     stats = {
@@ -849,7 +909,7 @@ def run() -> None:
                 print(f"  DRY RUN upsert {len(batch)} cumulative key(s)")
                 continue
 
-            inserted, updated = upsert_revenue_if_greater(analytics_conn, batch)
+            inserted, updated = upsert_revenue_with_retry(batch)
             stats["inserted"] += inserted
             stats["updated"] += updated
             print(f"  DB upsert: inserted={inserted}, updated={updated}")

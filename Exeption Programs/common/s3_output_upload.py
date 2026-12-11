@@ -35,6 +35,7 @@ from __future__ import annotations
 import calendar
 import os
 import re
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -58,6 +59,25 @@ ENV_FILE = REPO_ROOT / "Website" / "backend" / ".env"
 S3_ROOT_PREFIX = "Toll Analytics Dashboard Output"
 _DEFAULT_OUTPUT_TABLE = "audit_exception_output_files"
 _TABLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DB_RETRIES = 3
+_DB_DISCONNECT_MARKERS = (
+    "server closed the connection unexpectedly",
+    "connection reset by peer",
+    "connection already closed",
+    "connection is closed",
+    "terminating connection",
+    "ssl connection has been closed",
+    "ssl syscall error",
+    "could not connect to server",
+    "could not receive data from server",
+    "could not send data to server",
+    "connection refused",
+    "connection timed out",
+    "timeout expired",
+    "no route to host",
+    "network is unreachable",
+    "eof detected",
+)
 
 
 def output_files_table_name() -> str:
@@ -158,7 +178,104 @@ def connection_kwargs() -> dict:
         "user": require_env("DB_USER"),
         "password": os.getenv("DB_PASSWORD", ""),
         "database": toll_analytics_db_name(),
+        "connect_timeout": 15,
+        "application_name": "exception_output_uploader",
+        "keepalives": 1,
+        "keepalives_idle": 60,
+        "keepalives_interval": 30,
+        "keepalives_count": 5,
     }
+
+
+def _with_db_retry(operation, *, description: str):
+    """Run one short DB operation on a fresh connection, retrying disconnects."""
+    kwargs = connection_kwargs()
+    for attempt in range(1, _DB_RETRIES + 1):
+        conn = None
+        try:
+            conn = psycopg2.connect(**kwargs)
+            return operation(conn)
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            message = str(exc).casefold()
+            disconnected = any(marker in message for marker in _DB_DISCONNECT_MARKERS)
+            if not disconnected or attempt >= _DB_RETRIES:
+                raise
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+            print(
+                f"DB connection dropped during {description}; retrying "
+                f"({attempt}/{_DB_RETRIES - 1}): {exc}"
+            )
+            time.sleep(attempt * 2)
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def _lookup_output_metadata(
+    conn,
+    plaza_identifier: str,
+    *,
+    exception_type_id: int | None,
+    exception_code: str | None,
+) -> tuple[str, int, str]:
+    plaza = fetch_plaza(conn, plaza_identifier)
+    type_id, code = resolve_exception_type_id(
+        conn,
+        exception_type_id=exception_type_id,
+        exception_code=exception_code,
+    )
+    return str(plaza["plaza_name"]), type_id, code
+
+
+def _record_output_file(conn, *, table: str, values: tuple) -> int | None:
+    """Insert by S3 key, returning the existing id if a commit reply was lost."""
+    with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+        cursor.execute(f"SELECT id FROM {table} WHERE s3_key = %s ORDER BY id LIMIT 1", (values[4],))
+        existing = cursor.fetchone()
+        if existing is not None:
+            conn.commit()
+            return int(existing["id"])
+
+        cursor.execute(
+            f"""
+            INSERT INTO {table} (
+                plaza_identifier,
+                exception_type_id,
+                month_label,
+                file_name,
+                s3_key,
+                file_url,
+                original_file_name,
+                file_size_bytes,
+                is_final_output,
+                created_at,
+                updated_at
+            )
+            VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                NOW(), NOW()
+            )
+            RETURNING id
+            """,
+            values,
+        )
+        row = cursor.fetchone()
+    conn.commit()
+    return int(row["id"]) if row else None
 
 
 def _safe_name(value: str) -> str:
@@ -376,116 +493,41 @@ def upload_exception_output(
         f"S3 DB lookup → {conn_kw['database']}.plazas "
         f"(plaza_identifier={plaza_identifier!r})"
     )
-
-    conn = psycopg2.connect(**conn_kw)
-    try:
-        plaza = fetch_plaza(conn, plaza_identifier)
-        type_id, code = resolve_exception_type_id(
+    plaza_name, type_id, code = _with_db_retry(
+        lambda conn: _lookup_output_metadata(
             conn,
+            plaza_identifier,
             exception_type_id=exception_type_id,
             exception_code=exception_code,
-        )
-        plaza_name = str(plaza["plaza_name"])
-        original_name = path.name
-        # Prefer explicit stem (e.g. invalid_table_<plaza>); always include plaza_name
-        # via build_output_file_name's plaza segment.
-        stem_source = (
-            f"{name_stem}{path.suffix}"
-            if name_stem
-            else original_name
-        )
-        file_name = build_output_file_name(
-            exception_code=code if is_final_output else f"{code}_staging",
-            plaza_name=plaza_name,
-            month_label=month_label,
-            original_suffix=path.suffix or ".xlsx",
-            original_file_name=stem_source,
-        )
-        s3_key = build_s3_key(plaza_name, file_name)
-        file_url = object_url(bucket, region, s3_key)
-        size = path.stat().st_size
+        ),
+        description="output metadata lookup",
+    )
+    original_name = path.name
+    # Prefer explicit stem (e.g. invalid_table_<plaza>); always include plaza_name
+    # via build_output_file_name's plaza segment.
+    stem_source = f"{name_stem}{path.suffix}" if name_stem else original_name
+    file_name = build_output_file_name(
+        exception_code=code if is_final_output else f"{code}_staging",
+        plaza_name=plaza_name,
+        month_label=month_label,
+        original_suffix=path.suffix or ".xlsx",
+        original_file_name=stem_source,
+    )
+    s3_key = build_s3_key(plaza_name, file_name)
+    file_url = object_url(bucket, region, s3_key)
+    size = path.stat().st_size
 
-        print(f"S3 upload → s3://{bucket}/{s3_key}")
-        print(
-            f"  original={original_name!r}, plaza={plaza_name!r}, "
-            f"month_label={month_label!r}, is_final_output={is_final_output}, "
-            f"size={size:,} bytes"
-        )
+    print(f"S3 upload → s3://{bucket}/{s3_key}")
+    print(
+        f"  original={original_name!r}, plaza={plaza_name!r}, "
+        f"month_label={month_label!r}, is_final_output={is_final_output}, "
+        f"size={size:,} bytes"
+    )
 
-        if dry_run:
-            print("  dry_run=True — S3 put and DB insert skipped.")
-            return {
-                "db_id": None,
-                "plaza_identifier": plaza_identifier,
-                "plaza_name": plaza_name,
-                "exception_type_id": type_id,
-                "exception_code": code,
-                "month_label": month_label,
-                "file_name": file_name,
-                "original_file_name": original_name,
-                "s3_key": s3_key,
-                "file_url": file_url,
-                "file_size_bytes": size,
-                "is_final_output": bool(is_final_output),
-                "dry_run": True,
-            }
-
-        client = _s3_client()
-        upload_kwargs: dict = {}
-        suffix = path.suffix.lower()
-        if suffix in {".xlsx", ".xlsm"}:
-            upload_kwargs["ExtraArgs"] = {
-                "ContentType": (
-                    "application/vnd.openxmlformats-officedocument"
-                    ".spreadsheetml.sheet"
-                )
-            }
-        elif suffix == ".csv":
-            upload_kwargs["ExtraArgs"] = {"ContentType": "text/csv"}
-        client.upload_file(str(path), bucket, s3_key, **upload_kwargs)
-
-        out_table = output_files_table_name()
-        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-            cursor.execute(
-                f"""
-                INSERT INTO {out_table} (
-                    plaza_identifier,
-                    exception_type_id,
-                    month_label,
-                    file_name,
-                    s3_key,
-                    file_url,
-                    original_file_name,
-                    file_size_bytes,
-                    is_final_output,
-                    created_at,
-                    updated_at
-                )
-                VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    NOW(), NOW()
-                )
-                RETURNING id
-                """,
-                (
-                    plaza_identifier,
-                    type_id,
-                    month_label,
-                    file_name,
-                    s3_key,
-                    file_url,
-                    original_name,
-                    size,
-                    bool(is_final_output),
-                ),
-            )
-            row = cursor.fetchone()
-        conn.commit()
-        db_id = int(row["id"]) if row else None
-        print(f"  DB row inserted id={db_id} is_final_output={is_final_output}")
-        print(f"  file_url={file_url}")
+    if dry_run:
+        print("  dry_run=True — S3 put and DB insert skipped.")
         return {
-            "db_id": db_id,
+            "db_id": None,
             "plaza_identifier": plaza_identifier,
             "plaza_name": plaza_name,
             "exception_type_id": type_id,
@@ -497,11 +539,55 @@ def upload_exception_output(
             "file_url": file_url,
             "file_size_bytes": size,
             "is_final_output": bool(is_final_output),
-            "dry_run": False,
+            "dry_run": True,
         }
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+
+    client = _s3_client()
+    upload_kwargs: dict = {}
+    suffix = path.suffix.lower()
+    if suffix in {".xlsx", ".xlsm"}:
+        upload_kwargs["ExtraArgs"] = {
+            "ContentType": (
+                "application/vnd.openxmlformats-officedocument"
+                ".spreadsheetml.sheet"
+            )
+        }
+    elif suffix == ".csv":
+        upload_kwargs["ExtraArgs"] = {"ContentType": "text/csv"}
+    # No database socket remains open while this potentially slow transfer runs.
+    client.upload_file(str(path), bucket, s3_key, **upload_kwargs)
+
+    out_table = output_files_table_name()
+    row_values = (
+        plaza_identifier,
+        type_id,
+        month_label,
+        file_name,
+        s3_key,
+        file_url,
+        original_name,
+        size,
+        bool(is_final_output),
+    )
+    db_id = _with_db_retry(
+        lambda conn: _record_output_file(conn, table=out_table, values=row_values),
+        description="output-file registration",
+    )
+    print(f"  DB row inserted id={db_id} is_final_output={is_final_output}")
+    print(f"  file_url={file_url}")
+    return {
+        "db_id": db_id,
+        "plaza_identifier": plaza_identifier,
+        "plaza_name": plaza_name,
+        "exception_type_id": type_id,
+        "exception_code": code,
+        "month_label": month_label,
+        "file_name": file_name,
+        "original_file_name": original_name,
+        "s3_key": s3_key,
+        "file_url": file_url,
+        "file_size_bytes": size,
+        "is_final_output": bool(is_final_output),
+        "dry_run": False,
+    }
 

@@ -14,6 +14,7 @@ module4 local ETC revenue upsert after VRN.
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import psycopg2
@@ -54,6 +55,81 @@ from insights.common import (
 )
 
 DRY_RUN = False
+
+_DB_WRITE_RETRIES = 3
+_DB_DISCONNECT_MARKERS = (
+    "server closed the connection unexpectedly",
+    "connection reset by peer",
+    "connection already closed",
+    "connection is closed",
+    "ssl connection has been closed",
+    "could not connect to server",
+    "connection refused",
+    "connection timed out",
+    "timeout expired",
+    "no route to host",
+    "network is unreachable",
+    "could not translate host name",
+    "eof detected",
+)
+
+
+def _write_aggregated_metrics(
+    conn,
+    *,
+    class_mop_rows: list[dict],
+    class_lane_rows: list[dict],
+    mop_lane_rows: list[dict],
+    gap_rows: list[dict],
+    dry_run: bool,
+) -> None:
+    writers = (
+        (mop_distribution_per_class.write, class_mop_rows),
+        (class_distribution_per_lane.write, class_lane_rows),
+        (mop_distribution_per_lane.write, mop_lane_rows),
+        (gap_distribution_per_lane.write, gap_rows),
+    )
+    if dry_run:
+        for write, rows in writers:
+            write(None, rows, dry_run=True)
+        return
+    if conn is not None:
+        for write, rows in writers:
+            write(conn, rows, dry_run=False)
+        return
+    if not any(rows for _, rows in writers):
+        return
+
+    connection_kwargs = get_analytics_db_connection_kwargs()
+    for attempt in range(1, _DB_WRITE_RETRIES + 1):
+        connection = None
+        try:
+            connection = psycopg2.connect(**connection_kwargs)
+            for write, rows in writers:
+                write(connection, rows, dry_run=False)
+            return
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            message = str(exc).casefold()
+            is_disconnect = any(marker in message for marker in _DB_DISCONNECT_MARKERS)
+            if not is_disconnect or attempt >= _DB_WRITE_RETRIES:
+                raise
+            print(
+                f"  [DB] Analytics connection dropped during upsert; "
+                f"reconnecting and replaying idempotent metrics ({attempt}/"
+                f"{_DB_WRITE_RETRIES - 1} retries): {exc}"
+            )
+            if connection is not None:
+                try:
+                    connection.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(attempt * 2)
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _refresh_settings() -> tuple[str, str, str, str, str]:
@@ -130,10 +206,14 @@ def process_file(file_path: Path, conn=None, *, dry_run: bool = False, run_log: 
         f"gap={len(gap_rows)}"
     )
 
-    mop_distribution_per_class.write(conn, class_mop_rows, dry_run=dry_run)
-    class_distribution_per_lane.write(conn, class_lane_rows, dry_run=dry_run)
-    mop_distribution_per_lane.write(conn, mop_lane_rows, dry_run=dry_run)
-    gap_distribution_per_lane.write(conn, gap_rows, dry_run=dry_run)
+    _write_aggregated_metrics(
+        conn,
+        class_mop_rows=class_mop_rows,
+        class_lane_rows=class_lane_rows,
+        mop_lane_rows=mop_lane_rows,
+        gap_rows=gap_rows,
+        dry_run=dry_run,
+    )
     return False
 
 
@@ -186,17 +266,21 @@ def process_folder(folder_path: str, *, dry_run: bool = DRY_RUN) -> None:
     try:
         print(f"Target database: {get_analytics_db_connection_kwargs()['database']}")
         ensure_all_analytics_tables(conn)
-        for file_path in files:
-            try:
-                if process_file(file_path, conn=conn, dry_run=False, run_log=run_log):
-                    skipped_files += 1
-            except UnmappedValueError:
-                append_run_log(run_log, "Execution stopped due to validation failure.")
-                print("\nExecution stopped. Fix the abnormal values above and rerun.")
-                print(f"See log: {run_log}")
-                sys.exit(1)
     finally:
         conn.close()
+
+    # Each file is parsed and aggregated before opening its short-lived write
+    # connection. Large workbooks can take a long time to prepare, and an idle
+    # PostgreSQL socket can be closed by the server or a network intermediary.
+    for file_path in files:
+        try:
+            if process_file(file_path, run_log=run_log):
+                skipped_files += 1
+        except UnmappedValueError:
+            append_run_log(run_log, "Execution stopped due to validation failure.")
+            print("\nExecution stopped. Fix the abnormal values above and rerun.")
+            print(f"See log: {run_log}")
+            sys.exit(1)
 
     append_run_log(run_log, f"\nCompleted. Skipped files: {skipped_files}.")
     print(f"\nCompleted. Skipped files: {skipped_files}. Log: {run_log}")

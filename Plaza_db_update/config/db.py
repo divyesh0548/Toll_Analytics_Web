@@ -54,6 +54,12 @@ def get_analytics_db_connection_kwargs() -> dict:
         "user": user,
         "password": password,
         "database": database,
+        "connect_timeout": 15,
+        "application_name": "plaza_analytics_etl",
+        "keepalives": 1,
+        "keepalives_idle": 60,
+        "keepalives_interval": 30,
+        "keepalives_count": 5,
     }
 
 
