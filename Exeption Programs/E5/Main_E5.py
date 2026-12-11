@@ -143,6 +143,10 @@ CORRECT_CLASS_COLUMN = "Correct Vehicle Class"
 NPCI_CLASS_COLUMN = "NPCI Class Desc"
 DATE_COLUMN_ALIASES = [
     "Reader Read Time",
+    "Exit Txn Reader TS",
+    "Exit Txn TS",
+    "Switch Txn TS",
+    "Status Updated On",
     "Settlement Date",
     "Tag Read Date Time",
     "Date & Time",

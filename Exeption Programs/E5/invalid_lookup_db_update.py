@@ -64,6 +64,10 @@ MATCHED_YES = {"yes", "y", "true", "1"}
 
 DATE_ALIASES = [
     "Reader Read Time",
+    "Exit Txn Reader TS",
+    "Exit Txn TS",
+    "Switch Txn TS",
+    "Status Updated On",
     "Date & Time",
     "Tag Read Date Time",
     "Settlement Date",
