@@ -1210,6 +1210,10 @@ def on_pipeline_child_finished(job: ExceptionJob) -> None:
         if job.status == "succeeded":
             step.status = "succeeded"
             step.error_message = None
+        elif job.status == "failed":
+            step.status = "failed"
+            step.error_message = job.error_message or "Job failed"
+            step.finished_at = now
         else:
             # The interrupted batch can create a fresh child for this step on
             # resume, since this child has now terminated with a failure.

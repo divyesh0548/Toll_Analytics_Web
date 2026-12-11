@@ -28,6 +28,7 @@ DOMAIN_LABELS = {
     "journey_type": "Journey type",
     "pass_type": "Pass type",
     "valid_invalid_lookup": "Valid/Invalid Lookup",
+    "lane": "Lane labels",
 }
 
 LIST_LABELS = {

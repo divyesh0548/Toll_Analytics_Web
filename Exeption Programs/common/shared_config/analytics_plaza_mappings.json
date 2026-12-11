@@ -1,0 +1,46 @@
+{
+  "_meta": {
+    "description": "Additional vehicle, lane, and payment mappings for Plaza Analytical runs.",
+    "source": "TMS Transaction Detail Report AUG_26.xlsx",
+    "notes": [
+      "TWO WHEELER and UNDEFINED are excluded from class totals because no matching analytics class columns exist."
+    ]
+  },
+  "vehicle_class": {
+    "groups": {
+      "LCV": {
+        "db_column": "vc_lcv",
+        "aliases": ["LCV/MINI BUS"]
+      },
+      "TRACTOR": {
+        "db_column": "vc_tractor",
+        "aliases": ["TRACTOR - TRAILER"]
+      }
+    },
+    "exclude": ["UNDEFINED", "TWO WHEELER"]
+  },
+  "mop": {
+    "groups": {
+      "fastag": {
+        "db_column": "mop_fastag",
+        "aliases": ["CCH"]
+      }
+    }
+  },
+  "lane": {
+    "groups": {
+      "L01": {"db_column": "l01", "aliases": ["L01", "L1", "LANE 1", "LANE 01", "LN001"]},
+      "L02": {"db_column": "l02", "aliases": ["L02", "L2", "LANE 2", "LANE 02", "LN002"]},
+      "L03": {"db_column": "l03", "aliases": ["L03", "L3", "LANE 3", "LANE 03", "LN003"]},
+      "L04": {"db_column": "l04", "aliases": ["L04", "L4", "LANE 4", "LANE 04", "LN004"]},
+      "L05": {"db_column": "l05", "aliases": ["L05", "L5", "LANE 5", "LANE 05", "LN005"]},
+      "L06": {"db_column": "l06", "aliases": ["L06", "L6", "LANE 6", "LANE 06", "LN006"]},
+      "L07": {"db_column": "l07", "aliases": ["L07", "L7", "LANE 7", "LANE 07", "LN007"]},
+      "L08": {"db_column": "l08", "aliases": ["L08", "L8", "LANE 8", "LANE 08", "LN008"]},
+      "L09": {"db_column": "l09", "aliases": ["L09", "L9", "LANE 9", "LANE 09", "LN009"]},
+      "L10": {"db_column": "l10", "aliases": ["L10", "LANE 10", "LN010"]},
+      "L11": {"db_column": "l11", "aliases": ["L11", "LANE 11"]},
+      "L12": {"db_column": "l12", "aliases": ["L12", "LANE 12"]}
+    }
+  }
+}

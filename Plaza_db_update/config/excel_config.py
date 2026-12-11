@@ -215,7 +215,7 @@ def _apply_mapping_tables() -> None:
     programs = Path(__file__).resolve().parents[2] / "Exeption Programs"
     if str(programs) not in sys.path:
         sys.path.insert(0, str(programs))
-    from common.mapping_store import alias_list, load_snapshot
+    from common.mapping_store import alias_list, lane_mappings, load_snapshot
 
     snap = load_snapshot()
     columns = snap["alias_lists"].get("column_alias") or {}
@@ -239,6 +239,13 @@ def _apply_mapping_tables() -> None:
     _merge(ETC_DATETIME_COLUMN_ALIASES, "read_datetime")
     _merge(ETC_NPCI_CLASS_COLUMN_ALIASES, "npci_class")
     _merge(ETC_SETTLEMENT_COLUMN_ALIASES, "net_settlement_amt")
+
+    # Keep the built-in L01–L12 aliases when the database predates lane
+    # mappings; once seeded, the editable config table is authoritative.
+    configured_lanes = lane_mappings()
+    if configured_lanes:
+        LANE_MAPPINGS.clear()
+        LANE_MAPPINGS.update(configured_lanes)
 
     if DATE_COLUMN_ALIASES:
         COLUMN_MAPPING["datetime"] = DATE_COLUMN_ALIASES[0]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 
 from flask import Flask
 from flask_cors import CORS
@@ -85,13 +86,26 @@ def create_app(config_name: str | None = None) -> Flask:
     )
     from app.services.exception_job_worker import start_exception_job_worker
 
-    bootstrap_siteadmin_on_startup(app)
-    bootstrap_audit_exception_types_on_startup(app)
-    start_exception_job_worker(app)
-
     _register_mapping_cli(app)
 
+    bootstrap_siteadmin_on_startup(app)
+    bootstrap_audit_exception_types_on_startup(app)
+    # Flask management commands should not recover or claim jobs as a side
+    # effect (for example, while seeding mapping config). The production WSGI
+    # server and `flask run` still start the worker normally.
+    if not _is_management_cli_command(app):
+        start_exception_job_worker(app)
+
     return app
+
+
+def _is_management_cli_command(app: Flask) -> bool:
+    """True for Flask commands other than `run`, which serves the web app."""
+    commands = app.cli.commands
+    return any(
+        argument in commands and argument != "run"
+        for argument in sys.argv[1:]
+    )
 
 
 def _register_mapping_cli(app: Flask) -> None:
@@ -153,6 +167,25 @@ def _register_mapping_cli(app: Flask) -> None:
                 click.echo(f"  {line}")
             if len(skipped) > 40:
                 click.echo(f"  … and {len(skipped) - 40} more")
+
+    @app.cli.command("seed-analytics-plaza-mappings")
+    def seed_analytics_plaza_mappings_command() -> None:
+        """Add vehicle, lane, and MOP aliases for Plaza Analytical ETL."""
+        from app.services.mapping_config_seed import seed_analytics_plaza_mappings
+
+        try:
+            result = seed_analytics_plaza_mappings()
+        except (RuntimeError, FileNotFoundError) as exc:
+            raise SystemExit(str(exc)) from exc
+        click.echo(
+            "Seeded Plaza Analytical mappings from {source}\n"
+            "  domains added: {domains}\n"
+            "  canonicals added: {canonicals}\n"
+            "  aliases added: {aliases}\n"
+            "  excluded values added: {list_items}".format(
+                source=result["source"], **result["counts"]
+            )
+        )
 
     @app.cli.command("seed-e05-charged-class-aliases")
     def seed_e05_charged_class_aliases_command() -> None:

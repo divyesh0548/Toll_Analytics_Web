@@ -22,6 +22,7 @@ const ALIAS_LABEL = {
   journey_type: 'Names that map to this journey',
   pass_type: 'Accepted values',
   valid_invalid_lookup: 'Lifecycle input header names',
+  lane: 'Names that map to this lane',
 }
 
 const SETTING_HELP = {

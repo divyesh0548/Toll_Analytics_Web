@@ -4,6 +4,7 @@ Not called on startup. Run explicitly:
 
     flask --app run:app seed-shared-config
     flask --app run:app seed-shared-config --replace
+    flask --app run:app seed-analytics-plaza-mappings
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ DOMAINS: list[tuple[str, str, int]] = [
     ("journey_type", "Journey type", 60),
     ("pass_type", "Pass type values", 70),
     ("valid_invalid_lookup", "Valid/Invalid Lookup", 80),
+    ("lane", "Lane labels", 90),
 ]
 
 # filename, domain code, list keys that are not canonical buckets
@@ -414,6 +416,167 @@ def seed_valid_invalid_header_mapping() -> dict:
         "counts": counts,
         "skipped": skipped,
     }
+
+
+def seed_analytics_plaza_mappings() -> dict:
+    """Idempotently add the reported Plaza Analytical source aliases."""
+    source = shared_config_dir() / "analytics_plaza_mappings.json"
+    data = _load_json(source)
+    counts = {"domains": 0, "canonicals": 0, "aliases": 0, "list_items": 0}
+
+    def ensure_domain(code: str, label: str, sort_order: int) -> MappingDomain:
+        domain = MappingDomain.query.filter_by(code=code).first()
+        if domain is None:
+            domain = MappingDomain(code=code, label=label, sort_order=sort_order)
+            db.session.add(domain)
+            db.session.flush()
+            counts["domains"] += 1
+        else:
+            domain.label = label
+            domain.sort_order = sort_order
+        return domain
+
+    def ensure_group(
+        domain: MappingDomain,
+        key: str,
+        db_column: str,
+        aliases: list,
+        sort_order: int,
+    ) -> None:
+        canonical = MappingCanonical.query.filter_by(
+            domain_id=domain.id,
+            canonical_key=key,
+        ).first()
+        if canonical is None:
+            canonical = MappingCanonical(
+                domain_id=domain.id,
+                canonical_key=key,
+                db_column=db_column,
+                sort_order=sort_order,
+                is_active=True,
+            )
+            db.session.add(canonical)
+            db.session.flush()
+            counts["canonicals"] += 1
+        else:
+            if canonical.db_column and canonical.db_column != db_column:
+                raise RuntimeError(
+                    f"{domain.code}.{key} already uses database column "
+                    f"{canonical.db_column!r}, expected {db_column!r}"
+                )
+            canonical.db_column = db_column
+            canonical.sort_order = sort_order
+            canonical.is_active = True
+
+        for raw in aliases:
+            alias = str(raw or "").strip()
+            normalized = normalize_alias(alias)
+            if not alias or not normalized:
+                continue
+            existing = MappingAlias.query.filter_by(
+                domain_id=domain.id,
+                alias_normalized=normalized,
+            ).first()
+            if existing is not None:
+                if existing.canonical_id != canonical.id:
+                    raise RuntimeError(
+                        f"Alias {alias!r} in {domain.code} is already assigned "
+                        f"to {existing.canonical.canonical_key!r}; cannot assign "
+                        f"it to {key!r}"
+                    )
+                existing.is_active = True
+                continue
+            db.session.add(
+                MappingAlias(
+                    domain_id=domain.id,
+                    canonical_id=canonical.id,
+                    alias=alias,
+                    alias_normalized=normalized,
+                    is_active=True,
+                )
+            )
+            counts["aliases"] += 1
+
+    def ensure_list_values(
+        domain: MappingDomain,
+        list_key: str,
+        values: list,
+    ) -> None:
+        for raw in values:
+            value = str(raw or "").strip()
+            normalized = normalize_alias(value)
+            if not value or not normalized:
+                continue
+            item = MappingListItem.query.filter_by(
+                domain_id=domain.id,
+                list_key=list_key,
+                value_normalized=normalized,
+            ).first()
+            if item is not None:
+                item.is_active = True
+                continue
+            db.session.add(
+                MappingListItem(
+                    domain_id=domain.id,
+                    list_key=list_key,
+                    value=value,
+                    value_normalized=normalized,
+                    is_active=True,
+                )
+            )
+            counts["list_items"] += 1
+
+    try:
+        vehicle = data.get("vehicle_class") or {}
+        vehicle_domain = ensure_domain("vehicle_class", "Vehicle class", 10)
+        for index, (key, config) in enumerate(
+            (vehicle.get("groups") or {}).items(), start=1
+        ):
+            ensure_group(
+                vehicle_domain,
+                str(key),
+                str(config.get("db_column") or ""),
+                config.get("aliases") or [],
+                index,
+            )
+        ensure_list_values(
+            vehicle_domain,
+            "exclude",
+            vehicle.get("exclude") or [],
+        )
+
+        mop = data.get("mop") or {}
+        mop_domain = ensure_domain("mop", "Mode of payment", 20)
+        for index, (key, config) in enumerate(
+            (mop.get("groups") or {}).items(), start=1
+        ):
+            ensure_group(
+                mop_domain,
+                str(key),
+                str(config.get("db_column") or ""),
+                config.get("aliases") or [],
+                index,
+            )
+
+        lane = data.get("lane") or {}
+        lane_domain = ensure_domain("lane", "Lane labels", 90)
+        for index, (key, config) in enumerate(
+            (lane.get("groups") or {}).items(), start=1
+        ):
+            ensure_group(
+                lane_domain,
+                str(key),
+                str(config.get("db_column") or ""),
+                config.get("aliases") or [],
+                index,
+            )
+
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+
+    return {"source": str(source), "counts": counts}
 
 
 def seed_e05_charged_vehicle_class_aliases() -> dict:

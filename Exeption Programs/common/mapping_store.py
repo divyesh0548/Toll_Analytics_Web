@@ -186,6 +186,19 @@ def mop_mappings() -> dict[str, tuple[str, list[str]]]:
     return mappings
 
 
+def lane_mappings() -> dict[str, tuple[str, list[str]]]:
+    """Canonical lane -> (analytics column, source aliases)."""
+    snap = load_snapshot()
+    mappings: dict[str, tuple[str, list[str]]] = {}
+    for key in snap["order"].get("lane", []):
+        entry = snap["groups"]["lane"][key]
+        db_column = entry.get("db_column")
+        if not db_column:
+            raise RuntimeError(f"Lane {key} has no analytics database column.")
+        mappings[key] = (str(db_column), list(entry.get("aliases") or []))
+    return mappings
+
+
 def list_values(domain: str, list_key: str) -> list[str]:
     snap = load_snapshot()
     return list((snap["lists"].get(domain) or {}).get(list_key) or [])

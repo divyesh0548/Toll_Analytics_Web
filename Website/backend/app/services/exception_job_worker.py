@@ -18,7 +18,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import dotenv_values
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, OperationalError, PendingRollbackError
 
 from app.extensions import db
 from app.models.exception_job import ExceptionJob, ExceptionJobFile
@@ -98,8 +99,15 @@ _pending_db_failure_lock = threading.Lock()
 # terminal status. Keep these for retry from the worker loop after Postgres is
 # reachable again, instead of leaving the job permanently marked "running".
 _pending_db_failures: dict[int, tuple[str, float]] = {}
+# A job can have a definite script failure even if saving its failed status
+# hits a transient DB error. Preserve that outcome so it is not mislabeled as
+# an interrupted job during the reconnect recovery.
+_pending_job_failures: dict[int, tuple[str, float]] = {}
 _DB_FAILURE_RECOVERY_RETRY_SEC = 10.0
 _WORKER_MAX_PARALLEL = exception_job_max_parallel()
+# Serialize claims across backend processes too. The thread-pool limit alone is
+# process-local, while the job table may be shared by more than one server.
+_JOB_CLAIM_ADVISORY_LOCK_KEY = 724193805117
 _last_staging_cleanup_at: float = 0.0
 _STAGING_CLEANUP_INTERVAL_SEC = 3600
 _last_job_cleanup_at: float = 0.0
@@ -606,6 +614,37 @@ def _job_failure_message(combined: str, *, limit: int = 2000) -> str:
     return text[-limit:]
 
 
+def _save_child_output(job: ExceptionJob, output: str, *, limit: int = 4000) -> Exception | None:
+    """Save completed child output without hiding the child's exit status."""
+    text = str(output or "").strip()
+    if not text:
+        return None
+    job.progress_message = text[-limit:]
+    try:
+        db.session.commit()
+        return None
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.session.rollback()
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not rollback child output update for job %s", job.job_uuid)
+        if _is_database_connection_error(exc):
+            logger.warning(
+                "Could not save completed child output for job %s after a database "
+                "disconnect; checking the child exit status: %s",
+                job.job_uuid,
+                exc,
+            )
+            return None
+        logger.exception("Could not save completed child output for job %s", job.job_uuid)
+        return exc
+
+
+def _raise_progress_write_error(error: Exception | None, *, label: str) -> None:
+    if error is not None:
+        raise RuntimeError(f"Could not save {label} output to job progress: {error}") from error
+
+
 def requeue_interrupted_job(job: ExceptionJob) -> None:
     """Put an interrupted job back on the queue. Does not commit."""
     saved_mode = _read_scrape_mode_from_process_name(job) or "live"
@@ -640,10 +679,65 @@ def _mark_job_interrupted(
 
 
 def _is_database_connection_error(exc: BaseException) -> bool:
-    """Identify SQLAlchemy-wrapped DBAPI disconnects that can strand a job."""
-    if isinstance(exc, OperationalError):
-        return True
-    return isinstance(exc, DBAPIError) and bool(exc.connection_invalidated)
+    """Identify wrapped DBAPI disconnects, including later rollback errors."""
+    pending: list[BaseException] = [exc]
+    visited: set[int] = set()
+    disconnect_markers = (
+        "server closed the connection unexpectedly",
+        "connection reset by peer",
+        "connection already closed",
+        "connection is closed",
+        "terminating connection",
+        "ssl connection has been closed",
+        "could not connect to server",
+        "connection refused",
+        "connection timed out",
+        "eof detected",
+    )
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+
+        if isinstance(current, DBAPIError) and current.connection_invalidated:
+            return True
+
+        message = str(current).casefold()
+        if isinstance(current, OperationalError) and any(
+            marker in message for marker in disconnect_markers
+        ):
+            return True
+        # PendingRollbackError is only an ORM wrapper, so require its embedded
+        # original cause to be a PostgreSQL OperationalError with a disconnect
+        # message. A job's own Selenium/ETL "connection" error stays a failure.
+        if isinstance(current, PendingRollbackError) and (
+            (
+                "psycopg2.operationalerror" in message
+                or "sqlalchemy.exc.operationalerror" in message
+            )
+            and any(marker in message for marker in disconnect_markers)
+        ):
+            return True
+
+        module = current.__class__.__module__.casefold()
+        class_name = current.__class__.__name__.casefold()
+        if (
+            module.startswith("psycopg2")
+            and class_name in {"operationalerror", "interfaceerror"}
+            and any(marker in message for marker in disconnect_markers)
+        ):
+            return True
+
+        for linked in (
+            getattr(current, "__cause__", None),
+            getattr(current, "__context__", None),
+            getattr(current, "orig", None),
+            getattr(current, "_rollback_exception", None),
+        ):
+            if isinstance(linked, BaseException):
+                pending.append(linked)
+    return False
 
 
 def _persist_worker_db_failure(job_id: int, reason: str) -> bool:
@@ -713,6 +807,21 @@ def _persist_worker_db_failure(job_id: int, reason: str) -> bool:
                 _mark_job_interrupted(analytics_job, reason=reason)
 
     db.session.commit()
+    try:
+        folder = local_job_workspace(job)
+        if folder is not None and folder.is_dir():
+            write_job_retention_stamp(
+                folder,
+                job_uuid=job.job_uuid,
+                process_name=job.process_name or folder.name,
+                status="interrupted",
+                started_at=job.started_at,
+                finished_at=None,
+            )
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Could not retain local files for interrupted job_id=%s", job_id
+        )
     return True
 
 
@@ -734,7 +843,134 @@ def _recover_worker_db_failure(job_id: int, reason: str, *, attempts: int = 3) -
     return False
 
 
+def _persist_worker_failed_status(job_id: int, failure_message: str) -> bool:
+    """Persist a known program failure on a fresh session after a DB error."""
+    from app.models.exception_pipeline import (
+        ExceptionPipelineBatch,
+        ExceptionPipelineBatchStep,
+    )
+    from app.services.exception_pipeline_service import (
+        on_analytics_job_finished,
+        on_pipeline_child_finished,
+    )
+
+    db.session.rollback()
+    db.session.remove()
+    job = db.session.get(ExceptionJob, job_id)
+    if job is None:
+        return True
+
+    if job.status in {"running", "queued", "interrupted", "succeeded"}:
+        job.status = "failed"
+        job.error_message = failure_message
+        job.progress_message = "Failed."
+        job.finished_at = _utc_now()
+    elif job.status != "failed":
+        return True
+
+    step = ExceptionPipelineBatchStep.query.filter_by(
+        child_job_uuid=job.job_uuid
+    ).first()
+    batch = step.batch if step is not None else None
+    if batch is not None:
+        # The normal pipeline callback also advances or fails the parent batch.
+        on_pipeline_child_finished(job)
+    else:
+        batch = ExceptionPipelineBatch.query.filter_by(
+            analytics_job_uuid=job.job_uuid
+        ).first()
+        if batch is not None:
+            on_analytics_job_finished(job)
+        else:
+            db.session.commit()
+
+    try:
+        folder = local_job_workspace(job)
+        if folder is not None and folder.is_dir():
+            write_job_retention_stamp(
+                folder,
+                job_uuid=job.job_uuid,
+                process_name=job.process_name or folder.name,
+                status="failed",
+                started_at=job.started_at,
+                finished_at=job.finished_at or _utc_now(),
+            )
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not retain failed job_id=%s files", job_id)
+    return True
+
+
+def _schedule_worker_failed_status_recovery(
+    job_id: int,
+    failure_message: str,
+) -> None:
+    """Retry persisting a genuine failure without changing it to interrupted."""
+    with _pending_db_failure_lock:
+        _pending_job_failures[job_id] = (
+            failure_message,
+            time.monotonic() + _DB_FAILURE_RECOVERY_RETRY_SEC,
+        )
+        # A concrete processing failure takes precedence over generic DB-loss
+        # recovery for this same worker thread.
+        _pending_db_failures.pop(job_id, None)
+
+    for attempt in range(3):
+        try:
+            if _persist_worker_failed_status(job_id, failure_message):
+                with _pending_db_failure_lock:
+                    _pending_job_failures.pop(job_id, None)
+                return
+        except Exception:  # noqa: BLE001
+            db.session.rollback()
+            db.session.remove()
+            if attempt >= 2:
+                logger.exception(
+                    "Could not persist genuine failure for job_id=%s; "
+                    "will retry from worker loop",
+                    job_id,
+                )
+                with _pending_db_failure_lock:
+                    _pending_job_failures[job_id] = (
+                        failure_message,
+                        time.monotonic() + _DB_FAILURE_RECOVERY_RETRY_SEC,
+                    )
+            else:
+                time.sleep(0.5 * (attempt + 1))
+
+
+def _retry_pending_worker_failed_statuses() -> None:
+    now = time.monotonic()
+    with _pending_db_failure_lock:
+        due = [
+            (job_id, message)
+            for job_id, (message, retry_at) in _pending_job_failures.items()
+            if retry_at <= now
+        ]
+        for job_id, (message, _) in due:
+            _pending_job_failures[job_id] = (
+                message,
+                now + _DB_FAILURE_RECOVERY_RETRY_SEC,
+            )
+    for job_id, message in due:
+        try:
+            if _persist_worker_failed_status(job_id, message):
+                with _pending_db_failure_lock:
+                    _pending_job_failures.pop(job_id, None)
+        except Exception:  # noqa: BLE001
+            db.session.rollback()
+            db.session.remove()
+            logger.exception(
+                "Could not yet persist genuine failure for job_id=%s", job_id
+            )
+
+
 def _schedule_worker_db_failure_recovery(job_id: int, exc: BaseException) -> None:
+    with _pending_db_failure_lock:
+        pending_failure = _pending_job_failures.get(job_id)
+    if pending_failure is not None:
+        _schedule_worker_failed_status_recovery(job_id, pending_failure[0])
+        return
+
     detail = str(exc).strip() or exc.__class__.__name__
     reason = (
         "Database connection was lost while the worker was processing this job: "
@@ -1252,6 +1488,10 @@ def start_exception_job_worker(app) -> None:
                 logger.exception("Exception job worker thread error for job_id=%s", job_id)
                 if _is_database_connection_error(exc):
                     _schedule_worker_db_failure_recovery(job_id, exc)
+                else:
+                    # Catch unexpected exceptions outside the main job handler
+                    # too; a real worker failure must not leave a running row.
+                    _schedule_worker_failed_status_recovery(job_id, str(exc))
             finally:
                 # A failed transaction leaves Flask-SQLAlchemy's scoped session
                 # unusable until it is removed. The next worker task gets a fresh
@@ -1267,6 +1507,7 @@ def start_exception_job_worker(app) -> None:
             while True:
                 try:
                     with app.app_context():
+                        _retry_pending_worker_failed_statuses()
                         _retry_pending_worker_db_failures()
                         _maybe_cleanup_staging()
                         _maybe_cleanup_expired_jobs()
@@ -1376,13 +1617,26 @@ def _retain_failed_job_resources(
 
 
 def _claim_next_queued_job_id() -> int | None:
-    """Atomically move one queued job to running; return its id (or None)."""
+    """Claim one job if the shared DB running-job limit has room."""
+    # Every backend process takes the same transaction-scoped PostgreSQL lock
+    # before counting and claiming. This prevents two processes from both
+    # seeing three running jobs and claiming a fourth slot at the same time.
+    db.session.execute(
+        text("SELECT pg_advisory_xact_lock(CAST(:lock_key AS BIGINT))"),
+        {"lock_key": _JOB_CLAIM_ADVISORY_LOCK_KEY},
+    )
+    running_count = ExceptionJob.query.filter_by(status="running").count()
+    if running_count >= _WORKER_MAX_PARALLEL:
+        db.session.rollback()
+        return None
+
     job = (
         ExceptionJob.query.filter_by(status="queued")
         .order_by(ExceptionJob.id.asc())
         .first()
     )
     if job is None:
+        db.session.rollback()
         return None
     job.status = "running"
     job.started_at = _utc_now()
@@ -1423,6 +1677,7 @@ def _process_claimed_job(job_id: int) -> None:
     job = ExceptionJob.query.get(job_id)
     if job is None:
         return
+    job_uuid = str(job.job_uuid)
 
     from app.services.exception_pipeline_service import (
         apply_pipeline_env_for_job,
@@ -1440,6 +1695,7 @@ def _process_claimed_job(job_id: int) -> None:
     process_dir: Path | None = None
     child: subprocess.Popen | None = None
     failed = False
+    database_disconnected = False
     t0 = time.perf_counter()
     try:
         if job.program_code == FULL_EXEMPT_PROGRAM["code"]:
@@ -1557,25 +1813,84 @@ def _process_claimed_job(job_id: int) -> None:
                 child = None
     except Exception as exc:  # noqa: BLE001
         failed = True
-        logger.exception("Job %s failed", job.job_uuid)
-        if _job_marked_cancelled(job):
+        if _is_database_connection_error(exc):
+            # Do not issue another query/commit through a failed SQLAlchemy
+            # transaction. The worker-thread wrapper reconnects and marks the
+            # job interrupted after this finally block has released resources.
+            database_disconnected = True
+            logger.exception(
+                "Database connection lost while finalizing job %s", job_uuid
+            )
+            raise
+        logger.exception("Job %s failed", job_uuid)
+        try:
+            was_cancelled = _job_marked_cancelled(job)
+        except Exception as status_read_exc:  # noqa: BLE001
+            if _is_database_connection_error(status_read_exc):
+                # The script failure is already known. A disconnect while
+                # checking cancellation must not turn it into an interrupted
+                # job; keep retrying the failed status after reconnect.
+                database_disconnected = True
+                logger.exception(
+                    "Could not read cancellation state after job %s failed; "
+                    "preserving failed status",
+                    job_uuid,
+                )
+                _schedule_worker_failed_status_recovery(job_id, str(exc))
+                return
+            # Cancellation is best effort. If its state cannot be read for a
+            # non-connection reason, preserve the actual processing exception
+            # and report the job as failed.
+            logger.exception(
+                "Could not read cancellation state after job %s failed; "
+                "recording the original failure",
+                job_uuid,
+            )
+            was_cancelled = False
+        terminal_status = "cancelled" if was_cancelled else "failed"
+        if terminal_status == "cancelled":
             _apply_external_stop_status(job)
         else:
             job.status = "failed"
             job.error_message = str(exc)
             job.progress_message = "Failed."
             job.finished_at = _utc_now()
-        db.session.commit()
-        _print_job_runtime(job, time.perf_counter() - t0, ok=False)
+        try:
+            db.session.commit()
+        except Exception as status_exc:  # noqa: BLE001
+            # The program outcome is already known to be a failure. If only
+            # saving that status fails, retry the same terminal state with a
+            # fresh session instead of reclassifying it as interrupted.
+            database_disconnected = True
+            logger.exception(
+                "Could not persist failed/cancelled status for job %s",
+                job_uuid,
+            )
+            if terminal_status == "failed":
+                _schedule_worker_failed_status_recovery(job_id, str(exc))
+            else:
+                if _is_database_connection_error(status_exc):
+                    _schedule_worker_db_failure_recovery(job_id, status_exc)
+                else:
+                    _schedule_worker_failed_status_recovery(
+                        job_id,
+                        "Could not save the cancelled job status: "
+                        f"{status_exc}",
+                    )
+        else:
+            _print_job_runtime(job, time.perf_counter() - t0, ok=False)
     finally:
         _set_job_pipeline_tables(False)
         if pipeline_mode:
-            try:
-                on_pipeline_child_finished(job)
-            except Exception:  # noqa: BLE001
-                logger.exception("Pipeline batch advance failed for %s", job.job_uuid)
+            if not database_disconnected:
+                try:
+                    on_pipeline_child_finished(job)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "Pipeline batch advance failed for %s", job.job_uuid
+                    )
             clear_pipeline_env()
-        if pipeline_analytics:
+        if pipeline_analytics and not database_disconnected:
             try:
                 on_analytics_job_finished(job)
             except Exception:  # noqa: BLE001
@@ -1620,6 +1935,7 @@ def _stage_full_exempt_annexure_defaults(
 def _run_full_exempt_job(
     job: ExceptionJob,
 ) -> tuple[Path, subprocess.Popen | None]:
+    job_uuid = str(job.job_uuid)
     plaza = Plaza.query.filter_by(plaza_identifier=job.plaza_identifier).first()
     if plaza is None:
         raise RuntimeError(f"Plaza not found: {job.plaza_identifier}")
@@ -1743,21 +2059,21 @@ def _run_full_exempt_job(
             )
             _register_active_child(child)
             child.wait()
+            _unregister_active_child(child)
     except Exception:
         if child is not None:
             _kill_process_tree(child)
         raise
 
     combined = runner_log.read_text(encoding="utf-8", errors="replace").strip()
-    if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+    progress_error = _save_child_output(job, combined)
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)
             if combined
             else f"Full Exempt Pipeline failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="Full Exempt")
     return process_dir, child
 
 
@@ -1846,15 +2162,14 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
-    if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+    progress_error = _save_child_output(job, combined)
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)
             if combined
             else f"E4 failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="E4")
     return process_dir, child
 
 
@@ -1937,15 +2252,14 @@ def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | 
         raise
 
     combined = (stdout or "").strip()
-    if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+    progress_error = _save_child_output(job, combined)
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)
             if combined
             else f"Valid/Invalid Lookup failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="Valid/Invalid Lookup")
     return process_dir, child
 
 
@@ -2063,15 +2377,17 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             raise
 
         vil_combined = (vil_stdout or "").strip()
-        if vil_combined:
-            job.progress_message = vil_combined[-4000:]
-            db.session.commit()
+        vil_progress_error = _save_child_output(job, vil_combined)
         if vil_child.returncode != 0:
             raise RuntimeError(
                 _job_failure_message(vil_combined)
                 if vil_combined
                 else f"Valid/Invalid Lookup failed with exit code {vil_child.returncode}"
             )
+        _raise_progress_write_error(
+            vil_progress_error,
+            label="Valid/Invalid Lookup",
+        )
 
         invalid_dest = vil_output_dir / "invalid_table.csv"
         if not invalid_dest.is_file():
@@ -2162,8 +2478,9 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         merged = ((vil_combined[-1500:] + "\n---\n" if vil_combined else "") + combined)[
             -4000:
         ]
-        job.progress_message = merged
-        db.session.commit()
+        progress_error = _save_child_output(job, merged)
+    else:
+        progress_error = None
     _raise_if_scrape_export(
         job,
         returncode=child.returncode,
@@ -2176,6 +2493,7 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             if combined
             else f"E5 failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="E5")
     return process_dir, child
 
 
@@ -2383,8 +2701,9 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             job.job_uuid,
         )
     if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+        progress_error = _save_child_output(job, combined)
+    else:
+        progress_error = None
     _raise_if_scrape_export(
         job,
         returncode=child.returncode,
@@ -2397,6 +2716,7 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             if combined
             else f"E6 failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="E6")
     return process_dir, child
 
 
@@ -2483,15 +2803,14 @@ def _run_e7_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
-    if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+    progress_error = _save_child_output(job, combined)
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)
             if combined
             else f"E7 failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="E7")
     return process_dir, child
 
 
@@ -2562,15 +2881,14 @@ def _run_e9_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
-    if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+    progress_error = _save_child_output(job, combined)
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)
             if combined
             else f"E9 failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="E9")
     return process_dir, child
 
 
@@ -2649,15 +2967,14 @@ def _run_e10_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
-    if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+    progress_error = _save_child_output(job, combined)
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)
             if combined
             else f"E10 failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="E10")
     return process_dir, child
 
 
@@ -2726,15 +3043,14 @@ def _run_e11_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
-    if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+    progress_error = _save_child_output(job, combined)
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)
             if combined
             else f"E11 failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="E11")
     return process_dir, child
 
 
@@ -2814,15 +3130,14 @@ def _run_e15_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise
 
     combined = (stdout or "").strip()
-    if combined:
-        job.progress_message = combined[-4000:]
-        db.session.commit()
+    progress_error = _save_child_output(job, combined)
     if child.returncode != 0:
         raise RuntimeError(
             _job_failure_message(combined)
             if combined
             else f"E15 failed with exit code {child.returncode}"
         )
+    _raise_progress_write_error(progress_error, label="E15")
     return process_dir, child
 
 
