@@ -39,6 +39,7 @@ import json
 import os
 import re
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
@@ -615,7 +616,7 @@ def scrape_via_grid(
 
     managed_nodes: list[str] = []
     results: list[pd.DataFrame] = []
-    failures: list[tuple[int, str]] = []
+    failures: list[tuple[int, pd.DataFrame, str]] = []
 
     try:
         if auto_manage:
@@ -660,20 +661,69 @@ def scrape_via_grid(
                 try:
                     results.append(future.result())
                 except Exception as exc:  # noqa: BLE001
-                    failures.append((chunk_id, str(exc)))
+                    failed_chunk = chunks[chunk_id - 1]
+                    failures.append((chunk_id, failed_chunk, str(exc)))
                     print(f"[Chunk {chunk_id}] Failed: {exc}")
+
+        if failures:
+            failed_ids = [chunk_id for chunk_id, _, _ in failures]
+            retry_df = pd.concat(
+                [chunk_df for _, chunk_df, _ in failures],
+                ignore_index=True,
+            )
+            try:
+                fallback_attempts = max(
+                    0, int(os.getenv("SCRAPE_FAILED_CHUNK_RETRIES", "5"))
+                )
+            except ValueError:
+                fallback_attempts = 5
+
+            print(
+                f"[Fallback] Re-queuing {len(failed_ids)} failed chunk(s) "
+                f"({len(retry_df)} vehicle row(s), chunk IDs={failed_ids}) "
+                f"through one Grid worker (new sessions routed by the Grid hub); "
+                f"fallback attempts={fallback_attempts}.",
+                flush=True,
+            )
+            fallback_error = None
+            for attempt in range(1, fallback_attempts + 1):
+                delay_seconds = min(30, 10 * attempt)
+                print(
+                    f"[Fallback] Attempt {attempt}/{fallback_attempts} "
+                    f"starts in {delay_seconds}s.",
+                    flush=True,
+                )
+                time.sleep(delay_seconds)
+                try:
+                    fallback_result = _run_chunk(retry_df, -attempt)
+                    results.append(fallback_result)
+                    failures.clear()
+                    print(
+                        f"[Fallback] Recovered failed chunks {failed_ids} "
+                        f"in one session ({len(retry_df)} vehicle row(s)).",
+                        flush=True,
+                    )
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    fallback_error = exc
+                    print(
+                        f"[Fallback] Attempt {attempt}/{fallback_attempts} "
+                        f"failed: {type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
+
+            if failures:
+                initial_error = failures[0][2]
+                raise RuntimeError(
+                    f"IHMCL scraping could not recover failed Grid chunk(s) "
+                    f"{failed_ids} after {fallback_attempts} single-worker "
+                    f"fallback attempt(s). Last fallback error: "
+                    f"{type(fallback_error).__name__}: {fallback_error}. "
+                    f"First original chunk error: {initial_error}"
+                ) from fallback_error
     finally:
         if managed_nodes:
             stop_managed_nodes(managed_nodes)
-
-    if failures:
-        detail = "; ".join(
-            f"chunk {chunk_id}: {err}" for chunk_id, err in failures
-        )
-        raise RuntimeError(
-            f"IHMCL scraping failed for {len(failures)} Selenium Grid chunk(s): "
-            f"{detail}"
-        )
 
     frames = [f for f in results if f is not None and not f.empty]
     if not frames:

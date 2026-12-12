@@ -761,6 +761,12 @@ def navigate_and_solve_captcha(driver, plaza_name, max_attempts=5):
                         
             except Exception as e:
                 print(f"Error in attempt {attempt}: {str(e)}")
+                if "requested url was rejected" in str(e).lower():
+                    raise RuntimeError(
+                        "IHMCL/Rajmargyatra rejected the portal request; "
+                        "stopping captcha retries for this browser session. "
+                        f"{e}"
+                    ) from e
                 if attempt < max_attempts:
                     print("Reloading page and retrying...")
                     driver.refresh()

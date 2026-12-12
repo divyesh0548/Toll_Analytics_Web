@@ -10,6 +10,8 @@ Common keys (all scrape programs):
   SCRAPE_MAX_NODES        — Chrome node containers to auto-start (when auto-manage)
   SCRAPE_MAX_CONCURRENCY  — browser sessions on each node
                             total scrape sessions = nodes × concurrency
+  IHMCL_SCRAPE_MAX_NODES — E5/IHMCL node/session-worker limit; overrides SCRAPE_MAX_NODES
+  IHMCL_SCRAPE_MAX_CONCURRENCY — E5/IHMCL sessions per node; overrides SCRAPE_MAX_CONCURRENCY
   SCRAPE_MAX_SESSIONS     — legacy alias for CONCURRENCY (also fills NODES if unset)
   SCRAPE_AUTO_MANAGE_NODES— 1 = spawn chrome nodes against existing hub; 0 = use
                             already-registered nodes only
@@ -137,13 +139,20 @@ def load_selenium_scrape_config(
     if url_key:
         cfg["selenium_remote_url"] = os.environ[url_key].strip()
 
-    # Chrome node containers (auto-manage) vs parallel scrape workers
-    nodes_key = _first_set("SCRAPE_MAX_NODES", "SELENIUM_MAX_NODES")
-    conc_key = _first_set(
-        "SCRAPE_MAX_CONCURRENCY",
-        "SCRAPE_MAX_SESSIONS",
-        "SELENIUM_MAX_SESSIONS",
+    # E5/IHMCL can have a lower session budget than E6 and other scrapers.
+    # Program-specific keys take precedence, while generic keys remain the
+    # fallback for every scraper and retain their existing behavior.
+    node_env_names = []
+    concurrency_env_names = []
+    if str(program or "").strip().upper() == "E5":
+        node_env_names.append("IHMCL_SCRAPE_MAX_NODES")
+        concurrency_env_names.append("IHMCL_SCRAPE_MAX_CONCURRENCY")
+    node_env_names.extend(("SCRAPE_MAX_NODES", "SELENIUM_MAX_NODES"))
+    concurrency_env_names.extend(
+        ("SCRAPE_MAX_CONCURRENCY", "SCRAPE_MAX_SESSIONS", "SELENIUM_MAX_SESSIONS")
     )
+    nodes_key = _first_set(*node_env_names)
+    conc_key = _first_set(*concurrency_env_names)
     if nodes_key:
         cfg["max_nodes"] = max(1, _env_int(nodes_key, int(cfg.get("max_nodes") or 3)))
     if conc_key:
