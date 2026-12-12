@@ -203,17 +203,57 @@ def select_plaza_from_dropdown(driver, plaza_name="Phulwaria Toll Plaza"):
         ".select2-selection__rendered"
     ]
     dropdown = None
+    selector_errors = []
     for selector in dropdown_selectors:
         try:
             dropdown = WebDriverWait(driver, 5).until(
                 EC.element_to_be_clickable((By.CSS_SELECTOR, selector))
             )
             break
-        except:
+        except Exception as exc:
+            selector_errors.append(f"{selector}: {type(exc).__name__}: {exc}")
             continue
     
     if not dropdown:
-        raise Exception("Could not find dropdown element")
+        try:
+            current_url = driver.current_url
+        except Exception as exc:
+            current_url = f"<unavailable: {type(exc).__name__}: {exc}>"
+        try:
+            page_title = driver.title
+        except Exception as exc:
+            page_title = f"<unavailable: {type(exc).__name__}: {exc}>"
+        try:
+            body_text = driver.find_element(By.TAG_NAME, "body").text
+        except Exception as exc:
+            body_text = f"<unavailable: {type(exc).__name__}: {exc}>"
+        body_text = " ".join(str(body_text).split())[:1000]
+        try:
+            controls = driver.find_elements(
+                By.CSS_SELECTOR,
+                "select, input, button, [role='combobox'], [aria-haspopup='listbox']",
+            )
+            control_summaries = []
+            for control in controls[:30]:
+                control_summaries.append({
+                    "tag": control.tag_name,
+                    "id": control.get_attribute("id"),
+                    "name": control.get_attribute("name"),
+                    "role": control.get_attribute("role"),
+                    "placeholder": control.get_attribute("placeholder"),
+                    "aria_label": control.get_attribute("aria-label"),
+                    "text": " ".join((control.text or "").split())[:100],
+                })
+        except Exception as exc:
+            control_summaries = [
+                f"<unavailable: {type(exc).__name__}: {exc}>"
+            ]
+        raise RuntimeError(
+            "Could not find the expected IHMCL plaza dropdown. "
+            f"URL={current_url!r}; title={page_title!r}; "
+            f"visible_text={body_text!r}; controls={control_summaries!r}; "
+            f"selectors_tried={selector_errors!r}"
+        )
     
     dropdown.click()
     time.sleep(2)  # Wait for dropdown options to appear
