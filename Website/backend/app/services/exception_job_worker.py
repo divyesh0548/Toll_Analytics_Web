@@ -390,6 +390,11 @@ def _build_job_subprocess_env(*, require_rds: bool = False) -> dict[str, str]:
     # Avoid Windows cp1252 crashes when child scripts print Unicode (e.g. →).
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    # A native Python/module crash otherwise leaves only an NTSTATUS exit code.
+    # Keep child output unbuffered so the last completed processing checkpoint
+    # is preserved in the job log.
+    env["PYTHONFAULTHANDLER"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
 
     if require_rds:
         missing_rds = [

@@ -6,6 +6,7 @@ after that, merge_normalized_files() is the same as before.
 """
 
 import csv
+import faulthandler
 import json
 import os
 import sys
@@ -15,6 +16,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+# Print Python stacks if the interpreter terminates on a native access
+# violation. The website also sets this for all job subprocesses.
+faulthandler.enable(all_threads=True)
 
 from openpyxl import load_workbook
 
@@ -55,6 +60,7 @@ MAX_WORKER_THREADS = 5
 MIN_MERGE_HEADER_KEYWORDS = 3
 XLSX_STREAM_MAX_ROWS = 1_048_576
 XLSX_STREAM_TAIL_EMPTY_ROWS = 200
+XLSX_PROGRESS_EVERY_ROWS = 25_000
 
 SUPPORTED_EXTENSIONS = {".xlsx", ".xls", ".csv"}
 TRACKED_HEADER_COLUMNS = {
@@ -897,6 +903,13 @@ def _append_normalized_xlsx_rows(
         if r_idx < first_row_inclusive:
             continue
 
+        if (r_idx - first_row_inclusive + 1) % XLSX_PROGRESS_EVERY_ROWS == 0:
+            print(
+                f"[XLSX][PROGRESS] {sheet_label or 'sheet'}: "
+                f"scanned through row {r_idx}; wrote {rows_written} row(s)",
+                flush=True,
+            )
+
         row_values = list(row)[:out_cols]
         while len(row_values) < out_cols:
             row_values.append(None)
@@ -970,7 +983,8 @@ def convert_xlsx_to_csv_with_normalization(
             sheet_name = getattr(ws, "title", f"Sheet{si}")
             print(
                 f"[XLSX][SCAN] sheet {si} ({sheet_name}): "
-                f"checking rows 1-{HEADER_SCAN_MAX_ROW} for header..."
+                f"checking rows 1-{HEADER_SCAN_MAX_ROW} for header...",
+                flush=True,
             )
             det = detect_header_row_on_worksheet(ws, keywords, min_matches)
             if det is None:
@@ -985,7 +999,8 @@ def convert_xlsx_to_csv_with_normalization(
             header_row, header_cols, score = det
             print(
                 f"[XLSX][HEADER] sheet {si} ({sheet_name}): "
-                f"row {header_row}, score={score}, cols={header_cols}"
+                f"row {header_row}, score={score}, cols={header_cols}",
+                flush=True,
             )
             sheet_specs.append((si, header_row, header_cols))
     finally:
@@ -1019,7 +1034,8 @@ def convert_xlsx_to_csv_with_normalization(
                 first_sheet = False
                 print(
                     f"[XLSX][START] sheet {si} ({sheet_name}): "
-                    f"{mode}, starting row {start}"
+                    f"{mode}, starting row {start}",
+                    flush=True,
                 )
                 written, changes = _append_normalized_xlsx_rows(
                     writer,
