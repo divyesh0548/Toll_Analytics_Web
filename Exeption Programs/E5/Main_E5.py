@@ -611,7 +611,7 @@ def scrape_via_grid(
     print(
         f"Grid scrape: {len(vehicle_df)} VRN(s) in {len(chunks)} chunk(s), "
         f"sessions={workers} ({max_nodes} nodes × {max_concurrency} each), "
-        f"auto_manage={auto_manage} → {remote_url}"
+        f"headless={headless}, auto_manage={auto_manage} → {remote_url}"
     )
 
     managed_nodes: list[str] = []

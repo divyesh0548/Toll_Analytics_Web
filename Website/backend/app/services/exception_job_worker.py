@@ -573,6 +573,11 @@ def _popen_job(cmd: list[str], *, cwd: str, env: dict[str, str]) -> subprocess.P
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
         "text": True,
+        # Job children emit UTF-8 (PYTHONIOENCODING is set in their env).
+        # Windows' default text encoding may be cp1252 and can crash the
+        # worker when it encounters output bytes outside that code page.
+        "encoding": "utf-8",
+        "errors": "replace",
         "bufsize": 1,
     }
     if os.name != "nt":
