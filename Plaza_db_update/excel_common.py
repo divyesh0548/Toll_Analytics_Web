@@ -107,6 +107,64 @@ def is_blank(value) -> bool:
     return str(value).strip() == ""
 
 
+def drop_known_placeholder_rows(
+    df: pd.DataFrame,
+    *,
+    file_name: str,
+    field_columns: dict[str, str | None],
+) -> tuple[pd.DataFrame, int]:
+    """Drop whole analytics rows containing the known source placeholders.
+
+    These are field-specific sentinels observed in plaza exports: dash for a
+    transaction date or vehicle class, zero for a lane, and NO for MOP. Other
+    unexpected values continue through normal strict validation.
+    """
+    markers = {
+        "datetime": {"-", "–", "—"},
+        "vehicle_class": {"-", "–", "—"},
+        "lane_no": {"0", "0.0"},
+        "mop": {"no"},
+    }
+    drop_mask = pd.Series(False, index=df.index, dtype=bool)
+    matched_counts: list[tuple[str, str, int]] = []
+
+    for field, column in field_columns.items():
+        if not column or column not in df.columns or field not in markers:
+            continue
+
+        def token(value) -> str:
+            if is_blank(value):
+                return ""
+            if field == "lane_no":
+                try:
+                    if float(value) == 0:
+                        return "0"
+                except (TypeError, ValueError):
+                    pass
+            return str(value).strip().casefold()
+
+        field_mask = df[column].map(token).isin(markers[field])
+        count = int(field_mask.sum())
+        if count:
+            drop_mask |= field_mask
+            matched_counts.append((field, str(column), count))
+
+    dropped = int(drop_mask.sum())
+    if not dropped:
+        return df, 0
+
+    detail = ", ".join(
+        f"{column} placeholder ({field}: {count} row(s))"
+        for field, column, count in matched_counts
+    )
+    print(
+        f"  [SKIP-ROWS] {file_name}: dropped {dropped} whole row(s) "
+        f"containing known placeholder(s): {detail}.",
+        flush=True,
+    )
+    return df.loc[~drop_mask].reset_index(drop=True), dropped
+
+
 def datetime_has_am_pm(text: str) -> bool:
     return bool(AM_PM_PATTERN.search(text))
 

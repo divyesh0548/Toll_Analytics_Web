@@ -23,6 +23,12 @@ ROOT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT_DIR))
 
 from config.db import ensure_all_analytics_tables, get_analytics_db_connection_kwargs
+from config.excel_config import (
+    DATE_COLUMN_ALIASES,
+    LANE_COLUMN_ALIASES,
+    MOP_COLUMN_ALIASES,
+    VEHICLE_CLASS_COLUMN_ALIASES,
+)
 from config.settings import (
     ETC_INPUT_FOLDER,
     INPUT_FOLDER,
@@ -35,6 +41,8 @@ from excel_common import (
     UnmappedValueError,
     append_run_log,
     create_run_log_file,
+    drop_known_placeholder_rows,
+    find_column_by_aliases,
     is_skippable_excel_read_error,
     list_excel_files,
     read_excel_file,
@@ -165,6 +173,21 @@ def process_file(file_path: Path, conn=None, *, dry_run: bool = False, run_log: 
         raise UnmappedValueError(
             f"File '{file_path.name}' could not be prepared. No rows were inserted."
         ) from exc
+
+    placeholder_columns = {
+        "datetime": find_column_by_aliases(df, DATE_COLUMN_ALIASES),
+        "vehicle_class": find_column_by_aliases(df, VEHICLE_CLASS_COLUMN_ALIASES),
+        "lane_no": find_column_by_aliases(df, LANE_COLUMN_ALIASES),
+        "mop": find_column_by_aliases(df, MOP_COLUMN_ALIASES),
+    }
+    df, _placeholder_rows_dropped = drop_known_placeholder_rows(
+        df,
+        file_name=file_path.name,
+        field_columns=placeholder_columns,
+    )
+    if df.empty:
+        print("  No rows remain after removing known placeholder rows — skip file.")
+        return True
 
     print(f"  Rows read after header detection: {len(df)}")
     try:

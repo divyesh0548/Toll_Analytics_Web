@@ -49,6 +49,8 @@ from config.excel_config import (  # noqa: E402
     ETC_SETTLEMENT_COLUMN_ALIASES,
     EXCEL_EXTENSIONS,
     HEADER_KEYWORDS,
+    LANE_COLUMN_ALIASES,
+    MOP_COLUMN_ALIASES,
 )
 from common.header_match import normalize_header_match  # noqa: E402
 from config.settings import (  # noqa: E402
@@ -62,7 +64,9 @@ from config.settings import (  # noqa: E402
 from excel_common import (  # noqa: E402
     UnmappedValueError,
     detect_datetime_format,
+    drop_known_placeholder_rows,
     find_column_by_aliases,
+    find_optional_column_by_aliases,
     hour_bucket_label,
     is_blank,
     is_excluded_vehicle_class,
@@ -673,6 +677,21 @@ def process_etc_file(path: Path) -> list[dict]:
             return []
 
     dt_col = columns["datetime"]
+    placeholder_columns = {
+        "datetime": dt_col,
+        "vehicle_class": columns["npci"],
+        "lane_no": find_optional_column_by_aliases(df, LANE_COLUMN_ALIASES),
+        "mop": find_optional_column_by_aliases(df, MOP_COLUMN_ALIASES),
+    }
+    df, _placeholder_rows_dropped = drop_known_placeholder_rows(
+        df,
+        file_name=path.name,
+        field_columns=placeholder_columns,
+    )
+    if df.empty:
+        print("  No rows remain after removing known placeholder rows — skip file.")
+        return []
+
     df = drop_incomplete_last_row(
         df,
         [columns["datetime"], columns["npci"], columns["settlement"]],
