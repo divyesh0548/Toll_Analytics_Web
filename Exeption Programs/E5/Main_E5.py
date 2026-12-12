@@ -693,6 +693,9 @@ def scrape_vehicles(
     print("=" * 60, flush=True)
     if not USE_SELENIUM:
         return scrape_legacy(vehicle_df, vehicle_col, scrape_cfg)
+    from ocr_module import validate_ocr_runtime
+
+    print(validate_ocr_runtime(), flush=True)
     if USE_SELENIUM_GRID:
         return scrape_via_grid(vehicle_df, vehicle_col, scrape_cfg)
     return scrape_selenium_local(vehicle_df, vehicle_col, scrape_cfg)

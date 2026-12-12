@@ -243,19 +243,33 @@ def select_plaza_from_dropdown(driver, plaza_name="Phulwaria Toll Plaza"):
 
 
 def extract_table_data_to_excel(driver, excel_file="ihmcl_vehicle_data.xlsx"):
-    """Extract table data and save to Excel file. Headers are written only once. Returns True if successful, False if table doesn't appear."""
+    """Extract table data and save to Excel file, raising actionable errors."""
     try:
         print("Waiting for table to appear...")
-        # Wait for table to appear (table has id="tbody_Tag_VehicleDetails")
-        # Use longer timeout and check for table
         try:
             table = WebDriverWait(driver, 15).until(
                 EC.presence_of_element_located((By.CSS_SELECTOR, "table#tbody_Tag_VehicleDetails"))
             )
         except Exception as e:
-            print(f"ERROR: Table did not appear after clicking search button!")
-            print("This might indicate website loading issues or network problems.")
-            return False
+            try:
+                page_text = driver.find_element(By.TAG_NAME, "body").text
+            except Exception:
+                page_text = "<body text unavailable>"
+            try:
+                current_url = driver.current_url
+            except Exception as metadata_error:
+                current_url = f"<unavailable: {type(metadata_error).__name__}: {metadata_error}>"
+            try:
+                page_title = driver.title
+            except Exception as metadata_error:
+                page_title = f"<unavailable: {type(metadata_error).__name__}: {metadata_error}>"
+            page_text = " ".join(str(page_text).split())[:500]
+            raise RuntimeError(
+                "IHMCL lookup results table did not appear within 15 seconds. "
+                f"URL={current_url!r}; title={page_title!r}; "
+                f"page_text={page_text!r}; "
+                f"webdriver_error={type(e).__name__}: {e}"
+            ) from e
         
         time.sleep(2)  # Wait for table to fully load
         
@@ -333,10 +347,10 @@ def extract_table_data_to_excel(driver, excel_file="ihmcl_vehicle_data.xlsx"):
         return True
         
     except Exception as e:
-        print(f"Error extracting table data: {str(e)}")
+        print(f"Error extracting table data: {type(e).__name__}: {e}")
         import traceback
         traceback.print_exc()
-        return False
+        raise
 
 
 def find_vehicle_number_column(df, alternative_names=None):
@@ -467,7 +481,7 @@ def enter_mobile_and_vehicle_details(driver, mobile_number="9999999999", vehicle
         return False
 
 
-def solve_captcha(driver):
+def solve_captcha(driver, diagnostics=None):
     """Solve captcha and submit form. Returns True if successful, False otherwise."""
     try:
         # Store current URL to check if page redirects after submission
@@ -485,7 +499,13 @@ def solve_captcha(driver):
         
         # Extract text using OCR
         print("Extracting captcha text using OCR...")
-        extracted_text_list = extract_text(captcha_array)
+        try:
+            extracted_text_list = extract_text(captcha_array)
+        except Exception as exc:
+            detail = f"Captcha OCR execution failed: {type(exc).__name__}: {exc}"
+            if diagnostics is not None:
+                diagnostics.append(detail)
+            raise RuntimeError(detail) from exc
         extracted_text = " ".join(extracted_text_list)
         
         # Clean the text
@@ -493,7 +513,10 @@ def solve_captcha(driver):
         print(f"Extracted captcha text: {cleaned_text}")
         
         if not cleaned_text:
-            print("Warning: No text extracted from captcha!")
+            detail = "Captcha OCR returned no readable text."
+            print(f"Warning: {detail}")
+            if diagnostics is not None:
+                diagnostics.append(detail)
             return False
         
         # Enter captcha text in the input field
@@ -533,7 +556,10 @@ def solve_captcha(driver):
             
             # Check if error message is visible (display: inline)
             if "display: inline" in error_style:
-                print("Captcha was incorrect!")
+                detail = f"IHMCL rejected the captcha text {cleaned_text!r}."
+                print(detail)
+                if diagnostics is not None:
+                    diagnostics.append(detail)
                 return False
             else:
                 # Error element exists but is not visible, captcha might be correct
@@ -556,10 +582,16 @@ def solve_captcha(driver):
         print(f"Error solving captcha: {str(e)}")
         import traceback
         traceback.print_exc()
-        return False
+        detail = f"Captcha submit/check failed: {type(e).__name__}: {e}"
+        if diagnostics is not None:
+            diagnostics.append(detail)
+        raise RuntimeError(detail) from e
 
 
-def process_vehicles_flow(driver, df, vehicle_col, pending_df, mobile_number, output_excel_file, input_excel_file):
+def process_vehicles_flow(
+    driver, df, vehicle_col, pending_df, mobile_number, output_excel_file,
+    input_excel_file, failure_details=None,
+):
     """Process vehicles in the flow. Returns True if all processed, False if error occurred requiring restart."""
     try:
         first_vehicle = True
@@ -600,13 +632,19 @@ def process_vehicles_flow(driver, df, vehicle_col, pending_df, mobile_number, ou
                     print(f"Saved progress to {input_excel_file}")
                 else:
                     print(f"✗ Failed to process vehicle: {vehicle_number}")
+                    if failure_details is not None:
+                        failure_details.append(
+                            f"vehicle {vehicle_number}: lookup returned unsuccessful without an exception"
+                        )
                     
             except Exception as e:
-                error_msg = str(e)
+                error_msg = f"{type(e).__name__}: {e}"
                 print(f"ERROR processing vehicle {vehicle_number}: {error_msg}")
+                if failure_details is not None:
+                    failure_details.append(f"vehicle {vehicle_number}: {error_msg}")
                 
                 # Check if it's a table loading error
-                if "Table did not appear" in error_msg or "table" in error_msg.lower():
+                if "table did not appear" in error_msg.lower():
                     print("\n" + "="*60)
                     print("CRITICAL ERROR: Table did not appear after search!")
                     print("This indicates website loading issues.")
@@ -622,14 +660,17 @@ def process_vehicles_flow(driver, df, vehicle_col, pending_df, mobile_number, ou
         return True
         
     except Exception as e:
-        print(f"Error in process_vehicles_flow: {str(e)}")
+        print(f"Error in process_vehicles_flow: {type(e).__name__}: {e}")
         import traceback
         traceback.print_exc()
+        if failure_details is not None:
+            failure_details.append(f"vehicle flow: {type(e).__name__}: {e}")
         return False
 
 
 def navigate_and_solve_captcha(driver, plaza_name, max_attempts=5):
     """Navigate to website and solve captcha. Returns True if successful."""
+    diagnostics = []
     try:
         # Navigate to the initial URL
         print("Navigating to IHMCL FASTag portal...")
@@ -654,7 +695,7 @@ def navigate_and_solve_captcha(driver, plaza_name, max_attempts=5):
                 select_plaza_from_dropdown(driver, plaza_name)
                 
                 # Solve captcha and submit
-                success = solve_captcha(driver)
+                success = solve_captcha(driver, diagnostics=diagnostics)
                 
                 if success:
                     print("Successfully solved captcha and submitted form!")
@@ -670,7 +711,13 @@ def navigate_and_solve_captcha(driver, plaza_name, max_attempts=5):
                         time.sleep(3)  # Wait for page to reload
                     else:
                         print("Max attempts reached. Failed to solve captcha.")
-                        return False
+                        last_detail = diagnostics[-1] if diagnostics else (
+                            "The portal rejected the captcha or did not confirm submission."
+                        )
+                        raise RuntimeError(
+                            f"Captcha was not accepted after {max_attempts} attempts. "
+                            f"Last detail: {last_detail}"
+                        )
                         
             except Exception as e:
                 print(f"Error in attempt {attempt}: {str(e)}")
@@ -687,7 +734,10 @@ def navigate_and_solve_captcha(driver, plaza_name, max_attempts=5):
         print(f"Error navigating and solving captcha: {str(e)}")
         import traceback
         traceback.print_exc()
-        return False
+        raise RuntimeError(
+            "IHMCL portal navigation/authentication failed: "
+            f"{type(e).__name__}: {e}"
+        ) from e
 
 
 def main(
@@ -713,13 +763,13 @@ def main(
     max_attempts = 5
     max_restarts = 3  # Maximum number of times to restart the flow
     restart_count = 0
+    failure_details = []
     
     try:
         # Read input Excel file
         print(f"Reading input Excel file: {input_excel_file}")
         if not os.path.exists(input_excel_file):
-            print(f"Error: Input file '{input_excel_file}' not found!")
-            return
+            raise FileNotFoundError(f"IHMCL input workbook does not exist: {input_excel_file}")
         
         df = pd.read_excel(input_excel_file)
         print(f"Loaded {len(df)} rows from input file")
@@ -727,9 +777,10 @@ def main(
         # Find vehicle number column
         vehicle_col = find_vehicle_number_column(df, vehicle_column_names)
         if vehicle_col is None:
-            print("Error: Could not find vehicle number column in input file!")
-            print(f"Available columns: {list(df.columns)}")
-            return
+            raise KeyError(
+                "Could not find vehicle number column in IHMCL input workbook. "
+                f"Tried={vehicle_column_names!r}; available={list(df.columns)!r}"
+            )
         
         print(f"Found vehicle number column: '{vehicle_col}'")
         
@@ -777,12 +828,12 @@ def main(
             captcha_success = navigate_and_solve_captcha(driver, plaza_name, max_attempts)
             
             if not captcha_success:
-                print("Failed to solve captcha. Exiting.")
-                break
+                raise RuntimeError("IHMCL portal authentication returned without a successful captcha.")
             
             # Process vehicles
             flow_success = process_vehicles_flow(driver, df, vehicle_col, pending_df, mobile_number, 
-                                                  output_excel_file, input_excel_file)
+                                                  output_excel_file, input_excel_file,
+                                                  failure_details=failure_details)
             
             if flow_success:
                 print("\nAll vehicles processed successfully in this session!")
@@ -832,7 +883,8 @@ def main(
             captcha_success = navigate_and_solve_captcha(driver, plaza_name, max_attempts)
             if captcha_success:
                 process_vehicles_flow(driver, df_final, vehicle_col, remaining_df, mobile_number, 
-                                      output_excel_file, input_excel_file)
+                                      output_excel_file, input_excel_file,
+                                      failure_details=failure_details)
                 df_final.to_excel(input_excel_file, index=False)
         
         # Final save of input file
@@ -840,6 +892,19 @@ def main(
         if 'processed' not in final_df.columns:
             final_df['processed'] = ''
         final_df.to_excel(input_excel_file, index=False)
+
+        final_pending = final_df[_pending_mask(final_df)]
+        if not final_pending.empty:
+            pending_vehicles = (
+                final_pending[vehicle_col].astype(str).head(5).tolist()
+                if vehicle_col in final_pending.columns else []
+            )
+            recent_errors = "; ".join(failure_details[-5:]) or "No per-vehicle exception was captured."
+            raise RuntimeError(
+                f"IHMCL scrape incomplete: {len(final_df) - len(final_pending)}/"
+                f"{len(final_df)} vehicles completed; {len(final_pending)} remain. "
+                f"Pending examples={pending_vehicles!r}. Recent errors: {recent_errors}"
+            )
         
         print(f"\n{'='*60}")
         print("Processing complete!")
@@ -852,9 +917,10 @@ def main(
         time.sleep(10)
         
     except Exception as e:
-        print(f"An error occurred: {str(e)}")
+        print(f"IHMCL scraper failed: {type(e).__name__}: {e}")
         import traceback
         traceback.print_exc()
+        raise
         
     finally:
         if driver:

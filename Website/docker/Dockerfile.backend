@@ -26,6 +26,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         gnupg \
         unzip \
+        tesseract-ocr \
+        tesseract-ocr-eng \
         fonts-liberation \
         libasound2 \
         libatk-bridge2.0-0 \
