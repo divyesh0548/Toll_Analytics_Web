@@ -58,7 +58,7 @@ export function PlazaDetailPage() {
   const [company, setCompany] = useState(null)
   const [spv, setSpv] = useState(null)
   const [plaza, setPlaza] = useState(null)
-  const [spvPlazas, setSpvPlazas] = useState([])
+  const [allPlazas, setAllPlazas] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [infoOpen, setInfoOpen] = useState(false)
@@ -109,23 +109,18 @@ export function PlazaDetailPage() {
   }, [plazaIdentifier])
 
   useEffect(() => {
-    if (!spv?.spv_identifier) {
-      setSpvPlazas([])
-      return undefined
-    }
     let active = true
-    setSpvPlazas([])
-    listPlazas(spv.spv_identifier)
+    listPlazas()
       .then((data) => {
-        if (active) setSpvPlazas(data.plazas || [])
+        if (active) setAllPlazas(data.plazas || [])
       })
       .catch(() => {
-        if (active) setSpvPlazas([])
+        if (active) setAllPlazas([])
       })
     return () => {
       active = false
     }
-  }, [spv?.spv_identifier])
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -418,7 +413,7 @@ export function PlazaDetailPage() {
             <div className="w-56 space-y-1">
               <p className="text-small text-muted-foreground">Change plaza</p>
               <SearchableSelect
-                options={spvPlazas.map((item) => ({
+                options={allPlazas.map((item) => ({
                   value: item.plaza_identifier,
                   label: item.plaza_name,
                   meta: item.plaza_code || '',
@@ -431,7 +426,7 @@ export function PlazaDetailPage() {
                 }}
                 placeholder="Select plaza…"
                 searchPlaceholder="Search plazas…"
-                disabled={spvPlazas.length === 0}
+                disabled={allPlazas.length === 0}
               />
             </div>
             <Button type="button" variant="outline" onClick={() => setInfoOpen(true)}>
