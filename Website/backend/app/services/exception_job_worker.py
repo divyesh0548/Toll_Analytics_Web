@@ -412,8 +412,38 @@ def _build_job_subprocess_env(*, require_rds: bool = False) -> dict[str, str]:
 
 
 def _build_full_exempt_subprocess_env() -> dict[str, str]:
-    """Full Exempt: RDS nhit for headers + Toll_Analytics_DB for metrics."""
-    return _build_job_subprocess_env(require_rds=True)
+    """Full Exempt: inject editable VRN aliases alongside DB settings."""
+    env = _build_job_subprocess_env(require_rds=True)
+    _apply_exempt_vrn_normalization_config(env)
+    return env
+
+
+def _apply_exempt_vrn_normalization_config(env: dict[str, str]) -> None:
+    """Pass Full Exempt VRN normalization aliases from Website DB to child."""
+    env.pop("VRN_NORMALIZATION_GROUPS_JSON", None)
+    try:
+        from app.services.mapping_config_runtime import (
+            exempt_vrn_normalization_groups,
+        )
+
+        mapping = exempt_vrn_normalization_groups()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            "Could not load Exempt VRN normalization aliases from the Website "
+            f"database: {exc}"
+        ) from exc
+
+    if mapping is None:
+        raise RuntimeError(
+            "Exempt VRN normalization mapping is not seeded in the database. "
+            "Run `flask --app run:app seed-exempt-vrn-normalization-config` "
+            "from Website/backend before starting Full Exempt jobs."
+        )
+        return
+    env["VRN_NORMALIZATION_GROUPS_JSON"] = json.dumps(
+        mapping,
+        ensure_ascii=False,
+    )
 
 
 def _apply_valid_invalid_header_mapping(env: dict[str, str]) -> None:

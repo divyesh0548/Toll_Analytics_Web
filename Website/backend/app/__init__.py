@@ -168,6 +168,31 @@ def _register_mapping_cli(app: Flask) -> None:
             if len(skipped) > 40:
                 click.echo(f"  … and {len(skipped) - 40} more")
 
+    @app.cli.command("seed-exempt-vrn-normalization-config")
+    def seed_exempt_vrn_normalization_config_command() -> None:
+        """Add Full Exempt VRN aliases to editable mapping tables."""
+        from app.services.mapping_config_seed import (
+            seed_exempt_vrn_normalization_config,
+        )
+
+        try:
+            result = seed_exempt_vrn_normalization_config()
+        except (RuntimeError, FileNotFoundError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        click.echo(
+            "Seeded Exempt VRN normalization config from {source}\n"
+            "  domains added: {domains}\n"
+            "  canonicals added: {canonicals}\n"
+            "  aliases added: {aliases}".format(
+                source=result["source"], **result["counts"]
+            )
+        )
+        skipped = result.get("skipped") or []
+        if skipped:
+            click.echo("Skipped aliases already assigned to another group:")
+            for line in skipped:
+                click.echo(f"  {line}")
+
     @app.cli.command("seed-analytics-plaza-mappings")
     def seed_analytics_plaza_mappings_command() -> None:
         """Add vehicle, lane, and MOP aliases for Plaza Analytical ETL."""

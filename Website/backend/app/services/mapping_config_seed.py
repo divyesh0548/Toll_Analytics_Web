@@ -35,6 +35,7 @@ DOMAINS: list[tuple[str, str, int]] = [
     ("pass_type", "Pass type values", 70),
     ("valid_invalid_lookup", "Valid/Invalid Lookup", 80),
     ("lane", "Lane labels", 90),
+    ("exempt_vrn_normalization", "Exempt VRN normalization", 100),
 ]
 
 # filename, domain code, list keys that are not canonical buckets
@@ -70,6 +71,39 @@ def valid_invalid_header_mapping_path() -> Path:
         / "Header_Mapping"
         / "header_mapping.py"
     )
+
+
+def exempt_vrn_normalization_config_path() -> Path:
+    return (
+        exception_programs_root()
+        / "Exemptio query E1-2-3-13-14"
+        / "Scripts"
+        / "Excempy_Query"
+        / "vrn_normalization_config.py"
+    )
+
+
+def _load_exempt_vrn_normalization_groups() -> tuple[Path, dict[str, list[str]]]:
+    path = exempt_vrn_normalization_config_path()
+    if not path.is_file():
+        raise FileNotFoundError(f"Exempt VRN normalization config not found: {path}")
+    namespace = runpy.run_path(str(path))
+    loader = namespace.get("get_normalization_groups")
+    if not callable(loader):
+        raise RuntimeError(
+            f"{path.name} must define get_normalization_groups()"
+        )
+    groups = loader()
+    if not isinstance(groups, dict):
+        raise RuntimeError("Exempt VRN normalization groups must be an object")
+    normalized: dict[str, list[str]] = {}
+    for canonical, aliases in groups.items():
+        if not isinstance(aliases, list):
+            raise RuntimeError(
+                f"Exempt VRN aliases for {canonical!r} must be a list"
+            )
+        normalized[str(canonical)] = [str(alias) for alias in aliases]
+    return path, normalized
 
 
 def _load_valid_invalid_header_mapping() -> dict[str, list[str]]:
@@ -389,6 +423,10 @@ def seed_shared_config(*, replace: bool = False) -> dict:
 
     _seed_settings(root / "detection_defaults.json", counts)
     db.session.commit()
+    vrn_seed = seed_exempt_vrn_normalization_config()
+    counts["canonicals"] += vrn_seed["counts"]["canonicals"]
+    counts["aliases"] += vrn_seed["counts"]["aliases"]
+    skipped.extend(vrn_seed.get("skipped") or [])
     return {"root": str(root), "counts": counts, "skipped": skipped}
 
 
@@ -416,6 +454,78 @@ def seed_valid_invalid_header_mapping() -> dict:
         "counts": counts,
         "skipped": skipped,
     }
+
+
+def seed_exempt_vrn_normalization_config() -> dict:
+    """Add Full Exempt VRN normalization aliases to editable mapping tables."""
+    source, groups = _load_exempt_vrn_normalization_groups()
+    domain = MappingDomain.query.filter_by(code="exempt_vrn_normalization").first()
+    created_domain = domain is None
+    if domain is None:
+        domain = MappingDomain(
+            code="exempt_vrn_normalization",
+            label="Exempt VRN normalization",
+            sort_order=100,
+        )
+        db.session.add(domain)
+        db.session.flush()
+    else:
+        domain.label = "Exempt VRN normalization"
+        domain.sort_order = 100
+
+    counts = {"domains": int(created_domain), "canonicals": 0, "aliases": 0}
+    skipped: list[str] = []
+    for sort_order, (canonical_key, aliases) in enumerate(groups.items(), start=1):
+        canonical = MappingCanonical.query.filter_by(
+            domain_id=domain.id,
+            canonical_key=canonical_key,
+        ).first()
+        if canonical is None:
+            canonical = MappingCanonical(
+                domain_id=domain.id,
+                canonical_key=canonical_key,
+                db_column=None,
+                sort_order=sort_order,
+                is_active=True,
+            )
+            db.session.add(canonical)
+            db.session.flush()
+            counts["canonicals"] += 1
+        else:
+            canonical.sort_order = sort_order
+            canonical.is_active = True
+
+        for alias in aliases:
+            raw = str(alias or "").strip()
+            normalized = normalize_alias(raw)
+            if not raw or not normalized:
+                continue
+            existing = MappingAlias.query.filter_by(
+                domain_id=domain.id,
+                alias_normalized=normalized,
+            ).first()
+            if existing is not None:
+                if existing.canonical_id != canonical.id:
+                    skipped.append(
+                        f"{canonical_key}: alias {raw!r} already belongs to "
+                        f"{existing.canonical.canonical_key!r}"
+                    )
+                elif not existing.is_active:
+                    existing.is_active = True
+                continue
+            db.session.add(
+                MappingAlias(
+                    domain_id=domain.id,
+                    canonical_id=canonical.id,
+                    alias=raw,
+                    alias_normalized=normalized,
+                    is_active=True,
+                )
+            )
+            counts["aliases"] += 1
+
+    db.session.commit()
+    return {"source": str(source), "counts": counts, "skipped": skipped}
 
 
 def seed_analytics_plaza_mappings() -> dict:

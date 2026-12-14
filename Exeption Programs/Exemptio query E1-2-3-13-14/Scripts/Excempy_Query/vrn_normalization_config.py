@@ -1,8 +1,9 @@
 """
-VRN normalization groups config (aliases for header/value rewriting).
+VRN normalization aliases for Full Exempt VRN processing.
 
-Defaults live here. Editable values are stored in Normalization_JSON_Data.json
-(same folder). Used only by VRN Merge + Normalize (normalize_vrn_faster.py).
+Website Full Exempt jobs receive editable values from the Website mapping DB
+through VRN_NORMALIZATION_GROUPS_JSON. Standalone portal runs keep the local
+Normalization_JSON_Data.json as their editable configuration/fallback.
 """
 
 from __future__ import annotations
@@ -87,6 +88,7 @@ _DEFAULT_NORMALIZATION_GROUPS: Dict[str, List[str]] = {
     "Description": [
         "DESC",
         "DESCRIPTION",
+        "MOP_DESCRIPTION",
         "Remarks",
         "Remark",
         "EXEMPTED CATEGORY",
@@ -264,7 +266,18 @@ def load_config_values() -> Tuple[Dict[str, List[str]], bool]:
 
 
 def get_normalization_groups() -> Dict[str, List[str]]:
-    """Resolved groups for VRN normalize scripts."""
+    """Resolve aliases from the Website DB handoff or standalone JSON config."""
+    runtime_json = os.environ.get("VRN_NORMALIZATION_GROUPS_JSON", "").strip()
+    if runtime_json:
+        try:
+            payload = json.loads(runtime_json)
+            return validate_and_normalize_values(payload)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "Website supplied an invalid VRN normalization mapping: "
+                f"{exc}"
+            ) from exc
+
     values, _from_file = load_config_values()
     return values
 

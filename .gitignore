@@ -38,6 +38,9 @@ dmypy.json
 # Local exception outputs kept when PUBLISH_EXCEPTION_RESULTS=0
 Website/backend/var/
 
+# Local-only recovery utility for publishing downloaded Full Exempt outputs
+/local_tools/upload_full_exempt_outputs.py
+
 # Virtual environments
 .venv/
 venv/

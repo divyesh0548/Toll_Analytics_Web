@@ -73,7 +73,7 @@ TRACKED_HEADER_COLUMNS = {
     "Date & Time",
 }
 
-# Resolved from Normalization_JSON_Data.json with Python defaults as fallback.
+# Website jobs supply database-backed groups; standalone runs use the local JSON.
 NORMALIZATION_GROUPS = get_normalization_groups()
 
 
