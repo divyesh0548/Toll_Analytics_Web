@@ -1690,33 +1690,107 @@ def _metrics_by_plaza(
         return traffic_map, revenue_map
 
     placeholders = ",".join(["%s"] * len(plaza_ids))
-    traffic_rows = _fetch_all(
-        f"""
-        SELECT plaza_identifier, COALESCE(SUM(txn_count), 0)::bigint AS traffic
-        FROM {MOP_DISTRIBUTION_PER_CLASS_TABLE}
-        WHERE plaza_identifier IN ({placeholders})
-          AND date >= %s AND date <= %s
-        GROUP BY plaza_identifier
-        """,
-        (*plaza_ids, win_start, win_end),
-        conn=conn,
-    )
-    for row in traffic_rows:
-        traffic_map[str(row["plaza_identifier"])] = int(row["traffic"] or 0)
+    owns_connection = conn is None
+    analytics_conn = conn or psycopg2.connect(**get_analytics_db_connection_kwargs())
+    try:
+        traffic_rows = _fetch_all(
+            f"""
+            SELECT plaza_identifier, COALESCE(SUM(txn_count), 0)::bigint AS traffic
+            FROM {MOP_DISTRIBUTION_PER_CLASS_TABLE}
+            WHERE plaza_identifier IN ({placeholders})
+              AND date >= %s AND date <= %s
+            GROUP BY plaza_identifier
+            """,
+            (*plaza_ids, win_start, win_end),
+            conn=analytics_conn,
+        )
+        for row in traffic_rows:
+            traffic_map[str(row["plaza_identifier"])] = int(row["traffic"] or 0)
 
-    revenue_rows = _fetch_all(
-        f"""
-        SELECT plaza_identifier, COALESCE(SUM(revenue), 0)::float AS revenue
-        FROM {PLAZA_DAILY_REVENUE_TABLE}
-        WHERE plaza_identifier IN ({placeholders})
-          AND date >= %s AND date <= %s
-        GROUP BY plaza_identifier
-        """,
-        (*plaza_ids, win_start, win_end),
-        conn=conn,
-    )
-    for row in revenue_rows:
-        revenue_map[str(row["plaza_identifier"])] = float(row["revenue"] or 0)
+        has_class_revenue = _table_exists(
+            analytics_conn, REVENUE_DISTRIBUTION_PER_CLASS_TABLE
+        )
+        has_daily_revenue = _table_exists(
+            analytics_conn, PLAZA_DAILY_REVENUE_TABLE
+        )
+
+        if has_class_revenue and has_daily_revenue:
+            # Prefer the ETC analytical revenue for each date. Keep the legacy
+            # daily submission value only for dates without ETC revenue rows.
+            revenue_query = f"""
+                WITH class_daily AS (
+                    SELECT plaza_identifier, date, SUM(revenue) AS revenue
+                    FROM {REVENUE_DISTRIBUTION_PER_CLASS_TABLE}
+                    WHERE plaza_identifier IN ({placeholders})
+                      AND date >= %s AND date <= %s
+                    GROUP BY plaza_identifier, date
+                ), legacy_daily AS (
+                    SELECT plaza_identifier, date, SUM(revenue) AS revenue
+                    FROM {PLAZA_DAILY_REVENUE_TABLE}
+                    WHERE plaza_identifier IN ({placeholders})
+                      AND date >= %s AND date <= %s
+                    GROUP BY plaza_identifier, date
+                ), preferred_daily AS (
+                    SELECT
+                        COALESCE(c.plaza_identifier, l.plaza_identifier) AS plaza_identifier,
+                        COALESCE(c.date, l.date) AS date,
+                        CASE WHEN c.plaza_identifier IS NOT NULL
+                             THEN c.revenue ELSE l.revenue END AS revenue
+                    FROM class_daily c
+                    FULL OUTER JOIN legacy_daily l
+                      ON l.plaza_identifier = c.plaza_identifier
+                     AND l.date = c.date
+                )
+                SELECT plaza_identifier,
+                       COALESCE(SUM(revenue), 0)::float AS revenue
+                FROM preferred_daily
+                GROUP BY plaza_identifier
+            """
+            revenue_params = (
+                *plaza_ids,
+                win_start,
+                win_end,
+                *plaza_ids,
+                win_start,
+                win_end,
+            )
+        elif has_class_revenue:
+            revenue_query = f"""
+                SELECT plaza_identifier,
+                       COALESCE(SUM(revenue), 0)::float AS revenue
+                FROM {REVENUE_DISTRIBUTION_PER_CLASS_TABLE}
+                WHERE plaza_identifier IN ({placeholders})
+                  AND date >= %s AND date <= %s
+                GROUP BY plaza_identifier
+            """
+            revenue_params = (*plaza_ids, win_start, win_end)
+        elif has_daily_revenue:
+            revenue_query = f"""
+                SELECT plaza_identifier,
+                       COALESCE(SUM(revenue), 0)::float AS revenue
+                FROM {PLAZA_DAILY_REVENUE_TABLE}
+                WHERE plaza_identifier IN ({placeholders})
+                  AND date >= %s AND date <= %s
+                GROUP BY plaza_identifier
+            """
+            revenue_params = (*plaza_ids, win_start, win_end)
+        else:
+            revenue_query = None
+            revenue_params = ()
+
+        if revenue_query:
+            revenue_rows = _fetch_all(
+                revenue_query,
+                revenue_params,
+                conn=analytics_conn,
+            )
+            for row in revenue_rows:
+                revenue_map[str(row["plaza_identifier"])] = float(
+                    row["revenue"] or 0
+                )
+    finally:
+        if owns_connection:
+            analytics_conn.close()
 
     return traffic_map, revenue_map
 
