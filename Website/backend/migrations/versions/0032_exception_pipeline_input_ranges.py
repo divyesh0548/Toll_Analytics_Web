@@ -8,7 +8,7 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision = "0032_exception_pipeline_input_ranges"
+revision = "0032_pipeline_ranges"
 down_revision = "0031_exception_job_runtime"
 branch_labels = None
 depends_on = None
