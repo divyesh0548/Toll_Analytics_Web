@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowLeft, Loader2, X } from 'lucide-react'
+import { ArrowLeft, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
@@ -20,6 +20,7 @@ import {
   getAnnexureServerDefaults,
   getExceptionPipelineCatalog,
   getExceptionPipelinePeriod,
+  getExceptionPipelinePeriods,
   listExceptionPipelineBatches,
   listPlazas,
   startExceptionPipelineBatch,
@@ -46,6 +47,41 @@ function pickBatchForPeriod(batches, year, month) {
   return matches[0]
 }
 
+function monthPeriodKey(year, month) {
+  return `${Number(year)}-${String(Number(month)).padStart(2, '0')}`
+}
+
+function formatCoverageDuration(periods) {
+  const byYear = new Map()
+  for (const period of periods || []) {
+    const year = Number(period.year)
+    const month = Number(period.month)
+    if (!byYear.has(year)) byYear.set(year, [])
+    byYear.get(year).push(month)
+  }
+  return Array.from(byYear.entries())
+    .sort(([left], [right]) => left - right)
+    .map(([year, months]) => {
+      const ordered = Array.from(new Set(months)).sort((a, b) => a - b)
+      const ranges = []
+      let start = ordered[0]
+      let end = start
+      for (const month of ordered.slice(1)) {
+        if (month === end + 1) {
+          end = month
+          continue
+        }
+        ranges.push(start === end ? MONTHS[start - 1].label : `${MONTHS[start - 1].label}–${MONTHS[end - 1].label}`)
+        start = end = month
+      }
+      if (start != null) {
+        ranges.push(start === end ? MONTHS[start - 1].label : `${MONTHS[start - 1].label}–${MONTHS[end - 1].label}`)
+      }
+      return `${ranges.join(', ')} ${year}`
+    })
+    .join(' · ')
+}
+
 const FULL_EXEMPT_CODE = 'full_exempt_e1_e2_e3_e13_e14'
 const E15_CODE = 'e15'
 
@@ -70,21 +106,23 @@ export function ExceptionPipelinePage() {
   const [configOpen, setConfigOpen] = useState(false)
   const [filesOpen, setFilesOpen] = useState(false)
   const [idrOpen, setIdrOpen] = useState(false)
-  const [referenceStatus, setReferenceStatus] = useState(null)
-  const [recommendationVisible, setRecommendationVisible] = useState(true)
   const now = new Date()
   const [plazas, setPlazas] = useState([])
   const [catalog, setCatalog] = useState(null)
   const [plazaIdentifier, setPlazaIdentifier] = useState('')
   const [year, setYear] = useState(now.getFullYear())
   const [month, setMonth] = useState(now.getMonth() + 1)
-  const [period, setPeriod] = useState(null)
+  const [selectedMonths, setSelectedMonths] = useState([now.getMonth() + 1])
+  const [coverage, setCoverage] = useState([])
+  const [periodsByMonth, setPeriodsByMonth] = useState({})
+  const [referenceStatuses, setReferenceStatuses] = useState({})
   const [selectedCodes, setSelectedCodes] = useState([])
   const [runAnalytics, setRunAnalytics] = useState(true)
   const [runDisplayName, setRunDisplayName] = useState('')
-  const [pendingBySlot, setPendingBySlot] = useState({})
+  const [pendingByMonth, setPendingByMonth] = useState({})
   const [pendingRemoveIds, setPendingRemoveIds] = useState(() => new Set())
-  const [batch, setBatch] = useState(null)
+  const [runs, setRuns] = useState([])
+  const [actionBatchUuid, setActionBatchUuid] = useState('')
   const [busy, setBusy] = useState(false)
   const [starting, setStarting] = useState(false)
   const [periodLoading, setPeriodLoading] = useState(false)
@@ -92,30 +130,59 @@ export function ExceptionPipelinePage() {
   const [exemptPromptOpen, setExemptPromptOpen] = useState(false)
   const [startAfterExemptPrompt, setStartAfterExemptPrompt] = useState(false)
   const [error, setError] = useState('')
+  const selectedMonthsKey = selectedMonths.join(',')
 
   const uploadSlots = useMemo(
     () => (catalog?.input_slots || []).filter((s) => s.user_upload),
     [catalog],
   )
-  const programs = period?.programs || []
+  const selectedPeriodData = selectedMonths
+    .map((selectedMonth) => periodsByMonth[monthPeriodKey(year, selectedMonth)])
+    .filter(Boolean)
+  const period = periodsByMonth[monthPeriodKey(year, month)] || null
+  const programs = useMemo(() => {
+    if (!selectedMonths.length || selectedPeriodData.length !== selectedMonths.length) {
+      return []
+    }
+    const first = selectedPeriodData[0]?.programs || []
+    return first.map((program) => {
+      const versions = selectedPeriodData
+        .map((data) => (data.programs || []).find((item) => item.code === program.code))
+        .filter(Boolean)
+      return {
+        ...program,
+        enabled:
+          versions.length === selectedMonths.length &&
+          versions.every((item) => item.enabled),
+        missing_slots: Array.from(
+          new Set(versions.flatMap((item) => item.missing_slots || [])),
+        ),
+      }
+    })
+  }, [selectedMonths, selectedPeriodData])
   const pendingEntries = useMemo(
     () =>
-      Object.entries(pendingBySlot).filter(
-        ([, files]) => Array.isArray(files) && files.length > 0,
+      Object.entries(pendingByMonth).flatMap(([periodMonth, slots]) =>
+        Object.entries(slots || {})
+          .filter(([, files]) => Array.isArray(files) && files.length > 0)
+          .map(([slotKey, files]) => ({ periodMonth, slotKey, files })),
       ),
-    [pendingBySlot],
+    [pendingByMonth],
   )
   const pendingCount = pendingEntries.reduce(
-    (sum, [, files]) => sum + files.length,
+    (sum, entry) => sum + entry.files.length,
     0,
   )
+  const activePendingBySlot = pendingByMonth[monthPeriodKey(year, month)] || {}
   const removeCount = pendingRemoveIds.size
   const hasUnsavedChanges = pendingCount > 0 || removeCount > 0
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => setRecommendationVisible(false), 60_000)
-    return () => window.clearTimeout(timer)
-  }, [])
+  const selectedRunBatches = runs.filter(
+    (run) => Number(run.year) === Number(year) && selectedMonths.includes(Number(run.month)),
+  )
+  const selectedRunActive = selectedRunBatches.some(batchIsActive)
+  const selectedRunInterrupted = selectedRunBatches.some(
+    (run) => String(run.status || '') === 'interrupted',
+  )
 
   useEffect(() => {
     let active = true
@@ -138,78 +205,109 @@ export function ExceptionPipelinePage() {
   }, [])
 
   useEffect(() => {
-    setPendingBySlot({})
+    setPendingByMonth({})
     setPendingRemoveIds(new Set())
-    setBatch(null)
-  }, [plazaIdentifier, year, month])
+    setPeriodsByMonth({})
+    setRuns([])
+    setActionBatchUuid('')
+  }, [plazaIdentifier])
 
   useEffect(() => {
     if (!plazaIdentifier) {
-      setPeriod(null)
-      setBatch(null)
+      setCoverage([])
+      return undefined
+    }
+    let active = true
+    getExceptionPipelinePeriods(plazaIdentifier)
+      .then((data) => {
+        if (active) setCoverage(data.periods || [])
+      })
+      .catch(() => {
+        if (active) setCoverage([])
+      })
+    return () => {
+      active = false
+    }
+  }, [plazaIdentifier])
+
+  useEffect(() => {
+    if (!plazaIdentifier || !selectedMonths.length) {
+      setPeriodsByMonth({})
+      setRuns([])
       setPeriodLoading(false)
       return undefined
     }
     let active = true
     setPeriodLoading(true)
-    setPeriod(null)
     ;(async () => {
       try {
         // Skip ETC scrape-count work on the first paint — that download/parse
         // can take many seconds. Load it in the background after the page is usable.
-        const [data, batchesRes] = await Promise.all([
-          getExceptionPipelinePeriod({
-            plazaIdentifier,
-            year,
-            month,
-            pruneMissing: true,
-            includeScrapePreview: false,
-          }),
+        const [periodResults, batchesRes] = await Promise.all([
+          Promise.all(
+            selectedMonths.map((selectedMonth) =>
+              getExceptionPipelinePeriod({
+                plazaIdentifier,
+                year,
+                month: selectedMonth,
+                pruneMissing: true,
+                includeScrapePreview: false,
+              }),
+            ),
+          ),
           listExceptionPipelineBatches({ plazaIdentifier }),
         ])
         if (!active) return
-        setPeriod(data)
-        const restored = pickBatchForPeriod(
-          batchesRes?.batches,
-          year,
-          month,
+        setPeriodsByMonth((prev) => ({
+          ...prev,
+          ...Object.fromEntries(
+            periodResults.map((data) => [monthPeriodKey(data.year, data.month), data]),
+          ),
+        }))
+        const restoredRuns = selectedMonths
+          .map((selectedMonth) =>
+            pickBatchForPeriod(batchesRes?.batches, year, selectedMonth),
+          )
+          .filter(Boolean)
+        setRuns(restoredRuns)
+        const availableByMonth = periodResults.map(
+          (data) => new Set((data.programs || []).filter((p) => p.enabled).map((p) => p.code)),
         )
-        setBatch(restored)
+        const commonAvailable = availableByMonth.length
+          ? Array.from(availableByMonth[0]).filter((code) =>
+              availableByMonth.every((codes) => codes.has(code)),
+            )
+          : []
+        setSelectedCodes((prev) => {
+          const retained = prev.filter((code) => commonAvailable.includes(code))
+          return retained.length ? retained : commonAvailable
+        })
+        const restored = restoredRuns[0]
         if (restored) {
           setRunDisplayName(restored.display_name || '')
-          const stepCodes = (restored.steps || [])
-            .map((s) => s.program_code)
-            .filter(Boolean)
-          setSelectedCodes(stepCodes)
           setRunAnalytics(Boolean(restored.analytics_job_uuid || restored.analytics))
-        } else {
-          setSelectedCodes((prev) => {
-            const enabled = new Set(
-              (data.programs || []).filter((p) => p.enabled).map((p) => p.code),
-            )
-            const next = prev.filter((code) => enabled.has(code))
-            const chosen = next.length ? next : Array.from(enabled)
-            if (
-              chosen.length === prev.length &&
-              chosen.every((code, index) => code === prev[index])
-            ) {
-              return prev
-            }
-            return chosen
-          })
         }
         setError('')
-        if (Number(data.pruned_missing_files || 0) > 0) {
+        const prunedCount = periodResults.reduce(
+          (sum, data) => sum + Number(data.pruned_missing_files || 0),
+          0,
+        )
+        if (prunedCount > 0) {
           showToast(
-            `${data.pruned_missing_files} stored file${
-              data.pruned_missing_files === 1 ? ' was' : 's were'
+            `${prunedCount} stored file${
+              prunedCount === 1 ? ' was' : 's were'
             } removed because the object is no longer in storage. Re-upload those slots.`,
             'error',
           )
+          getExceptionPipelinePeriods(plazaIdentifier)
+            .then((data) => {
+              if (active) setCoverage(data.periods || [])
+            })
+            .catch(() => {})
         }
       } catch (err) {
         if (active) {
-          setPeriod(null)
+          setPeriodsByMonth({})
           setError(err.message || 'Failed to load period')
         }
       } finally {
@@ -225,16 +323,24 @@ export function ExceptionPipelinePage() {
           includeScrapePreview: true,
         })
         if (!active) return
-        setPeriod((prev) => {
-          if (!prev) return prev
+        setPeriodsByMonth((prev) => {
+          const key = monthPeriodKey(year, month)
+          const current = prev[key]
+          if (!current) return prev
           if (
-            Number(prev.year) !== Number(year) ||
-            Number(prev.month) !== Number(month) ||
-            prev.plaza_identifier !== plazaIdentifier
+            Number(current.year) !== Number(year) ||
+            Number(current.month) !== Number(month) ||
+            current.plaza_identifier !== plazaIdentifier
           ) {
             return prev
           }
-          return { ...prev, scrape_preview: previewData.scrape_preview || {} }
+          return {
+            ...prev,
+            [key]: {
+              ...current,
+              scrape_preview: previewData.scrape_preview || {},
+            },
+          }
         })
       } catch {
         /* scrape counts are optional UI text */
@@ -243,26 +349,43 @@ export function ExceptionPipelinePage() {
     return () => {
       active = false
     }
-  }, [plazaIdentifier, year, month, showToast])
+  }, [plazaIdentifier, year, selectedMonthsKey, month, showToast])
 
   useEffect(() => {
-    if (!batch?.batch_uuid) return undefined
-    if (!batchIsActive(batch)) return undefined
+    const activeRuns = runs.filter(batchIsActive)
+    if (!activeRuns.length) return undefined
     const timer = setInterval(async () => {
       try {
-        const data = await getExceptionPipelineBatch(batch.batch_uuid)
-        setBatch(data.batch)
+        const updatedRuns = await Promise.all(
+          activeRuns.map((run) => getExceptionPipelineBatch(run.batch_uuid)),
+        )
+        const runMap = new Map(updatedRuns.map((data) => [data.batch.batch_uuid, data.batch]))
+        setRuns((prev) => prev.map((run) => runMap.get(run.batch_uuid) || run))
         if (plazaIdentifier) {
-          const periodData = await getExceptionPipelinePeriod({
-            plazaIdentifier,
-            year,
-            month,
-            pruneMissing: false,
-            includeScrapePreview: false,
-          })
-          setPeriod((prev) => ({
-            ...periodData,
-            scrape_preview: prev?.scrape_preview || periodData.scrape_preview || {},
+          const periodResults = await Promise.all(
+            selectedMonths.map((selectedMonth) =>
+              getExceptionPipelinePeriod({
+                plazaIdentifier,
+                year,
+                month: selectedMonth,
+                pruneMissing: false,
+                includeScrapePreview: false,
+              }),
+            ),
+          )
+          setPeriodsByMonth((prev) => ({
+            ...prev,
+            ...Object.fromEntries(
+              periodResults.map((data) => [
+                monthPeriodKey(data.year, data.month),
+                {
+                  ...data,
+                  scrape_preview:
+                    prev[monthPeriodKey(data.year, data.month)]?.scrape_preview ||
+                    data.scrape_preview || {},
+                },
+              ]),
+            ),
           }))
         }
       } catch {
@@ -271,53 +394,44 @@ export function ExceptionPipelinePage() {
     }, 1500)
     return () => clearInterval(timer)
   }, [
-    batch?.batch_uuid,
-    batch?.status,
-    batch?.analytics?.status,
+    runs.map((run) => `${run.batch_uuid}:${run.status}:${run.analytics?.status || ''}`).join(','),
     plazaIdentifier,
     year,
-    month,
+    selectedMonthsKey,
   ])
 
   async function refreshPeriod({ includeScrapePreview = false } = {}) {
     if (!plazaIdentifier) return
-    const data = await getExceptionPipelinePeriod({
-      plazaIdentifier,
-      year,
-      month,
-      pruneMissing: false,
-      includeScrapePreview,
-    })
-    setPeriod((prev) => ({
-      ...data,
-      scrape_preview: includeScrapePreview
-        ? data.scrape_preview || {}
-        : prev?.scrape_preview || data.scrape_preview || {},
+    const monthsToRefresh = selectedMonths.length ? selectedMonths : [month]
+    const results = await Promise.all(
+      monthsToRefresh.map((selectedMonth) =>
+        getExceptionPipelinePeriod({
+          plazaIdentifier,
+          year,
+          month: selectedMonth,
+          pruneMissing: false,
+          includeScrapePreview: includeScrapePreview && selectedMonth === month,
+        }),
+      ),
+    )
+    setPeriodsByMonth((prev) => ({
+      ...prev,
+      ...Object.fromEntries(
+        results.map((data) => [
+          monthPeriodKey(data.year, data.month),
+          {
+            ...data,
+            scrape_preview:
+              Number(data.month) === Number(month)
+                ? data.scrape_preview ||
+                  prev[monthPeriodKey(data.year, data.month)]?.scrape_preview ||
+                  {}
+                : prev[monthPeriodKey(data.year, data.month)]?.scrape_preview || {},
+          },
+        ]),
+      ),
     }))
-    if (!includeScrapePreview) {
-      getExceptionPipelinePeriod({
-        plazaIdentifier,
-        year,
-        month,
-        pruneMissing: false,
-        includeScrapePreview: true,
-      })
-        .then((previewData) => {
-          setPeriod((prev) => {
-            if (!prev) return prev
-            if (
-              Number(prev.year) !== Number(year) ||
-              Number(prev.month) !== Number(month) ||
-              prev.plaza_identifier !== plazaIdentifier
-            ) {
-              return prev
-            }
-            return { ...prev, scrape_preview: previewData.scrape_preview || {} }
-          })
-        })
-        .catch(() => {})
-    }
-    return data
+    return results.find((data) => Number(data.month) === Number(month)) || results[0]
   }
 
   function fileKey(file) {
@@ -327,8 +441,10 @@ export function ExceptionPipelinePage() {
   function stageFiles(slotKey, fileList) {
     const incoming = Array.from(fileList || [])
     if (!incoming.length) return
-    setPendingBySlot((prev) => {
-      const existing = prev[slotKey] || []
+    const periodKey = monthPeriodKey(year, month)
+    setPendingByMonth((prev) => {
+      const slots = prev[periodKey] || {}
+      const existing = slots[slotKey] || []
       const seen = new Set(existing.map(fileKey))
       const merged = [...existing]
       for (const file of incoming) {
@@ -337,18 +453,23 @@ export function ExceptionPipelinePage() {
         seen.add(key)
         merged.push(file)
       }
-      return { ...prev, [slotKey]: merged }
+      return { ...prev, [periodKey]: { ...slots, [slotKey]: merged } }
     })
     setError('')
   }
 
   function removePendingFile(slotKey, file) {
-    setPendingBySlot((prev) => {
-      const existing = prev[slotKey] || []
+    const periodKey = monthPeriodKey(year, month)
+    setPendingByMonth((prev) => {
+      const slots = prev[periodKey] || {}
+      const existing = slots[slotKey] || []
       const nextFiles = existing.filter((f) => fileKey(f) !== fileKey(file))
+      const nextSlots = { ...slots }
+      if (nextFiles.length) nextSlots[slotKey] = nextFiles
+      else delete nextSlots[slotKey]
       const next = { ...prev }
-      if (nextFiles.length) next[slotKey] = nextFiles
-      else delete next[slotKey]
+      if (Object.keys(nextSlots).length) next[periodKey] = nextSlots
+      else delete next[periodKey]
       return next
     })
   }
@@ -395,21 +516,24 @@ export function ExceptionPipelinePage() {
         await deleteExceptionPipelineInput(fileId)
         removed += 1
       }
-      for (const [slotKey, files] of pendingEntries) {
-        for (const file of files) {
+      for (const entry of pendingEntries) {
+        const [uploadYear, uploadMonth] = entry.periodMonth.split('-').map(Number)
+        for (const file of entry.files) {
           await uploadExceptionPipelineInput({
             plazaIdentifier,
-            year,
-            month,
-            slot: slotKey,
+            year: uploadYear,
+            month: uploadMonth,
+            slot: entry.slotKey,
             file,
           })
           uploaded += 1
         }
       }
-      setPendingBySlot({})
+      setPendingByMonth({})
       setPendingRemoveIds(new Set())
       await refreshPeriod()
+      const coverageData = await getExceptionPipelinePeriods(plazaIdentifier)
+      setCoverage(coverageData.periods || [])
       const bits = []
       if (uploaded) {
         bits.push(
@@ -433,9 +557,11 @@ export function ExceptionPipelinePage() {
     }
   }
 
-  const hasExemptFinal = (period?.files || []).some(
-    (f) => f.slot === 'full_exempt_final',
-  )
+  const hasExemptFinal =
+    selectedPeriodData.length === selectedMonths.length &&
+    selectedPeriodData.every((data) =>
+      (data.files || []).some((f) => f.slot === 'full_exempt_final'),
+    )
   const fullExemptProgram = programs.find((p) => p.code === FULL_EXEMPT_CODE)
 
   function scrapeVehicleText(code) {
@@ -506,45 +632,72 @@ export function ExceptionPipelinePage() {
     )
   }
 
-  const analyticsReady = Boolean(period?.analytics_ready)
+  const analyticsReady =
+    selectedPeriodData.length === selectedMonths.length &&
+    selectedPeriodData.every((data) => Boolean(data.analytics_ready))
+  const shouldRunAnalytics = runAnalytics && analyticsReady
   const fullExemptSelected = selectedCodes.includes(FULL_EXEMPT_CODE)
   const ratesBlockRun = Boolean(
     fullExemptSelected &&
-      referenceStatus &&
-      !referenceStatus.rates?.exists,
+      selectedMonths.some((selectedMonth) => {
+        const monthData = periodsByMonth[monthPeriodKey(year, selectedMonth)]
+        const hasUploadedRates = (monthData?.present_slots || []).includes('rates')
+        return (
+          !hasUploadedRates &&
+          referenceStatuses[String(selectedMonth)] &&
+          !referenceStatuses[String(selectedMonth)].rates?.exists
+        )
+      }),
   )
   const referenceBlockMessage = ratesBlockRun
-    ? 'A Rates workbook covering this month is required. Upload or attach one with Configure rates and other files.'
+    ? 'A Rates workbook covering each selected month is required. Upload or attach one with Configure rates and other files.'
       : ''
   const canStart =
     Boolean(plazaIdentifier) &&
+    selectedMonths.length > 0 &&
+    selectedPeriodData.length === selectedMonths.length &&
     Boolean(runDisplayName.trim()) &&
     !periodLoading &&
     !hasUnsavedChanges &&
     !referenceBlockMessage &&
-    (selectedCodes.length > 0 || (runAnalytics && analyticsReady))
+    !selectedRunActive &&
+    !selectedRunInterrupted &&
+    (selectedCodes.length > 0 || shouldRunAnalytics)
   const mappedPipelineKey =
     catalog?.plaza_identifier_to_pipeline_key?.[plazaIdentifier] || ''
 
   useEffect(() => {
-    if (!plazaIdentifier || !mappedPipelineKey) {
-      setReferenceStatus((current) => (current == null ? current : null))
+    if (!plazaIdentifier || !mappedPipelineKey || !selectedMonths.length) {
+      setReferenceStatuses({})
       return undefined
     }
     let cancelled = false
-    getAnnexureServerDefaults(mappedPipelineKey, plazaIdentifier, year, month)
-      .then((data) => {
-        if (!cancelled) setReferenceStatus(data)
+    Promise.all(
+      selectedMonths.map(async (selectedMonth) => ({
+        month: selectedMonth,
+        data: await getAnnexureServerDefaults(
+          mappedPipelineKey,
+          plazaIdentifier,
+          year,
+          selectedMonth,
+        ),
+      })),
+    )
+      .then((results) => {
+        if (!cancelled) {
+          setReferenceStatuses(
+            Object.fromEntries(results.map(({ month: m, data }) => [String(m), data])),
+          )
+        }
       })
       .catch(() => {
-        if (!cancelled) setReferenceStatus((current) => (current == null ? current : null))
+        if (!cancelled) setReferenceStatuses({})
       })
     return () => {
       cancelled = true
     }
-  }, [plazaIdentifier, mappedPipelineKey, year, month, filesOpen])
-  const interruptedBatch = String(batch?.status || '') === 'interrupted'
-  const batchActive = batchIsActive(batch)
+  }, [plazaIdentifier, mappedPipelineKey, year, selectedMonthsKey, filesOpen])
+  const actionRun = runs.find((run) => run.batch_uuid === actionBatchUuid)
 
   const selectableProgramCodes = programs.flatMap((program) => {
     if (program.code === E15_CODE) return []
@@ -582,52 +735,77 @@ export function ExceptionPipelinePage() {
       setError('Enter a name for this run.')
       return
     }
+    if (!selectedMonths.length) {
+      setError('Select at least one month.')
+      return
+    }
     setBusy(true)
     setStarting(true)
     setError('')
-    setBatch({
-      batch_uuid: '',
-      display_name: runDisplayName.trim(),
-      status: 'starting',
-      progress_message: 'Starting process… Downloading input files…',
-      steps: codes.map((code) => ({
-        program_code: code,
-        status: 'queued',
-        progress_message: 'Downloading input files…',
-      })),
-      analytics:
-        runAnalytics && analyticsReady
-          ? {
-              label: period?.analytics_label || 'Plaza analytics (VRN / ETC)',
+    setRuns((prev) =>
+      prev.filter(
+        (run) =>
+          Number(run.year) !== Number(year) ||
+          !selectedMonths.includes(Number(run.month)) ||
+          batchIsActive(run) ||
+          String(run.status || '') === 'interrupted',
+      ),
+    )
+    const launched = []
+    try {
+      for (const selectedMonth of selectedMonths) {
+        const placeholderUuid = `starting-${year}-${selectedMonth}`
+        setRuns((prev) => [
+          ...prev,
+          {
+            batch_uuid: placeholderUuid,
+            year,
+            month: selectedMonth,
+            display_name: runDisplayName.trim(),
+            status: 'starting',
+            progress_message: 'Starting process… Downloading input files…',
+            steps: codes.map((code) => ({
+              program_code: code,
               status: 'queued',
               progress_message: 'Downloading input files…',
-            }
-          : null,
-    })
-    try {
-      const created = await createExceptionPipelineBatch({
-        plaza_identifier: plazaIdentifier,
-        display_name: runDisplayName.trim(),
-        year,
-        month,
-        program_codes: codes,
-        continue_on_failure: true,
-        run_analytics: runAnalytics,
-      })
-      const started = await startExceptionPipelineBatch(created.batch.batch_uuid, {
-        runAnalytics,
-      })
-      setBatch(started.batch)
-      const bits = []
-      if (codes.length) bits.push('exception checks')
-      if (started.batch?.analytics) bits.push('plaza analytics')
+            })),
+            analytics: shouldRunAnalytics
+              ? {
+                  label: period?.analytics_label || 'Plaza analytics (VRN / ETC)',
+                  status: 'queued',
+                  progress_message: 'Downloading input files…',
+                }
+              : null,
+          },
+        ])
+        const created = await createExceptionPipelineBatch({
+          plaza_identifier: plazaIdentifier,
+          display_name: runDisplayName.trim(),
+          year,
+          month: selectedMonth,
+          program_codes: codes,
+          continue_on_failure: true,
+          run_analytics: shouldRunAnalytics,
+        })
+        const started = await startExceptionPipelineBatch(created.batch.batch_uuid, {
+          shouldRunAnalytics,
+        })
+        launched.push(started.batch)
+        setRuns((prev) => [
+          ...prev.filter((run) => run.batch_uuid !== placeholderUuid),
+          started.batch,
+        ])
+      }
       showToast(
-        bits.length
-          ? `Started: ${bits.join(' + ')}.`
-          : 'Processing started.',
+        `Started ${launched.length} monthly run${launched.length === 1 ? '' : 's'}${
+          codes.length ? ` with ${codes.length} exception check${codes.length === 1 ? '' : 's'}` : ''
+        }${shouldRunAnalytics ? ' and plaza analytics' : ''}.`,
       )
     } catch (err) {
-      setBatch(null)
+      setRuns((prev) => prev.filter((run) => run.status !== 'starting'))
+      if (launched.length) {
+        showToast(`Started ${launched.length} monthly run(s); another month could not start.`, 'warning')
+      }
       setError(err.message || 'Could not start processing')
     } finally {
       setBusy(false)
@@ -661,14 +839,14 @@ export function ExceptionPipelinePage() {
     }
   }
 
-  async function handleResumeInterrupted() {
-    if (!batch?.batch_uuid) return
+  async function handleResumeInterrupted(batchUuid) {
+    if (!batchUuid) return
     setBusy(true)
     setError('')
     try {
-      const data = await resumeInterruptedPipelineBatch(batch.batch_uuid)
-      setBatch(data.batch)
-      showToast('Process queued again.')
+      const data = await resumeInterruptedPipelineBatch(batchUuid)
+      setRuns((prev) => prev.map((run) => (run.batch_uuid === batchUuid ? data.batch : run)))
+      showToast(`Process for ${data.batch.year}-${String(data.batch.month).padStart(2, '0')} queued again.`)
     } catch (err) {
       setError(err.message || 'Could not run the interrupted process')
     } finally {
@@ -676,13 +854,13 @@ export function ExceptionPipelinePage() {
     }
   }
 
-  async function handleRemoveInterrupted() {
-    if (!batch?.batch_uuid) return
+  async function handleRemoveInterrupted(batchUuid) {
+    if (!batchUuid) return
     setBusy(true)
     setError('')
     try {
-      await stopExceptionPipelineBatch(batch.batch_uuid)
-      setBatch(null)
+      const data = await stopExceptionPipelineBatch(batchUuid)
+      setRuns((prev) => prev.map((run) => (run.batch_uuid === batchUuid ? data.batch : run)))
       showToast('Interrupted process removed. Uploaded files were kept.', 'warning')
       await refreshPeriod()
     } catch (err) {
@@ -693,18 +871,19 @@ export function ExceptionPipelinePage() {
   }
 
   async function handleStopConfirm() {
-    if (!batch?.batch_uuid) return
+    if (!actionBatchUuid) return
     setBusy(true)
     setError('')
     setStopConfirmOpen(false)
     try {
-      const data = await stopExceptionPipelineBatch(batch.batch_uuid)
-      setBatch(data.batch)
+      const data = await stopExceptionPipelineBatch(actionBatchUuid)
+      setRuns((prev) => prev.map((run) => (run.batch_uuid === actionBatchUuid ? data.batch : run)))
       showToast(
         'Process stopped. Run progress was discarded; uploaded input files are unchanged.',
         'warning',
       )
       await refreshPeriod()
+      setActionBatchUuid('')
     } catch (err) {
       setError(err.message || 'Could not stop the process')
     } finally {
@@ -714,8 +893,17 @@ export function ExceptionPipelinePage() {
 
   const years = useMemo(() => {
     const y = now.getFullYear()
-    return [y, y - 1, y - 2, y - 3, y - 4]
-  }, [now])
+    return Array.from(
+      new Set([
+        y,
+        y - 1,
+        y - 2,
+        y - 3,
+        y - 4,
+        ...coverage.map((periodRow) => Number(periodRow.year)),
+      ]),
+    ).sort((left, right) => right - left)
+  }, [now, coverage])
 
   return (
     <section className="space-y-6">
@@ -734,7 +922,7 @@ export function ExceptionPipelinePage() {
           </div>
         }
         title="File Upload"
-        description="Select plaza files for a month, stage adds or removals, click Save, then start the process. Independent exception checks can run two at a time; dependents (e.g. E15) wait for required outputs. Plaza analytics runs in parallel when VRN/ETC are present."
+        description="Select a plaza and multiple months. Manage files separately for each month, then run the selected exception checks across those months. Each month uses its own saved inputs and follows the standard job processing and output publishing flow."
         actions={
           canWrite ? (
             <div className="flex flex-wrap gap-2">
@@ -779,7 +967,15 @@ export function ExceptionPipelinePage() {
               month={month}
               uploadSlots={uploadSlots}
               onImported={(result) => {
-                if (result?.period) setPeriod(result.period)
+                if (result?.period) {
+                  setPeriodsByMonth((prev) => ({
+                    ...prev,
+                    [monthPeriodKey(year, month)]: result.period,
+                  }))
+                  getExceptionPipelinePeriods(plazaIdentifier)
+                    .then((data) => setCoverage(data.periods || []))
+                    .catch(() => {})
+                }
                 const count = (result?.imported || []).length
                 const skipped = (result?.skipped || []).length
                 const messages = []
@@ -800,30 +996,6 @@ export function ExceptionPipelinePage() {
             />
           ) : null}
         </>
-      ) : null}
-
-      {recommendationVisible ? (
-        <div
-          role="status"
-          className="flex items-start justify-between gap-3 rounded-sm border border-primary/30 bg-card px-4 py-3 text-body shadow-sm"
-        >
-          <div>
-            <p className="font-medium text-primary">Notice</p>
-            <p className="mt-1 text-muted-foreground">
-              Recommendation: upload and process one calendar month at a time. Mixing
-              multiple months in a single run can confuse period matching and make
-              results harder to review.
-            </p>
-          </div>
-          <button
-            type="button"
-            className="rounded-sm p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-            aria-label="Dismiss recommendation"
-            onClick={() => setRecommendationVisible(false)}
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
       ) : null}
 
       {error ? (
@@ -856,32 +1028,101 @@ export function ExceptionPipelinePage() {
               value={String(year)}
               onChange={(value) => {
                 setYear(Number(value))
+                setSelectedMonths([month])
+                setRuns([])
                 setRunDisplayName('')
               }}
               placeholder="Year"
               searchPlaceholder="Search year…"
             />
           </label>
-          <label className="w-[7.5rem] space-y-1">
-            <span className="block text-small text-muted-foreground">Month</span>
-            <SearchableSelect
-              options={MONTHS.map((m) => ({
-                value: String(m.value),
-                label: m.label,
-              }))}
-              value={String(month)}
-              onChange={(value) => {
-                setMonth(Number(value))
-                setRunDisplayName('')
-              }}
-              placeholder="Month"
-              searchPlaceholder="Search month…"
-            />
-          </label>
+          <div className="w-full space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-small text-muted-foreground">
+                Months to include for {year} (select one or more)
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!coverage.some((item) => Number(item.year) === Number(year))}
+                onClick={() => {
+                  const stored = coverage
+                    .filter((item) => Number(item.year) === Number(year))
+                    .map((item) => Number(item.month))
+                  if (stored.length) {
+                    setSelectedMonths(stored)
+                    setMonth(stored[0])
+                  }
+                }}
+              >
+                Select months with files
+              </Button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {MONTHS.map((item) => {
+                const selected = selectedMonths.includes(item.value)
+                const stored = coverage.find(
+                  (entry) =>
+                    Number(entry.year) === Number(year) &&
+                    Number(entry.month) === item.value,
+                )
+                return (
+                  <Button
+                    key={item.value}
+                    type="button"
+                    size="sm"
+                    variant={selected ? 'default' : 'outline'}
+                    aria-pressed={selected}
+                    onClick={() => {
+                      if (selected) {
+                        if (selectedMonths.length === 1) return
+                        const next = selectedMonths.filter((value) => value !== item.value)
+                        setSelectedMonths(next)
+                        if (month === item.value) setMonth(next[0])
+                      } else {
+                        setMonth(item.value)
+                        setSelectedMonths(
+                          [...selectedMonths, item.value].sort((left, right) => left - right),
+                        )
+                      }
+                      setRunDisplayName('')
+                    }}
+                  >
+                    {item.label}
+                    {stored ? ` · ${stored.file_count}` : ''}
+                  </Button>
+                )
+              })}
+            </div>
+            {plazaIdentifier ? (
+              <p className="text-small text-muted-foreground">
+                {coverage.length
+                  ? `Stored files span ${formatCoverageDuration(coverage)} (${coverage.reduce((sum, item) => sum + Number(item.file_count || 0), 0)} files).`
+                  : 'No stored monthly files for this plaza yet.'}
+              </p>
+            ) : null}
+            {selectedMonths.length ? (
+              <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2">
+                <span className="text-small text-muted-foreground">Manage files for:</span>
+                {selectedMonths.map((selectedMonth) => (
+                  <Button
+                    key={selectedMonth}
+                    type="button"
+                    size="sm"
+                    variant={month === selectedMonth ? 'secondary' : 'ghost'}
+                    onClick={() => setMonth(selectedMonth)}
+                  >
+                    {MONTHS[selectedMonth - 1].label} {year}
+                  </Button>
+                ))}
+              </div>
+            ) : null}
+          </div>
           {plazaIdentifier && periodLoading ? (
             <p className="flex items-center gap-2 text-small text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
-              Loading files for this plaza and month…
+              Loading files for the selected months…
             </p>
           ) : null}
           {plazaIdentifier && !periodLoading ? (
@@ -898,28 +1139,29 @@ export function ExceptionPipelinePage() {
         <CardHeader>
           <CardTitle>Shared input files</CardTitle>
           <CardDescription>
-            Each input accepts multiple files. Stage adds and removals, then
-            click Save — or use Fetch from IDR to pull files into these slots.
-            Scraped vehicle/permit is optional. To-plaza VRN is separate from
-            this plaza&apos;s VRN.
+            Files are stored against the month shown in “Manage files for”.
+            Upload the corresponding month&apos;s inputs in each selected month,
+            then Save. Fetch from IDR also applies to the active month. Scraped
+            vehicle/permit is optional. To-plaza VRN is separate from this
+            plaza&apos;s VRN.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           {!plazaIdentifier ? (
             <p className="text-small text-muted-foreground">
-              Select a plaza and month to load existing files.
+              Select a plaza and month or months to load existing files.
             </p>
           ) : null}
           {plazaIdentifier && periodLoading ? (
             <div className="flex flex-col items-center justify-center gap-3 py-10 text-muted-foreground">
               <Loader2 className="h-8 w-8 animate-spin text-primary" />
-              <p className="text-body">Fetching saved files for this month…</p>
+              <p className="text-body">Fetching saved files for the selected months…</p>
             </div>
           ) : null}
           {plazaIdentifier && !periodLoading
             ? uploadSlots.map((slot) => {
             const uploaded = (period?.files || []).filter((f) => f.slot === slot.key)
-            const pending = pendingBySlot[slot.key] || []
+            const pending = activePendingBySlot[slot.key] || []
             return (
               <div key={slot.key} className="rounded-sm border border-border p-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1031,7 +1273,7 @@ export function ExceptionPipelinePage() {
             <>
               {(period?.files || []).some((f) => f.slot === 'full_exempt_final') ? (
                 <p className="text-small text-muted-foreground">
-                  Full Exempt final is registered for this month — E15 can run.
+                  Full Exempt final is registered for {MONTHS[month - 1].label} {year}.
                 </p>
               ) : null}
               <Button
@@ -1069,8 +1311,8 @@ export function ExceptionPipelinePage() {
             <CardTitle>Checks to run</CardTitle>
             <CardDescription>
               Save files first. Each check unlocks when its required files for
-              this month are present. Plaza analytics is optional and selected by
-              default when VRN/ETC are available.
+              every selected month are present. Plaza analytics runs once per
+              selected month when VRN/ETC files are available.
             </CardDescription>
           </div>
           <Button
@@ -1139,28 +1381,28 @@ export function ExceptionPipelinePage() {
                   : []
                 let statusText = 'Ready'
                 if (e15NeedsExempt && e15MissingOther.length) {
-                  statusText = `Missing: ${e15MissingOther.map(slotLabel).join(', ')}. No Full Exempt file for this month.`
+                  statusText = `Missing: ${e15MissingOther.map(slotLabel).join(', ')}. No Full Exempt file for one or more selected months.`
                 } else if (
                   e15NeedsExempt &&
                   selectedCodes.includes(E15_CODE) &&
                   selectedCodes.includes(FULL_EXEMPT_CODE)
                 ) {
-                  statusText = 'E15 will run after Full Exempt finishes for this month.'
+                  statusText = 'E15 will run after Full Exempt finishes for each selected month.'
                 } else if (e15NeedsExempt && !fullExemptProgram?.enabled) {
                   const need = (fullExemptProgram?.missing_slots || [])
                     .map(slotLabel)
                     .join(', ')
                   statusText = need
-                    ? `No Full Exempt file for this month. Full Exempt also needs: ${need}`
-                    : 'No Full Exempt file for this month. Run Exempt Query — Full Process as well.'
+                    ? `No Full Exempt file for one or more selected months. Full Exempt also needs: ${need}`
+                    : 'No Full Exempt file for one or more selected months. Run Exempt Query — Full Process as well.'
                 } else if (e15NeedsExempt) {
                   statusText =
-                    'No Full Exempt file for this month. Select E15 to run Full Exempt as well.'
+                    'No Full Exempt file for one or more selected months. Select E15 to run Full Exempt as well.'
                 } else if (!p.enabled) {
                   statusText = `Missing: ${(p.missing_slots || []).map(slotLabel).join(', ') || 'inputs'}`
                 } else if (p.code === FULL_EXEMPT_CODE && ratesBlockRun) {
                   statusText =
-                    'A Rates workbook covering this month is required. Upload or attach one with Configure rates and other files.'
+                    'A Rates workbook covering every selected month is required. Upload or attach one with Configure rates and other files.'
                 } else if (
                   p.code === 'e05' &&
                   !(period?.files || []).some((f) => f.slot === 'scraped') &&
@@ -1232,7 +1474,7 @@ export function ExceptionPipelinePage() {
                   maxLength={160}
                   value={runDisplayName}
                   onChange={(event) => setRunDisplayName(event.target.value)}
-                  disabled={busy || Boolean(batch?.batch_uuid)}
+                  disabled={busy || selectedRunActive || selectedRunInterrupted}
                   placeholder="Enter a name to identify this run"
                   className="h-10 w-full rounded-sm border border-input bg-background px-3 text-body"
                 />
@@ -1243,7 +1485,7 @@ export function ExceptionPipelinePage() {
               <div className="flex flex-wrap gap-2">
                 <Button
                   type="button"
-                  disabled={busy || !canStart || batchActive || interruptedBatch || periodLoading}
+                  disabled={busy || !canStart || periodLoading}
                   onClick={handleStart}
                 >
                   {starting ? (
@@ -1255,123 +1497,108 @@ export function ExceptionPipelinePage() {
                     'Start process'
                   )}
                 </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={busy || !batchActive}
-                  onClick={() => setStopConfirmOpen(true)}
-                >
-                  Stop
-                </Button>
               </div>
             </>
           )}
         </CardContent>
       </Card>
 
-      {batch ? (
-        <Card>
-          <CardHeader>
-            <CardTitle>Run status</CardTitle>
-            <CardDescription>
-              {batch.display_name ? `${batch.display_name} · ` : ''}
-              {batch.batch_uuid} · {batch.status}
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            {starting || batch.status === 'starting' ? (
-              <p className="flex items-center gap-2 text-body">
-                <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                Starting process… Downloading input files…
-              </p>
-            ) : (
-              <p className="text-body">{batch.progress_message}</p>
-            )}
-            {batch.analytics ? (
-              <div className="rounded-sm border border-border/70 bg-muted/30 px-3 py-2 text-small">
-                <p className="flex items-center gap-2 font-medium">
-                  {['queued', 'running'].includes(
-                    String(batch.analytics.status || ''),
-                  ) ? (
-                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+      {selectedRunBatches.length ? (
+        <div className="space-y-3">
+          {selectedRunBatches.map((run) => {
+            const runActive = batchIsActive(run)
+            const runInterrupted = String(run.status || '') === 'interrupted'
+            return (
+              <Card key={run.batch_uuid}>
+                <CardHeader>
+                  <CardTitle>
+                    Run status — {MONTHS[Number(run.month) - 1]?.label} {run.year}
+                  </CardTitle>
+                  <CardDescription>
+                    {run.display_name ? `${run.display_name} · ` : ''}
+                    {run.batch_uuid} · {run.status}
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-2">
+                  {starting || run.status === 'starting' ? (
+                    <p className="flex items-center gap-2 text-body">
+                      <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                      Starting process… Downloading input files…
+                    </p>
+                  ) : (
+                    <p className="text-body">{run.progress_message}</p>
+                  )}
+                  {run.analytics ? (
+                    <div className="rounded-sm border border-border/70 bg-muted/30 px-3 py-2 text-small">
+                      <p className="flex items-center gap-2 font-medium">
+                        {['queued', 'running'].includes(String(run.analytics.status || '')) ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        ) : null}
+                        <span>
+                          {run.analytics.label || 'Plaza analytics'}: {stepStatusText(run.analytics)}
+                          {run.analytics.error_message ? ` — ${run.analytics.error_message}` : ''}
+                          {formatRuntimeHoursMinutes(run.analytics.total_runtime_seconds)
+                            ? ` · Runtime ${formatRuntimeHoursMinutes(run.analytics.total_runtime_seconds)}`
+                            : ''}
+                        </span>
+                      </p>
+                    </div>
                   ) : null}
-                  <span>
-                    {batch.analytics.label || 'Plaza analytics'}:{' '}
-                    {stepStatusText(batch.analytics)}
-                    {batch.analytics.error_message
-                      ? ` — ${batch.analytics.error_message}`
-                      : ''}
-                    {formatRuntimeHoursMinutes(batch.analytics.total_runtime_seconds)
-                      ? ` · Runtime ${formatRuntimeHoursMinutes(batch.analytics.total_runtime_seconds)}`
-                      : ''}
-                  </span>
-                </p>
-              </div>
-            ) : null}
-            {(batch.steps || []).map((s) => {
-              const stepBusy = ['queued', 'running', 'starting'].includes(
-                String(s.status || ''),
-              )
-              return (
-              <div key={s.program_code} className="space-y-2 text-small">
-                <p className="flex items-center gap-2">
-                  {stepBusy ? (
-                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                  ) : null}
-                  <span>
-                    {s.program_code}: {stepStatusText(s)}
-                    {s.error_message ? ` — ${s.error_message}` : ''}
-                    {formatRuntimeHoursMinutes(s.total_runtime_seconds)
-                      ? ` · Runtime ${formatRuntimeHoursMinutes(s.total_runtime_seconds)}`
-                      : ''}
-                  </span>
-                </p>
-                {s.status === 'succeeded' &&
-                s.child_job_uuid &&
-                !publishExceptionResults ? (
-                  <LocalOutputDownloads
-                    jobUuid={s.child_job_uuid}
-                    enabled
-                    title={`${s.program_code} output files`}
-                  />
-                ) : null}
-              </div>
-              )
-            })}
-            {batchActive ? (
-              <Button
-                type="button"
-                variant="outline"
-                disabled={busy}
-                onClick={() => setStopConfirmOpen(true)}
-              >
-                Stop
-              </Button>
-            ) : null}
-          </CardContent>
-        </Card>
-      ) : null}
-
-      <Dialog
-        open={interruptedBatch}
-        onClose={() => {}}
-        title="This process was stopped when the server closed"
-        description="It was still running. Run it again, or remove it. Uploaded files stay either way. It will not start on its own."
-      >
-        <div className="flex flex-wrap justify-end gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={busy}
-            onClick={handleRemoveInterrupted}
-          >
-            Remove
-          </Button>
-          <Button type="button" disabled={busy} onClick={handleResumeInterrupted}>
-            Run again
-          </Button>
+                  {(run.steps || []).map((step) => {
+                    const stepBusy = ['queued', 'running', 'starting'].includes(String(step.status || ''))
+                    return (
+                      <div key={step.program_code} className="space-y-2 text-small">
+                        <p className="flex items-center gap-2">
+                          {stepBusy ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : null}
+                          <span>
+                            {step.program_code}: {stepStatusText(step)}
+                            {step.error_message ? ` — ${step.error_message}` : ''}
+                            {formatRuntimeHoursMinutes(step.total_runtime_seconds)
+                              ? ` · Runtime ${formatRuntimeHoursMinutes(step.total_runtime_seconds)}`
+                              : ''}
+                          </span>
+                        </p>
+                        {step.status === 'succeeded' && step.child_job_uuid && !publishExceptionResults ? (
+                          <LocalOutputDownloads
+                            jobUuid={step.child_job_uuid}
+                            enabled
+                            title={`${step.program_code} output files`}
+                          />
+                        ) : null}
+                      </div>
+                    )
+                  })}
+                  <div className="flex flex-wrap gap-2">
+                    {runInterrupted ? (
+                      <>
+                        <Button type="button" variant="outline" disabled={busy} onClick={() => handleRemoveInterrupted(run.batch_uuid)}>
+                          Remove run
+                        </Button>
+                        <Button type="button" disabled={busy} onClick={() => handleResumeInterrupted(run.batch_uuid)}>
+                          Run again
+                        </Button>
+                      </>
+                    ) : null}
+                    {runActive ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => {
+                          setActionBatchUuid(run.batch_uuid)
+                          setStopConfirmOpen(true)
+                        }}
+                      >
+                        Stop
+                      </Button>
+                    ) : null}
+                  </div>
+                </CardContent>
+              </Card>
+            )
+          })}
         </div>
-      </Dialog>
+      ) : null}
 
       <Dialog
         open={stopConfirmOpen}
@@ -1379,7 +1606,7 @@ export function ExceptionPipelinePage() {
           if (!busy) setStopConfirmOpen(false)
         }}
         title="Stop this process?"
-        description="All in-progress work for this run will be discarded. Uploaded input files will remain available for this plaza and month."
+        description={`In-progress work for ${actionRun ? `${MONTHS[Number(actionRun.month) - 1]?.label} ${actionRun.year}` : 'this run'} will be discarded. Uploaded input files will remain available.`}
       >
         <div className="flex flex-wrap justify-end gap-2">
           <Button
@@ -1391,7 +1618,7 @@ export function ExceptionPipelinePage() {
             Cancel
           </Button>
           <Button type="button" disabled={busy} onClick={handleStopConfirm}>
-            Stop all processes
+            Stop this monthly run
           </Button>
         </div>
       </Dialog>
@@ -1401,11 +1628,11 @@ export function ExceptionPipelinePage() {
         onClose={() => {
           if (!busy) closeExemptPrompt()
         }}
-        title="Run Full Exempt for this month?"
+        title="Run Full Exempt for the selected months?"
         description={
           fullExemptProgram?.enabled
-            ? 'No Full Exempt file is stored for this month. E15 needs that file. Run Exempt Query — Full Process in this same process. E15 will start after it finishes.'
-            : `No Full Exempt file is stored for this month. E15 needs that file. Upload the Full Exempt files first${
+            ? 'At least one selected month has no Full Exempt file. E15 needs a file for every month. Run Exempt Query — Full Process in this process. E15 will start after it finishes.'
+            : `At least one selected month has no Full Exempt file. E15 needs a file for every month. Upload the Full Exempt files first${
                 (fullExemptProgram?.missing_slots || []).length
                   ? `: ${(fullExemptProgram?.missing_slots || []).map(slotLabel).join(', ')}`
                   : ''

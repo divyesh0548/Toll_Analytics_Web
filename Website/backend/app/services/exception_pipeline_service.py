@@ -113,6 +113,41 @@ def present_slots_for_period(plaza_identifier: str, year: int, month: int) -> se
     return {str(r[0]) for r in rows if r and r[0]}
 
 
+def plaza_period_coverage(plaza_identifier: str) -> list[dict]:
+    """Summarize which month periods have stored files for a plaza."""
+    rows = (
+        PlazaMonthlyExceptionInput.query.filter_by(
+            plaza_identifier=str(plaza_identifier).strip(),
+        )
+        .with_entities(
+            PlazaMonthlyExceptionInput.year,
+            PlazaMonthlyExceptionInput.month,
+            PlazaMonthlyExceptionInput.slot,
+        )
+        .order_by(
+            PlazaMonthlyExceptionInput.year.asc(),
+            PlazaMonthlyExceptionInput.month.asc(),
+        )
+        .all()
+    )
+    by_period: dict[tuple[int, int], dict] = {}
+    for year, month, slot in rows:
+        key = (int(year), int(month))
+        entry = by_period.setdefault(
+            key,
+            {"year": key[0], "month": key[1], "file_count": 0, "slots": set()},
+        )
+        entry["file_count"] += 1
+        entry["slots"].add(str(slot))
+    return [
+        {
+            **entry,
+            "slots": sorted(entry["slots"]),
+        }
+        for _, entry in sorted(by_period.items())
+    ]
+
+
 def period_status(
     plaza_identifier: str,
     year: int,

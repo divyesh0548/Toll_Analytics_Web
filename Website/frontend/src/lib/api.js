@@ -259,6 +259,11 @@ export function getExceptionPipelinePeriod({
   return request(`/api/exception-pipeline/period?${params.toString()}`)
 }
 
+export function getExceptionPipelinePeriods(plazaIdentifier) {
+  const params = new URLSearchParams({ plaza_identifier: plazaIdentifier || '' })
+  return request(`/api/exception-pipeline/periods?${params.toString()}`)
+}
+
 export async function uploadExceptionPipelineInput({
   plazaIdentifier,
   year,

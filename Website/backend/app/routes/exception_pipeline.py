@@ -23,6 +23,7 @@ from app.services.exception_job_s3 import (
 from app.services.exception_pipeline_service import (
     cancel_batch,
     create_batch,
+    plaza_period_coverage,
     period_status,
     resume_interrupted_batch,
     start_batch,
@@ -102,6 +103,18 @@ def get_period():
             include_scrape_preview=include_scrape_preview,
         )
     )
+
+
+@exception_pipeline_bp.get("/periods")
+def get_period_coverage():
+    plaza_identifier = (request.args.get("plaza_identifier") or "").strip()
+    if not plaza_identifier:
+        return jsonify({"error": "plaza_identifier is required"}), 400
+    if Plaza.query.filter_by(plaza_identifier=plaza_identifier).first() is None:
+        return jsonify({"error": "Plaza not found"}), 404
+    periods = plaza_period_coverage(plaza_identifier)
+    log_ok(f"pipeline period coverage {plaza_identifier} periods={len(periods)}")
+    return jsonify({"plaza_identifier": plaza_identifier, "periods": periods})
 
 
 @exception_pipeline_bp.post("/inputs/presign")
