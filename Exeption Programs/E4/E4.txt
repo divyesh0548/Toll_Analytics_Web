@@ -1,4 +1,5 @@
-Input files : MP.LT pass file, VRN file, Rate file
+Pass input folder: MP/LT pass files only. POS Details workbooks in this folder are skipped.
+VRN and Rate files are used separately by the pipeline.
 
 1. First merge MP/LT pass file. Remove rows with these conditions Pass type = MP and NPCI Vechicle class == VC4/ Car/Jeep/Van.
 

@@ -1362,17 +1362,29 @@ export function ExceptionUploadsPage() {
                                   className="flex items-center justify-between gap-2 text-body"
                                 >
                                   <span className="truncate">{file.original_file_name}</span>
-                                  {canEdit ? (
+                                  <div className="flex shrink-0 items-center gap-1">
                                     <Button
                                       type="button"
-                                      variant="ghost"
+                                      variant="outline"
                                       size="sm"
                                       disabled={busy}
-                                      onClick={() => handleDeleteFile(file.id)}
+                                      onClick={() => handleDownloadJobFile(file.id)}
                                     >
-                                      Change
+                                      <Download className="h-3.5 w-3.5" />
+                                      Download
                                     </Button>
-                                  ) : null}
+                                    {canEdit ? (
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="sm"
+                                        disabled={busy}
+                                        onClick={() => handleDeleteFile(file.id)}
+                                      >
+                                        Change
+                                      </Button>
+                                    ) : null}
+                                  </div>
                                 </div>
                               ))}
                             </div>
@@ -1465,17 +1477,29 @@ export function ExceptionUploadsPage() {
                                   className="flex items-center justify-between gap-2 text-body"
                                 >
                                   <span className="truncate">{file.original_file_name}</span>
-                                  {canEdit ? (
+                                  <div className="flex shrink-0 items-center gap-1">
                                     <Button
                                       type="button"
-                                      variant="ghost"
+                                      variant="outline"
                                       size="sm"
                                       disabled={busy}
-                                      onClick={() => handleDeleteFile(file.id)}
+                                      onClick={() => handleDownloadJobFile(file.id)}
                                     >
-                                      Change
+                                      <Download className="h-3.5 w-3.5" />
+                                      Download
                                     </Button>
-                                  ) : null}
+                                    {canEdit ? (
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="sm"
+                                        disabled={busy}
+                                        onClick={() => handleDeleteFile(file.id)}
+                                      >
+                                        Change
+                                      </Button>
+                                    ) : null}
+                                  </div>
                                 </div>
                               ))}
                             </div>
@@ -1711,18 +1735,32 @@ export function ExceptionUploadsPage() {
                                     </span>
                                   ) : null}
                                 </div>
-                                {canEdit ? (
+                                <div className="flex shrink-0 items-center gap-1">
                                   <Button
                                     type="button"
                                     variant="ghost"
                                     size="icon"
                                     disabled={busy}
-                                    onClick={() => handleDeleteFile(file.id)}
-                                    aria-label="Remove file"
+                                    onClick={() => handleDownloadJobFile(file.id)}
+                                    aria-label="Download file"
+                                    title="Download file"
                                   >
-                                    <Trash2 className="h-4 w-4" />
+                                    <Download className="h-4 w-4" />
                                   </Button>
-                                ) : null}
+                                  {canEdit ? (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon"
+                                      disabled={busy}
+                                      onClick={() => handleDeleteFile(file.id)}
+                                      aria-label="Remove file"
+                                      title="Remove file"
+                                    >
+                                      <Trash2 className="h-4 w-4" />
+                                    </Button>
+                                  ) : null}
+                                </div>
                               </li>
                             ))}
                           </ul>

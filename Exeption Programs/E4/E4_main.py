@@ -463,6 +463,17 @@ def merge_pass_folder(config: dict) -> tuple[Path, pd.DataFrame, list[tuple[int,
     if not files:
         raise FileNotFoundError(f"No Pass files found in: {folder}")
 
+    pos_details_files = [
+        path for path in files if "posdetails" in _normalize_header_key(path.stem)
+    ]
+    files = [path for path in files if path not in pos_details_files]
+    for path in pos_details_files:
+        print(f"Skipping POS Details workbook (not a pass input): {path.name}")
+    if not files:
+        raise FileNotFoundError(
+            f"No Pass files found in {folder} after excluding POS Details workbooks."
+        )
+
     keywords = config.get("header_keywords") or []
     if not keywords:
         raise RuntimeError("header_keywords is empty in config.json")
