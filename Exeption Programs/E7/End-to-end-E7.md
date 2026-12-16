@@ -4,7 +4,7 @@ What this program does: finds **local passes** issued for **VC4** (car/jeep clas
 
 In short: read pass Excel/CSV files → keep **VC4** only → count calendar months between start and end effective dates → **Loss = Months × 360 − Issuance Fees** (only when &gt; 0) → write monthly summary → upsert `audit_exception_metrics`.
 
-Settings live in **`e7_config.json`**. Column names and the monthly rate come from that file. If something changes, edit the JSON on disk.
+Calculation settings and fallback column labels live in **`e7_config.json`**. Pass start-date and end-date header aliases are loaded from the Website database mapping config (`pass_start_date` and `pass_end_date`). The JSON labels remain fallback aliases.
 
 ---
 
@@ -19,7 +19,7 @@ At the top of **Main_E7.py**, set:
 
 Also needed:
 
-- `Website/backend/.env` — analytics DB login (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` / `ANALYTICS_DB_NAME` / `NHIT_DB`)
+- `Website/backend/.env` — analytics DB login (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` / `ANALYTICS_DB_NAME` / `NHIT_DB`); E07 uses it for both metrics and pass-date aliases
 
 Then run:
 
@@ -36,7 +36,8 @@ There is no separate “DB-only” script. Metrics are updated every successful 
 | File | What it does |
 |------|----------------|
 | `Main_E7.py` | Runs the full flow (read → filter → Loss → CSV → DB) |
-| `e7_config.json` | Column names, VC4 value, monthly rate |
+| `e7_config.json` | Calculation settings, VC4 value, monthly rate, and fallback header labels |
+| Website mapping config | Alternative pass start/end date header names, stored under `pass_start_date` and `pass_end_date` |
 | `Website/backend/.env` | Analytics DB connection for metrics |
 
 **Files written under `output/`:**
@@ -75,7 +76,7 @@ There is no separate “DB-only” script. Metrics are updated every successful 
 
 ### 1. Load config and list pass files
 
-- Reads `e7_config.json` and checks that all required keys exist.
+- Reads `e7_config.json`, loads pass start/end date aliases from the Website database, and checks that required settings exist.
 - Lists every `.xlsx` / `.xls` / `.xlsm` / `.csv` in `PASS_INPUT_FOLDER` (skips Excel lock files `~$…`).
 - Fails if the folder is missing or empty.
 
@@ -86,7 +87,7 @@ There is no separate “DB-only” script. Metrics are updated every successful 
 For each file:
 
 1. Load as text (no type guessing), **sheet 0** for Excel.
-2. Scan the first **25** rows for a header that matches at least **3** of the configured column names:
+2. Scan the first **25** rows for a header that matches at least **3** configured fields. For pass start/end dates, any alias in the Website mapping config can match:
    - `NPCI Vehicle Class`
    - `Start Effective Date`
    - `End Effective Date`

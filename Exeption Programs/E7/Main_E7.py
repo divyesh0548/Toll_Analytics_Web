@@ -171,6 +171,26 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         raise FileNotFoundError(f"Config not found: {path}")
     with path.open(encoding="utf-8") as handle:
         config = json.load(handle)
+
+    # E7's legacy JSON stores one expected header per field. Add temporary
+    # alias-list keys so the shared mapping loader can provide every website
+    # configured pass-date alias, with the JSON header retained as a fallback.
+    config["pass_start_date_column_names"] = [
+        str(config.get("start_effective_date") or "").strip()
+    ]
+    config["pass_end_date_column_names"] = [
+        str(config.get("end_effective_date") or "").strip()
+    ]
+    from common.mapping_store import overlay_shared_config
+
+    config = overlay_shared_config(config)
+    config["start_effective_date_aliases"] = config.pop(
+        "pass_start_date_column_names"
+    )
+    config["end_effective_date_aliases"] = config.pop(
+        "pass_end_date_column_names"
+    )
+
     text_keys = (
         *INPUT_COLUMN_KEYS,
         "loss",
@@ -189,6 +209,22 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
 
 def column_name(config: dict, key: str) -> str:
     return str(config[key]).strip()
+
+
+def column_aliases(config: dict, key: str) -> list[str]:
+    """Return DB-backed pass-date aliases, or the configured single header."""
+    aliases_key = {
+        "start_effective_date": "start_effective_date_aliases",
+        "end_effective_date": "end_effective_date_aliases",
+    }.get(key)
+    aliases = config.get(aliases_key) if aliases_key else None
+    if not isinstance(aliases, list):
+        aliases = []
+    aliases = [str(alias).strip() for alias in aliases if str(alias).strip()]
+    fallback = column_name(config, key)
+    if fallback and _header_key(fallback) not in {_header_key(a) for a in aliases}:
+        aliases.append(fallback)
+    return aliases or [fallback]
 
 
 def resolve_column(headers: list[str], aliases: list[str]) -> str | None:
@@ -223,28 +259,33 @@ def list_pass_files(folder: Path) -> list[Path]:
     return files
 
 
-def detect_header_row(df_raw: pd.DataFrame, keywords: list[str]) -> int:
-    keyword_keys = {_header_key(keyword) for keyword in keywords}
-    min_matches = min(3, len(keyword_keys))
+def detect_header_row(df_raw: pd.DataFrame, keyword_groups: list[list[str]]) -> int:
+    normalized_groups = [
+        {_header_key(alias) for alias in group if _header_key(alias)}
+        for group in keyword_groups
+    ]
+    normalized_groups = [group for group in normalized_groups if group]
+    min_matches = min(3, len(normalized_groups))
     limit = min(HEADER_SCAN_ROWS, len(df_raw))
     best_idx = None
     best_score = -1
     for row_idx in range(limit):
         cells = {_header_key(value) for value in df_raw.iloc[row_idx].tolist()}
         cells.discard("")
-        score = sum(1 for key in keyword_keys if key in cells)
+        # Count a field once even if the config contains several aliases for it.
+        score = sum(1 for group in normalized_groups if group.intersection(cells))
         if score > best_score:
             best_score = score
             best_idx = row_idx
     if best_idx is None or best_score < min_matches:
         raise ValueError(
-            f"Header row not detected (need >= {min_matches} keyword matches; "
+            f"Header row not detected (need >= {min_matches} field matches; "
             f"best score={best_score})."
         )
     return best_idx
 
 
-def read_pass_file(path: Path, keywords: list[str]) -> pd.DataFrame:
+def read_pass_file(path: Path, keyword_groups: list[list[str]]) -> pd.DataFrame:
     print(f"Reading: {path.name}")
     if path.suffix.lower() == ".csv":
         with path.open(encoding="utf-8-sig", newline="") as source:
@@ -256,7 +297,7 @@ def read_pass_file(path: Path, keywords: list[str]) -> pd.DataFrame:
         raw = pd.read_excel(path, sheet_name=0, header=None, dtype=str)
     if raw.empty:
         raise ValueError(f"File is empty: {path.name}")
-    header_idx = detect_header_row(raw, keywords)
+    header_idx = detect_header_row(raw, keyword_groups)
     headers = [_header_cell(value) for value in raw.iloc[header_idx].tolist()]
     while headers and headers[-1] == "":
         headers.pop()
@@ -289,13 +330,11 @@ def require_columns(df: pd.DataFrame, config: dict) -> dict[str, str]:
             "Issuance Fees",
         ],
     }
-    found = {
-        key: resolve_column(
-            headers,
-            [column_name(config, key), *(alias_extra.get(key) or [])],
-        )
-        for key in INPUT_COLUMN_KEYS
-    }
+    found = {}
+    for key in INPUT_COLUMN_KEYS:
+        aliases = column_aliases(config, key)
+        aliases.extend(alias_extra.get(key) or [])
+        found[key] = resolve_column(headers, aliases)
     missing = [column_name(config, key) for key, column in found.items() if column is None]
     if missing:
         raise RuntimeError(
@@ -947,9 +986,17 @@ def main() -> int:
     print("=" * 60)
 
     config = load_config()
-    keywords = [column_name(config, key) for key in INPUT_COLUMN_KEYS]
+    keyword_groups = [column_aliases(config, key) for key in INPUT_COLUMN_KEYS]
+    print(
+        "Pass start-date aliases: "
+        f"{config['start_effective_date_aliases']}"
+    )
+    print(
+        "Pass end-date aliases: "
+        f"{config['end_effective_date_aliases']}"
+    )
     folder = Path(PASS_INPUT_FOLDER)
-    frames = [read_pass_file(path, keywords) for path in list_pass_files(folder)]
+    frames = [read_pass_file(path, keyword_groups) for path in list_pass_files(folder)]
     merged = pd.concat(frames, ignore_index=True)
     print(f"Merged pass rows: {len(merged)}")
     columns = require_columns(merged, config)

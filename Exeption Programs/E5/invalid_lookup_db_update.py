@@ -208,18 +208,21 @@ def aggregate_invalid_lookup_workbook(
         path = Path(workbook)
         if not path.is_file():
             raise FileNotFoundError(f"Output workbook not found: {path}")
-        xl = pd.ExcelFile(path)
-        name_lookup = {str(n).strip().casefold(): n for n in xl.sheet_names}
-        sheets = {}
-        for wanted in (SHEET_UPTO_LCV, SHEET_TWO_AXLE):
-            hit = name_lookup.get(wanted.casefold())
-            if hit is None:
-                print(f"WARNING: sheet {wanted!r} missing — treating as empty")
-                sheets[wanted] = pd.DataFrame()
-            else:
-                sheets[wanted] = _normalize_columns(
-                    pd.read_excel(path, sheet_name=hit, dtype=object)
-                )
+        # Explicitly close the Excel archive. This script is also called by
+        # the output recovery utility, which removes its temporary folder as
+        # soon as aggregation returns; an open reader prevents that on Windows.
+        with pd.ExcelFile(path) as xl:
+            name_lookup = {str(n).strip().casefold(): n for n in xl.sheet_names}
+            sheets = {}
+            for wanted in (SHEET_UPTO_LCV, SHEET_TWO_AXLE):
+                hit = name_lookup.get(wanted.casefold())
+                if hit is None:
+                    print(f"WARNING: sheet {wanted!r} missing — treating as empty")
+                    sheets[wanted] = pd.DataFrame()
+                else:
+                    sheets[wanted] = _normalize_columns(
+                        xl.parse(sheet_name=hit, dtype=object)
+                    )
         source = str(path)
 
     print(f"Aggregating Impact by month from: {source}")
