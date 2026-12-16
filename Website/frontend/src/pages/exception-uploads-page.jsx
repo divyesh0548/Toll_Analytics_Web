@@ -41,7 +41,11 @@ import {
   resumeInterruptedJob,
   uploadExceptionJobFile,
 } from '@/lib/api'
-import { cn, formatLocalDateTime } from '@/lib/utils'
+import {
+  cn,
+  formatLocalDateTime,
+  formatRuntimeHoursMinutes,
+} from '@/lib/utils'
 
 const PROGRAM_SHORT = {
   full_exempt_e1_e2_e3_e13_e14: 'Exempt Query',
@@ -1319,6 +1323,11 @@ export function ExceptionUploadsPage() {
                     <code className="text-small text-muted-foreground">
                       {activeJob.job_uuid.slice(0, 8)}…
                     </code>
+                    {formatRuntimeHoursMinutes(activeJob.total_runtime_seconds) ? (
+                      <span className="text-small text-muted-foreground">
+                        Runtime: {formatRuntimeHoursMinutes(activeJob.total_runtime_seconds)}
+                      </span>
+                    ) : null}
                   </div>
 
                   {visibleInputSlots.map((slot) => {
@@ -1979,6 +1988,7 @@ export function ExceptionUploadsPage() {
               ) : (
                 recentJobs.map((job) => {
                   const selected = selectedJobUuids.has(job.job_uuid)
+                  const runtime = formatRuntimeHoursMinutes(job.total_runtime_seconds)
                   return (
                     <div
                       key={job.job_uuid}
@@ -2016,6 +2026,7 @@ export function ExceptionUploadsPage() {
                             <p className="truncate text-body">{jobDisplayName(job)}</p>
                             <p className="truncate text-small text-muted-foreground">
                               {job.pipeline_plaza_key} · {job.job_uuid.slice(0, 8)}
+                              {runtime ? ` · Runtime ${runtime}` : ''}
                             </p>
                           </div>
                           <span

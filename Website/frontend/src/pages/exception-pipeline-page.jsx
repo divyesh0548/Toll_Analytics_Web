@@ -27,6 +27,7 @@ import {
   resumeInterruptedPipelineBatch,
   uploadExceptionPipelineInput,
 } from '@/lib/api'
+import { formatRuntimeHoursMinutes } from '@/lib/utils'
 
 function batchIsActive(batch) {
   if (!batch) return false
@@ -1300,6 +1301,9 @@ export function ExceptionPipelinePage() {
                     {batch.analytics.error_message
                       ? ` — ${batch.analytics.error_message}`
                       : ''}
+                    {formatRuntimeHoursMinutes(batch.analytics.total_runtime_seconds)
+                      ? ` · Runtime ${formatRuntimeHoursMinutes(batch.analytics.total_runtime_seconds)}`
+                      : ''}
                   </span>
                 </p>
               </div>
@@ -1317,6 +1321,9 @@ export function ExceptionPipelinePage() {
                   <span>
                     {s.program_code}: {stepStatusText(s)}
                     {s.error_message ? ` — ${s.error_message}` : ''}
+                    {formatRuntimeHoursMinutes(s.total_runtime_seconds)
+                      ? ` · Runtime ${formatRuntimeHoursMinutes(s.total_runtime_seconds)}`
+                      : ''}
                   </span>
                 </p>
                 {s.status === 'succeeded' &&

@@ -64,6 +64,8 @@ class ExceptionJob(db.Model):
     created_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     started_at = db.Column(db.DateTime(timezone=True), nullable=True)
     finished_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    # Exact duration for the most recent completed attempt; UI formats as h/m.
+    total_runtime_seconds = db.Column(db.Integer, nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_utc_now)
     updated_at = db.Column(
         db.DateTime(timezone=True),
@@ -79,6 +81,21 @@ class ExceptionJob(db.Model):
         order_by="ExceptionJobFile.id",
     )
     plaza = db.relationship("Plaza", foreign_keys=[plaza_identifier])
+
+    def update_total_runtime(self) -> None:
+        """Record elapsed wall time once this attempt has a finish timestamp."""
+        if self.started_at is None or self.finished_at is None:
+            self.total_runtime_seconds = None
+            return
+
+        started = self.started_at
+        finished = self.finished_at
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        if finished.tzinfo is None:
+            finished = finished.replace(tzinfo=timezone.utc)
+        elapsed = (finished - started).total_seconds()
+        self.total_runtime_seconds = max(0, int(round(elapsed)))
 
     def to_dict(self, *, include_files: bool = True, include_program_in_name: bool = False) -> dict:
         plaza_name = self.plaza.plaza_name if self.plaza else None
@@ -116,6 +133,7 @@ class ExceptionJob(db.Model):
             "process_name": self.process_name,
             "started_at": _iso_utc(self.started_at),
             "finished_at": _iso_utc(self.finished_at),
+            "total_runtime_seconds": self.total_runtime_seconds,
             "created_at": _iso_utc(self.created_at),
             "updated_at": _iso_utc(self.updated_at),
             "plaza_name": plaza_name,

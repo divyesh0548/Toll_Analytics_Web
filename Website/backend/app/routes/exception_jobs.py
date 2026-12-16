@@ -1130,6 +1130,7 @@ def mark_job_failed(job_uuid: str):
     )
     job.progress_message = "Marked failed — processes stopped; you can Retry."
     job.finished_at = datetime.now(timezone.utc)
+    job.update_total_runtime()
     db.session.commit()
 
     cleanup = {"killed_children": 0, "removed_chrome_nodes": 0}
@@ -1346,6 +1347,7 @@ def start_job(job_uuid: str):
     )
     job.started_at = None
     job.finished_at = None
+    job.total_runtime_seconds = None
     db.session.commit()
     log_ok(f"queued exception job {job.job_uuid} scrape_mode={mode_for_worker}")
     return jsonify({"job": job.to_dict()})

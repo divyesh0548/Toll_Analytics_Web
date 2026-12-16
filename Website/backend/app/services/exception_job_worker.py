@@ -255,11 +255,13 @@ def _apply_external_stop_status(job: ExceptionJob) -> str:
         # Mark-as-failed already wrote error/progress — don't overwrite.
         if job.finished_at is None:
             job.finished_at = _utc_now()
+        job.update_total_runtime()
         return "failed"
     job.status = "cancelled"
     job.error_message = job.error_message or "Stopped by user"
     job.progress_message = "Stopped by user."
     job.finished_at = _utc_now()
+    job.update_total_runtime()
     return "cancelled"
 
 _SLOT_TO_FOLDER = {
@@ -711,6 +713,7 @@ def requeue_interrupted_job(job: ExceptionJob) -> None:
     job.status = "queued"
     job.error_message = None
     job.finished_at = None
+    job.total_runtime_seconds = None
     job.progress_message = (
         f"[[scrape_mode={saved_mode}]]Queued again after the server restart."
     )
@@ -726,6 +729,7 @@ def _mark_job_interrupted(
     job.status = "interrupted"
     job.error_message = reason
     job.finished_at = None
+    job.total_runtime_seconds = None
     job.progress_message = (
         f"[[scrape_mode={saved_mode}]]"
         + (
@@ -926,6 +930,7 @@ def _persist_worker_failed_status(job_id: int, failure_message: str) -> bool:
         job.finished_at = _utc_now()
     elif job.status != "failed":
         return True
+    job.update_total_runtime()
 
     step = ExceptionPipelineBatchStep.query.filter_by(
         child_job_uuid=job.job_uuid
@@ -1787,6 +1792,7 @@ def _claim_next_queued_job_id() -> int | None:
         return None
     job.status = "running"
     job.started_at = _utc_now()
+    job.total_runtime_seconds = None
     # Keep [[scrape_mode=…]] prefix from /start — _pop_scrape_mode reads it later.
     prior = job.progress_message or ""
     mode_match = _SCRAPE_MODE_RE.match(prior)
@@ -1892,6 +1898,7 @@ def _process_claimed_job(job_id: int) -> None:
                     "published; local job files were removed after completion."
                 )
             job.finished_at = _utc_now()
+            job.update_total_runtime()
             db.session.commit()
             if not pipeline_mode and process_dir is not None:
                 try:
@@ -2004,6 +2011,7 @@ def _process_claimed_job(job_id: int) -> None:
             job.error_message = str(exc)
             job.progress_message = "Failed."
             job.finished_at = _utc_now()
+            job.update_total_runtime()
         try:
             db.session.commit()
         except Exception as status_exc:  # noqa: BLE001

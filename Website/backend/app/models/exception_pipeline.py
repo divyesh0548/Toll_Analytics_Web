@@ -175,6 +175,7 @@ class ExceptionPipelineBatch(db.Model):
                     "error_message": analytics_job.error_message,
                     "started_at": _iso_utc(analytics_job.started_at),
                     "finished_at": _iso_utc(analytics_job.finished_at),
+                    "total_runtime_seconds": analytics_job.total_runtime_seconds,
                 }
             else:
                 payload["analytics"] = {
@@ -226,6 +227,7 @@ class ExceptionPipelineBatchStep(db.Model):
         progress_message = None
         started_at = self.started_at
         finished_at = self.finished_at
+        total_runtime_seconds = None
         # Mirror live child-job status so UI shows "running" while the worker
         # is executing (step row is only set to queued until the job finishes).
         if self.child_job_uuid:
@@ -245,6 +247,7 @@ class ExceptionPipelineBatchStep(db.Model):
                     started_at = child.started_at
                 if child.finished_at is not None:
                     finished_at = child.finished_at
+                total_runtime_seconds = child.total_runtime_seconds
         return {
             "program_code": self.program_code,
             "sort_order": self.sort_order,
@@ -254,6 +257,7 @@ class ExceptionPipelineBatchStep(db.Model):
             "progress_message": progress_message,
             "started_at": _iso_utc(started_at),
             "finished_at": _iso_utc(finished_at),
+            "total_runtime_seconds": total_runtime_seconds,
         }
 
 

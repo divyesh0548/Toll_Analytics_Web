@@ -345,10 +345,12 @@ def upsert_monthly_metrics(
             month,
             total_amount,
             total_count,
+            status,
+            notes,
             created_at,
             updated_at
         )
-        VALUES (%s, %s, %s, %s, %s, %s, NOW(), NOW())
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
         """
     ).format(table=table_id)
     update_sql = sql.SQL(
@@ -356,6 +358,8 @@ def upsert_monthly_metrics(
         UPDATE {table}
         SET total_amount = %s,
             total_count = %s,
+            status = %s,
+            notes = %s,
             updated_at = NOW()
         WHERE plaza_identifier = %s
           AND exception_type_id = %s
@@ -370,6 +374,8 @@ def upsert_monthly_metrics(
             month = int(row["month"])
             new_count = int(row["total_count"] or 0)
             new_amount = Decimal(str(row["total_amount"] or 0))
+            status = row.get("status")
+            notes = row.get("notes")
             key = (year, month)
             current = existing.get(key)
 
@@ -377,6 +383,7 @@ def upsert_monthly_metrics(
                 print(
                     f"  {year}-{month:02d}: INSERT "
                     f"count={new_count:,}, amount={new_amount:,.2f}"
+                    + (f", status={status}" if status else "")
                 )
                 if not dry_run:
                     cursor.execute(
@@ -388,6 +395,8 @@ def upsert_monthly_metrics(
                             month,
                             new_amount,
                             new_count,
+                            status,
+                            notes,
                         ),
                     )
                 stats["inserted"] += 1
@@ -399,6 +408,7 @@ def upsert_monthly_metrics(
                 f"  {year}-{month:02d}: UPDATE "
                 f"count {old_count:,} -> {new_count:,}, "
                 f"amount {old_amount:,.2f} -> {new_amount:,.2f}"
+                + (f", status={status}" if status else "")
             )
             if not dry_run:
                 cursor.execute(
@@ -406,6 +416,8 @@ def upsert_monthly_metrics(
                     (
                         new_amount,
                         new_count,
+                        status,
+                        notes,
                         plaza_identifier,
                         exception_type_id,
                         year,
@@ -419,14 +431,12 @@ def upsert_monthly_metrics(
     return stats
 
 
-def update_db_from_dataframe(
-    etc_df: pd.DataFrame,
+def update_db_from_rows(
+    rows: list[dict],
     plaza_identifier: str,
     *,
     exception_type_id: int = EXCEPTION_TYPE_ID,
     dry_run: bool = False,
-    tag_date_aliases: list[str] | None = None,
-    loss_aliases: list[str] | None = None,
 ) -> dict[str, int]:
     plaza_identifier = str(plaza_identifier or "").strip()
     if not plaza_identifier:
@@ -435,11 +445,6 @@ def update_db_from_dataframe(
     load_env()
     conn_kw = connection_kwargs()
     table = metrics_table_name()
-    rows = aggregate_monthly_positive_loss(
-        etc_df,
-        tag_date_aliases=tag_date_aliases,
-        loss_aliases=loss_aliases,
-    )
     print(f"Target DB: {conn_kw['database']}.{table}")
     print(f"Plaza: {plaza_identifier}")
     print(f"exception_type_id: {exception_type_id}")
@@ -476,6 +481,28 @@ def update_db_from_dataframe(
         + (" (dry run)" if dry_run else "")
     )
     return stats
+
+
+def update_db_from_dataframe(
+    etc_df: pd.DataFrame,
+    plaza_identifier: str,
+    *,
+    exception_type_id: int = EXCEPTION_TYPE_ID,
+    dry_run: bool = False,
+    tag_date_aliases: list[str] | None = None,
+    loss_aliases: list[str] | None = None,
+) -> dict[str, int]:
+    rows = aggregate_monthly_positive_loss(
+        etc_df,
+        tag_date_aliases=tag_date_aliases,
+        loss_aliases=loss_aliases,
+    )
+    return update_db_from_rows(
+        rows,
+        plaza_identifier,
+        exception_type_id=exception_type_id,
+        dry_run=dry_run,
+    )
 
 
 def update_db_from_merged_file(

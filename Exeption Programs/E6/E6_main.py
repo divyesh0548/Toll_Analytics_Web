@@ -30,7 +30,11 @@ from pathlib import Path
 
 import pandas as pd
 
-from e6_db_update import parse_tag_read_datetime, update_db_from_dataframe
+from e6_db_update import (
+    parse_tag_read_datetime,
+    update_db_from_dataframe,
+    update_db_from_rows,
+)
 from vehicle_number_utils import normalize_vehicle_number
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -498,7 +502,44 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     return filtered
 
 
-def load_etc_from_folder(entity_name: str, config: dict) -> pd.DataFrame:
+def month_periods_from_dataframe(
+    frame: pd.DataFrame,
+    date_aliases: list[str],
+) -> list[tuple[int, int]]:
+    """Return the input data's unique (year, month) values from its read date."""
+    date_col = resolve_column(frame, "", date_aliases)
+    if not date_col:
+        raise RuntimeError(
+            "Merged ETC input is missing a configured tag read date column. "
+            f"Tried {date_aliases!r}; available columns: {list(frame.columns)}"
+        )
+
+    programs = Path(__file__).resolve().parents[1]
+    if str(programs) not in sys.path:
+        sys.path.insert(0, str(programs))
+    from common.date_order import series_dayfirst
+
+    values = frame[date_col].tolist()
+    day_first = series_dayfirst(values, default=True)
+    periods: set[tuple[int, int]] = set()
+    skipped = 0
+    for value in values:
+        ts = parse_tag_read_datetime(value, day_first=day_first)
+        if ts is None:
+            skipped += 1
+            continue
+        periods.add((int(ts.year), int(ts.month)))
+    print(
+        f"Input months from {date_col!r}: {len(periods)} unique "
+        f"(skipped unreadable: {skipped})"
+    )
+    return sorted(periods)
+
+
+def load_etc_from_folder(
+    entity_name: str,
+    config: dict,
+) -> tuple[pd.DataFrame, list[tuple[int, int]], Path]:
     """Merge local ETC Excel/CSV from ETC_INPUT_FOLDER (no DB download)."""
     folder = resolve_etc_input_folder()
     etc_cfg = build_etc_merge_config(config)
@@ -518,12 +559,19 @@ def load_etc_from_folder(entity_name: str, config: dict) -> pd.DataFrame:
     df = pd.read_csv(merged_path, dtype=str, keep_default_na=False)
     print(f"ETC merge columns: {list((etc_cfg.get('merge_columns') or {}).keys())}")
     print(f"Merged ETC rows: {len(df)} | columns: {list(df.columns)}")
+    columns_cfg = config.get("columns") or {}
+    input_date_aliases = [
+        str(columns_cfg.get("tag_read_datetime") or READ_DATETIME_COLUMN),
+        *list(columns_cfg.get("tag_read_datetime_aliases") or []),
+        READ_DATETIME_COLUMN,
+    ]
+    input_months = month_periods_from_dataframe(df, input_date_aliases)
     df = filter_etc_by_vehicle_class(df, config)
     df = filter_etc_by_reason(df, config)
     # Persist filtered merge so downstream checks match the pipeline input.
     df.to_csv(merged_path, index=False, encoding="utf-8-sig")
     print(f"Wrote filtered ETC merge: {merged_path}")
-    return df
+    return df, input_months, merged_path
 
 
 def load_vrn_download_merge_module():
@@ -1361,9 +1409,9 @@ def filter_etc_by_permit_type(
         f"kept {len(filtered):,}/{before:,} rows"
     )
     if filtered.empty:
-        raise RuntimeError(
-            "Permit Type filter removed every row. "
-            f"Check Permit Type values vs {list(keep_values)!r}."
+        print(
+            "Permit Type filter matched no rows; recording no-output metrics "
+            "for the months found in the ETC input files."
         )
     return filtered
 
@@ -1565,7 +1613,10 @@ def main() -> int:
 
     print("-" * 60)
     print("Loading / merging local ETC…")
-    etc_df = load_etc_from_folder(entity_name, config)
+    etc_df, input_months, merged_etc_path = load_etc_from_folder(
+        entity_name,
+        config,
+    )
     vehicle_col = resolve_vehicle_column(etc_df, columns_cfg)
     print(f"Vehicle column: {vehicle_col}")
 
@@ -1573,6 +1624,48 @@ def main() -> int:
     print("Joining permit data (upload if present, else scrape)…")
     enriched = attach_permit_data(etc_df, vehicle_col, columns_cfg, config)
     enriched = filter_etc_by_permit_type(enriched, columns_cfg, config)
+
+    if enriched.empty:
+        if not input_months:
+            raise RuntimeError(
+                "Permit Type filter removed every row, and no input months could "
+                "be read from the ETC files. Cannot record no-output metrics."
+            )
+
+        # The merged CSV is an intermediate file. Remove it so the worker's
+        # generic output publisher does not mistake it for a job result.
+        merged_etc_path.unlink(missing_ok=True)
+        Path(ETC_OUTPUT_FILE).unlink(missing_ok=True)
+        notes = (
+            "No output — no ETC rows matched the configured Permit Type values: "
+            f"{list(columns_cfg.get('permit_type_keep_values') or ['NATIONAL PERMIT'])}."
+        )
+        no_output_rows = [
+            {
+                "year": year,
+                "month": month,
+                "total_count": 0,
+                "total_amount": 0,
+                "status": "empty_filter",
+                "notes": notes,
+            }
+            for year, month in input_months
+        ]
+        print("No output will be generated for these input months:")
+        for year, month in input_months:
+            print(f"  {year}-{month:02d}: empty_filter")
+
+        # This is an audit outcome rather than an output-file upload, so
+        # persist it even when normal result publishing is disabled.
+        plaza_identifier = resolve_plaza_identifier()
+        update_db_from_rows(
+            no_output_rows,
+            plaza_identifier,
+            exception_type_id=int(EXCEPTION_TYPE_ID),
+            dry_run=bool(DB_DRY_RUN),
+        )
+        print("E06 completed with no output for all input months.")
+        return 0
 
     print("-" * 60)
     print("Loading / merging local VRN and attaching TC Class…")
