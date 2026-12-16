@@ -8,6 +8,7 @@ from werkzeug.utils import secure_filename
 from app.extensions import db
 from app.models.exception_pipeline import (
     ExceptionPipelineBatch,
+    ExceptionPipelineInputSet,
     PlazaMonthlyExceptionInput,
 )
 from app.models.plaza import Plaza
@@ -16,13 +17,16 @@ from app.services.exception_job_s3 import (
     bucket_name,
     delete_object,
     head_object_size,
+    input_range_key_prefix,
     monthly_input_key_prefix,
+    presign_input_range_put_upload,
     presign_monthly_put_upload,
     s3_client,
 )
 from app.services.exception_pipeline_service import (
     cancel_batch,
     create_batch,
+    input_set_status,
     plaza_period_coverage,
     period_status,
     resume_interrupted_batch,
@@ -115,6 +119,165 @@ def get_period_coverage():
     periods = plaza_period_coverage(plaza_identifier)
     log_ok(f"pipeline period coverage {plaza_identifier} periods={len(periods)}")
     return jsonify({"plaza_identifier": plaza_identifier, "periods": periods})
+
+
+@exception_pipeline_bp.get("/input-ranges")
+def list_input_ranges():
+    plaza_identifier = (request.args.get("plaza_identifier") or "").strip()
+    if not plaza_identifier:
+        return jsonify({"error": "plaza_identifier is required"}), 400
+    if Plaza.query.filter_by(plaza_identifier=plaza_identifier).first() is None:
+        return jsonify({"error": "Plaza not found"}), 404
+    rows = (
+        ExceptionPipelineInputSet.query.filter_by(plaza_identifier=plaza_identifier)
+        .order_by(ExceptionPipelineInputSet.created_at.desc(), ExceptionPipelineInputSet.id.desc())
+        .limit(200)
+        .all()
+    )
+    ranges = []
+    for input_set in rows:
+        payload = input_set.to_dict()
+        payload["file_count"] = len(input_set.files)
+        payload["slots"] = sorted({str(file.slot) for file in input_set.files if file.slot})
+        ranges.append(payload)
+    return jsonify({"plaza_identifier": plaza_identifier, "ranges": ranges})
+
+
+@exception_pipeline_bp.post("/input-ranges")
+def create_input_range():
+    body = request.get_json(silent=True) or {}
+    plaza_identifier = str(body.get("plaza_identifier") or "").strip()
+    try:
+        start_year = int(body.get("start_year") or 0)
+        start_month = int(body.get("start_month") or 0)
+        end_year = int(body.get("end_year") or 0)
+        end_month = int(body.get("end_month") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Start and end year/month values are required"}), 400
+    start_number = start_year * 12 + start_month - 1
+    end_number = end_year * 12 + end_month - 1
+    if not plaza_identifier:
+        return jsonify({"error": "plaza_identifier is required"}), 400
+    if not (1990 <= start_year <= 2100 and 1990 <= end_year <= 2100):
+        return jsonify({"error": "Invalid range year"}), 400
+    if not (1 <= start_month <= 12 and 1 <= end_month <= 12):
+        return jsonify({"error": "Invalid range month"}), 400
+    if end_number < start_number:
+        return jsonify({"error": "Range end must be on or after its start"}), 400
+    plaza = Plaza.query.filter_by(plaza_identifier=plaza_identifier).first()
+    if plaza is None:
+        return jsonify({"error": "Plaza not found"}), 404
+    user = get_current_user()
+    input_set = ExceptionPipelineInputSet(
+        plaza_identifier=plaza_identifier,
+        start_year=start_year,
+        start_month=start_month,
+        end_year=end_year,
+        end_month=end_month,
+        display_name=str(body.get("display_name") or "").strip() or None,
+        created_by_user_id=getattr(user, "id", None),
+    )
+    db.session.add(input_set)
+    db.session.commit()
+    log_ok(f"created input range {input_set.input_set_uuid} {input_set.range_label}")
+    return jsonify({"input_range": input_set.to_dict()}), 201
+
+
+@exception_pipeline_bp.get("/input-ranges/<input_set_uuid>")
+def get_input_range(input_set_uuid: str):
+    try:
+        data = input_set_status(input_set_uuid, include_scrape_preview=_flag("include_scrape_preview", True))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify(data)
+
+
+@exception_pipeline_bp.post("/input-ranges/<input_set_uuid>/files/presign")
+def presign_input_range_file(input_set_uuid: str):
+    input_set = ExceptionPipelineInputSet.query.filter_by(
+        input_set_uuid=input_set_uuid
+    ).first()
+    if input_set is None:
+        return jsonify({"error": "Uploaded month range not found"}), 404
+    body = request.get_json(silent=True) or {}
+    slot = str(body.get("slot") or "").strip()
+    file_name = str(body.get("file_name") or "").strip()
+    content_type = str(body.get("content_type") or "").strip() or None
+    try:
+        file_size = int(body.get("file_size_bytes") or 0)
+    except (TypeError, ValueError):
+        file_size = 0
+    if slot not in _USER_SLOTS:
+        return jsonify({"error": "Choose a valid input slot"}), 400
+    if not file_name or file_size <= 0:
+        return jsonify({"error": "file_name and file_size_bytes are required"}), 400
+    plaza = input_set.plaza
+    signed = presign_input_range_put_upload(
+        plaza_name=(plaza.plaza_name if plaza else input_set.plaza_identifier),
+        input_set_uuid=input_set.input_set_uuid,
+        slot=slot,
+        original_file_name=file_name,
+        content_type=content_type,
+    )
+    return jsonify(
+        {
+            **signed,
+            "input_set_uuid": input_set.input_set_uuid,
+            "slot": slot,
+            "original_file_name": file_name,
+            "file_size_bytes": file_size,
+        }
+    )
+
+
+@exception_pipeline_bp.post("/input-ranges/<input_set_uuid>/files/complete")
+def complete_input_range_file(input_set_uuid: str):
+    input_set = ExceptionPipelineInputSet.query.filter_by(
+        input_set_uuid=input_set_uuid
+    ).first()
+    if input_set is None:
+        return jsonify({"error": "Uploaded month range not found"}), 404
+    body = request.get_json(silent=True) or {}
+    slot = str(body.get("slot") or "").strip()
+    s3_key = str(body.get("s3_key") or "").strip()
+    file_url = str(body.get("file_url") or "").strip()
+    original_name = str(body.get("original_file_name") or "").strip()
+    content_type = str(body.get("content_type") or "").strip() or None
+    try:
+        file_size = int(body.get("file_size_bytes") or 0)
+    except (TypeError, ValueError):
+        file_size = 0
+    if slot not in _USER_SLOTS:
+        return jsonify({"error": "Choose a valid input slot"}), 400
+    if not s3_key or not original_name:
+        return jsonify({"error": "s3_key and original_file_name are required"}), 400
+    plaza = input_set.plaza
+    prefix = input_range_key_prefix(
+        plaza_name=(plaza.plaza_name if plaza else input_set.plaza_identifier),
+        input_set_uuid=input_set.input_set_uuid,
+    )
+    if not s3_key.startswith(prefix):
+        return jsonify({"error": "s3_key does not belong to this month range"}), 400
+    size = head_object_size(s3_key)
+    if size is None:
+        return jsonify({"error": "S3 object not found after upload"}), 400
+    row = PlazaMonthlyExceptionInput(
+        plaza_identifier=input_set.plaza_identifier,
+        year=int(input_set.start_year),
+        month=int(input_set.start_month),
+        input_set_id=input_set.id,
+        slot=slot,
+        original_file_name=secure_filename(original_name) or original_name,
+        s3_key=s3_key,
+        file_url=file_url or f"s3://{s3_key}",
+        file_size_bytes=size or file_size,
+        content_type=content_type,
+        source="upload",
+    )
+    db.session.add(row)
+    db.session.commit()
+    log_ok(f"input range file complete id={row.id} slot={slot} range={input_set.input_set_uuid}")
+    return jsonify({"file": row.to_dict(), "range": input_set_status(input_set_uuid, include_scrape_preview=False)})
 
 
 @exception_pipeline_bp.post("/inputs/presign")
@@ -309,9 +472,10 @@ def create_pipeline_batch():
     if not isinstance(codes, list):
         return jsonify({"error": "program_codes must be a list"}), 400
     # Empty list is allowed when VRN/ETC are present (analytics-only batch).
+    input_set_uuid = str(body.get("input_set_uuid") or "").strip() or None
     try:
-        year = int(body.get("year") or 0)
-        month = int(body.get("month") or 0)
+        year = int(body.get("year") or 0) if not input_set_uuid else None
+        month = int(body.get("month") or 0) if not input_set_uuid else None
     except (TypeError, ValueError):
         return jsonify({"error": "year and month must be integers"}), 400
     if len(display_name) > 160:
@@ -324,6 +488,7 @@ def create_pipeline_batch():
             plaza_identifier=plaza_identifier,
             year=year,
             month=month,
+            input_set_uuid=input_set_uuid,
             program_codes=[str(c).strip() for c in codes if str(c).strip()],
             display_name=display_name or None,
             pipeline_plaza_key=pipeline_plaza_key,

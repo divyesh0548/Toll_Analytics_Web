@@ -178,6 +178,93 @@ def monthly_input_key_prefix(*, plaza_name: str, year: int, month: int) -> str:
     return f"{S3_ROOT_PREFIX}/{plaza_folder}/monthly/{period}/"
 
 
+def input_range_key_prefix(*, plaza_name: str, input_set_uuid: str) -> str:
+    plaza_folder = _safe_folder(plaza_name)
+    set_folder = _safe_folder(input_set_uuid)
+    return f"{S3_ROOT_PREFIX}/{plaza_folder}/input-ranges/{set_folder}/"
+
+
+def build_input_range_key(
+    *,
+    plaza_name: str,
+    input_set_uuid: str,
+    slot: str,
+    original_file_name: str,
+) -> str:
+    prefix = input_range_key_prefix(plaza_name=plaza_name, input_set_uuid=input_set_uuid)
+    slot_folder = _safe_folder(slot)
+    return f"{prefix}{slot_folder}/{uuid.uuid4().hex[:12]}_{_safe_filename(original_file_name)}"
+
+
+def presign_input_range_put_upload(
+    *,
+    plaza_name: str,
+    input_set_uuid: str,
+    slot: str,
+    original_file_name: str,
+    content_type: str | None = None,
+    expires_in: int = 7200,
+) -> dict:
+    bucket = bucket_name()
+    region = _require_env("AWS_REGION")
+    key = build_input_range_key(
+        plaza_name=plaza_name,
+        input_set_uuid=input_set_uuid,
+        slot=slot,
+        original_file_name=original_file_name,
+    )
+    ctype = str(content_type or "").strip()
+    params: dict = {"Bucket": bucket, "Key": key}
+    if ctype:
+        params["ContentType"] = ctype
+    ttl = max(60, int(expires_in))
+    upload_url = s3_client().generate_presigned_url(
+        "put_object",
+        Params=params,
+        ExpiresIn=ttl,
+        HttpMethod="PUT",
+    )
+    return {
+        "bucket": bucket,
+        "s3_key": key,
+        "file_url": object_url(bucket, region, key),
+        "upload_url": upload_url,
+        "content_type": ctype or None,
+        "expires_in": ttl,
+    }
+
+
+def upload_input_range_bytes(
+    *,
+    body: bytes,
+    plaza_name: str,
+    input_set_uuid: str,
+    slot: str,
+    original_file_name: str,
+    content_type: str | None = None,
+) -> dict:
+    bucket = bucket_name()
+    region = _require_env("AWS_REGION")
+    key = build_input_range_key(
+        plaza_name=plaza_name,
+        input_set_uuid=input_set_uuid,
+        slot=slot,
+        original_file_name=original_file_name,
+    )
+    s3_client().put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=body,
+        ContentType=str(content_type or "application/octet-stream"),
+    )
+    return {
+        "bucket": bucket,
+        "s3_key": key,
+        "file_url": object_url(bucket, region, key),
+        "file_size_bytes": len(body),
+    }
+
+
 def presign_monthly_put_upload(
     *,
     plaza_name: str,

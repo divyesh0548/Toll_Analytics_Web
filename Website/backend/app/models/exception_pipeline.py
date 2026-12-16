@@ -26,16 +26,14 @@ def _iso_utc(value: datetime | None) -> str | None:
 
 
 class PlazaMonthlyExceptionInput(db.Model):
-    """User-uploaded (or pipeline-produced) source file for a plaza + month."""
+    """User-uploaded (or pipeline-produced) source file for a plaza + month/range."""
 
     __tablename__ = "plaza_monthly_exception_inputs"
     __table_args__ = (
         db.CheckConstraint("month >= 1 AND month <= 12", name="ck_plaza_monthly_exc_inputs_month"),
         db.CheckConstraint("year >= 1990 AND year <= 2100", name="ck_plaza_monthly_exc_inputs_year"),
         db.UniqueConstraint(
-            "plaza_identifier",
-            "year",
-            "month",
+            "input_set_id",
             "idr_document_id",
             name="uq_pmei_idr_document",
         ),
@@ -50,6 +48,12 @@ class PlazaMonthlyExceptionInput(db.Model):
     )
     year = db.Column(db.SmallInteger, nullable=False)
     month = db.Column(db.SmallInteger, nullable=False)
+    input_set_id = db.Column(
+        db.BigInteger,
+        db.ForeignKey("exception_pipeline_input_sets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     # Logical slot: vrn, etc, pass, concessionaire, scraped, to_plaza_vrn, full_exempt_final, …
     slot = db.Column(db.String(64), nullable=False, index=True)
     original_file_name = db.Column(db.String(512), nullable=False)
@@ -69,6 +73,7 @@ class PlazaMonthlyExceptionInput(db.Model):
         default=_utc_now,
         onupdate=_utc_now,
     )
+    input_set = db.relationship("ExceptionPipelineInputSet", back_populates="files")
 
     def to_dict(self) -> dict:
         return {
@@ -76,6 +81,7 @@ class PlazaMonthlyExceptionInput(db.Model):
             "plaza_identifier": self.plaza_identifier,
             "year": self.year,
             "month": self.month,
+            "input_set_uuid": self.input_set.input_set_uuid if self.input_set else None,
             "slot": self.slot,
             "original_file_name": self.original_file_name,
             "s3_key": self.s3_key,
@@ -90,6 +96,87 @@ class PlazaMonthlyExceptionInput(db.Model):
             "idr_document_id": self.idr_document_id,
             "created_at": _iso_utc(self.created_at),
         }
+
+
+class ExceptionPipelineInputSet(db.Model):
+    """Reusable set of source files uploaded for one selected month range."""
+
+    __tablename__ = "exception_pipeline_input_sets"
+    __table_args__ = (
+        db.CheckConstraint(
+            "start_month >= 1 AND start_month <= 12",
+            name="ck_pipeline_input_sets_start_month",
+        ),
+        db.CheckConstraint(
+            "end_month >= 1 AND end_month <= 12",
+            name="ck_pipeline_input_sets_end_month",
+        ),
+        db.CheckConstraint(
+            "start_year >= 1990 AND start_year <= 2100",
+            name="ck_pipeline_input_sets_start_year",
+        ),
+        db.CheckConstraint(
+            "end_year >= 1990 AND end_year <= 2100",
+            name="ck_pipeline_input_sets_end_year",
+        ),
+    )
+
+    id = db.Column(db.BigInteger, primary_key=True, autoincrement=True)
+    input_set_uuid = db.Column(
+        db.String(36),
+        unique=True,
+        nullable=False,
+        index=True,
+        default=lambda: str(uuid.uuid4()),
+    )
+    plaza_identifier = db.Column(
+        db.String(36),
+        db.ForeignKey("plazas.plaza_identifier", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    start_year = db.Column(db.SmallInteger, nullable=False)
+    start_month = db.Column(db.SmallInteger, nullable=False)
+    end_year = db.Column(db.SmallInteger, nullable=False)
+    end_month = db.Column(db.SmallInteger, nullable=False)
+    display_name = db.Column(db.String(255), nullable=True)
+    created_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_utc_now)
+    updated_at = db.Column(
+        db.DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+        onupdate=_utc_now,
+    )
+
+    files = db.relationship("PlazaMonthlyExceptionInput", back_populates="input_set")
+    plaza = db.relationship("Plaza", foreign_keys=[plaza_identifier])
+
+    @property
+    def range_label(self) -> str:
+        import calendar
+
+        start = f"{calendar.month_abbr[int(self.start_month)]} {int(self.start_year)}"
+        end = f"{calendar.month_abbr[int(self.end_month)]} {int(self.end_year)}"
+        return start if (self.start_year, self.start_month) == (self.end_year, self.end_month) else f"{start} – {end}"
+
+    def to_dict(self, *, include_files: bool = False) -> dict:
+        payload = {
+            "id": self.id,
+            "input_set_uuid": self.input_set_uuid,
+            "plaza_identifier": self.plaza_identifier,
+            "plaza_name": self.plaza.plaza_name if self.plaza else None,
+            "start_year": int(self.start_year),
+            "start_month": int(self.start_month),
+            "end_year": int(self.end_year),
+            "end_month": int(self.end_month),
+            "range_label": self.range_label,
+            "display_name": self.display_name,
+            "created_at": _iso_utc(self.created_at),
+        }
+        if include_files:
+            payload["files"] = [file.to_dict() for file in self.files]
+        return payload
 
 
 class ExceptionPipelineBatch(db.Model):
@@ -107,6 +194,12 @@ class ExceptionPipelineBatch(db.Model):
         db.String(36),
         db.ForeignKey("plazas.plaza_identifier", ondelete="RESTRICT"),
         nullable=False,
+        index=True,
+    )
+    input_set_id = db.Column(
+        db.BigInteger,
+        db.ForeignKey("exception_pipeline_input_sets.id", ondelete="RESTRICT"),
+        nullable=True,
         index=True,
     )
     display_name = db.Column(db.String(255), nullable=True)
@@ -137,6 +230,7 @@ class ExceptionPipelineBatch(db.Model):
         order_by="ExceptionPipelineBatchStep.sort_order",
     )
     plaza = db.relationship("Plaza", foreign_keys=[plaza_identifier])
+    input_set = db.relationship("ExceptionPipelineInputSet")
 
     def to_dict(self, *, include_steps: bool = True) -> dict:
         payload = {
@@ -147,6 +241,12 @@ class ExceptionPipelineBatch(db.Model):
             "pipeline_plaza_key": self.pipeline_plaza_key,
             "year": self.year,
             "month": self.month,
+            "input_set_uuid": self.input_set.input_set_uuid if self.input_set else None,
+            "range_label": self.input_set.range_label if self.input_set else None,
+            "range_start_year": int(self.input_set.start_year) if self.input_set else int(self.year),
+            "range_start_month": int(self.input_set.start_month) if self.input_set else int(self.month),
+            "range_end_year": int(self.input_set.end_year) if self.input_set else int(self.year),
+            "range_end_month": int(self.input_set.end_month) if self.input_set else int(self.month),
             "status": self.status,
             "progress_message": self.progress_message,
             "error_message": self.error_message,

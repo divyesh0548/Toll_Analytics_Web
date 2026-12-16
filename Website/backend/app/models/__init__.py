@@ -13,6 +13,7 @@ from app.models.exception_job import ExceptionJob, ExceptionJobFile
 from app.models.exception_pipeline import (
     ExceptionPipelineBatch,
     ExceptionPipelineBatchStep,
+    ExceptionPipelineInputSet,
     PipelineAuditExceptionMetric,
     PipelineAuditExceptionOutputFile,
     PlazaMonthlyExceptionInput,
@@ -59,6 +60,7 @@ __all__ = [
     "PlazaMonthlyExceptionInput",
     "ExceptionPipelineBatch",
     "ExceptionPipelineBatchStep",
+    "ExceptionPipelineInputSet",
     "PipelineAuditExceptionMetric",
     "PipelineAuditExceptionOutputFile",
     "MappingDomain",

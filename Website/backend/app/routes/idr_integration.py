@@ -145,6 +145,7 @@ def idr_import():
         return jsonify(result)
 
     plaza_identifier = str(body.get("plaza_identifier") or "").strip()
+    input_set_uuid = str(body.get("input_set_uuid") or "").strip() or None
     items = body.get("items") or []
     if not isinstance(items, list):
         return jsonify({"error": "items must be a list"}), 400
@@ -158,6 +159,7 @@ def idr_import():
             plaza_identifier=plaza_identifier,
             year=year,
             month=month,
+            input_set_uuid=input_set_uuid,
             items=items,
         )
     except ValueError as exc:

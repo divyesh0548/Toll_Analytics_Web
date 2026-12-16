@@ -264,6 +264,65 @@ export function getExceptionPipelinePeriods(plazaIdentifier) {
   return request(`/api/exception-pipeline/periods?${params.toString()}`)
 }
 
+export function listExceptionPipelineInputRanges(plazaIdentifier) {
+  const params = new URLSearchParams({ plaza_identifier: plazaIdentifier || '' })
+  return request(`/api/exception-pipeline/input-ranges?${params.toString()}`)
+}
+
+export function getExceptionPipelineInputRange(inputSetUuid, options = {}) {
+  const params = new URLSearchParams()
+  if (options.includeScrapePreview === false) params.set('include_scrape_preview', '0')
+  const query = params.toString() ? `?${params.toString()}` : ''
+  return request(`/api/exception-pipeline/input-ranges/${inputSetUuid}${query}`)
+}
+
+export function createExceptionPipelineInputRange(payload) {
+  return request('/api/exception-pipeline/input-ranges', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function uploadExceptionPipelineRangeInput({ inputSetUuid, slot, file }) {
+  const fileName = file?.name || 'upload.bin'
+  const contentType = file?.type || 'application/octet-stream'
+  const fileSize = Number(file?.size || 0)
+  if (!fileSize) throw new Error('Uploaded file is empty')
+  const signed = await request(`/api/exception-pipeline/input-ranges/${inputSetUuid}/files/presign`, {
+    method: 'POST',
+    body: JSON.stringify({
+      slot,
+      file_name: fileName,
+      content_type: contentType,
+      file_size_bytes: fileSize,
+    }),
+  })
+  const response = await fetch(signed.upload_url, {
+    method: 'PUT',
+    headers: { 'Content-Type': signed.content_type || contentType },
+    body: file,
+  })
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '')
+    throw new Error(
+      detail?.trim()
+        ? `S3 upload failed (${response.status}): ${detail.trim().slice(0, 200)}`
+        : `S3 upload failed (${response.status})`,
+    )
+  }
+  return request(`/api/exception-pipeline/input-ranges/${inputSetUuid}/files/complete`, {
+    method: 'POST',
+    body: JSON.stringify({
+      slot,
+      s3_key: signed.s3_key,
+      file_url: signed.file_url,
+      original_file_name: signed.original_file_name || fileName,
+      content_type: signed.content_type || contentType,
+      file_size_bytes: fileSize,
+    }),
+  })
+}
+
 export async function uploadExceptionPipelineInput({
   plazaIdentifier,
   year,
@@ -368,12 +427,13 @@ export function listIdrDocuments({
   return request(`/api/idr/documents?${params.toString()}`)
 }
 
-export function importIdrDocuments({ plazaIdentifier, year, month, jobUuid, items }) {
+export function importIdrDocuments({ plazaIdentifier, year, month, jobUuid, inputSetUuid, items }) {
   return request('/api/idr/import', {
     method: 'POST',
     body: JSON.stringify({
       plaza_identifier: plazaIdentifier,
       job_uuid: jobUuid,
+      input_set_uuid: inputSetUuid,
       year,
       month,
       items,

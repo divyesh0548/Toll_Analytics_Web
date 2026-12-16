@@ -66,6 +66,8 @@ export function IdrFetchDialog({
   year,
   month,
   jobUuid,
+  inputSetUuid,
+  rangeLabel,
   uploadSlots = [],
   onImported,
 }) {
@@ -305,9 +307,10 @@ export function IdrFetchDialog({
         setImportProgress({ current: index + 1, total: selectedItems.length })
         const result = await importIdrDocuments({
           plazaIdentifier,
-          year: year || selectedMonth?.year,
-          month: month || selectedMonth?.month,
+          year: inputSetUuid ? selectedMonth?.year : year || selectedMonth?.year,
+          month: inputSetUuid ? selectedMonth?.month : month || selectedMonth?.month,
           jobUuid,
+          inputSetUuid,
           items: [item],
         })
         latestResult = result
@@ -368,7 +371,7 @@ export function IdrFetchDialog({
         <p className="text-small text-muted-foreground">
           Attach into File Upload:{' '}
           <span className="text-foreground">
-            {plazaLabel || plazaIdentifier || '—'} · {formatTargetMonth(year, month)}
+            {plazaLabel || plazaIdentifier || '—'} · {rangeLabel || formatTargetMonth(year, month)}
           </span>
         </p>
 

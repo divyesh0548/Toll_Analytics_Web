@@ -5,10 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.extensions import db
-from app.models.exception_pipeline import PlazaMonthlyExceptionInput
+from app.models.exception_pipeline import (
+    ExceptionPipelineInputSet,
+    PlazaMonthlyExceptionInput,
+)
 from app.models.plaza import Plaza
-from app.services.exception_job_s3 import upload_monthly_bytes
-from app.services.exception_pipeline_service import period_status
+from app.services.exception_job_s3 import (
+    upload_bytes,
+    upload_input_range_bytes,
+    upload_monthly_bytes,
+)
+from app.services.exception_pipeline_service import input_set_status, period_status
 from app.services.idr_client import IdrClientError, download_document
 from app.services.pipeline_dependency_catalog import list_monthly_input_slots
 
@@ -23,6 +30,7 @@ def import_idr_documents(
     plaza_identifier: str,
     year: int,
     month: int,
+    input_set_uuid: str | None = None,
     items: list[dict],
 ) -> dict:
     """
@@ -36,6 +44,20 @@ def import_idr_documents(
         raise ValueError("Invalid year/month")
     if not items:
         raise ValueError("Select at least one IDR document")
+
+    input_set = None
+    if input_set_uuid:
+        input_set = ExceptionPipelineInputSet.query.filter_by(
+            input_set_uuid=str(input_set_uuid).strip(),
+            plaza_identifier=plaza_identifier,
+        ).first()
+        if input_set is None:
+            raise ValueError("Uploaded month range not found for this plaza")
+        start_month = int(input_set.start_year) * 12 + int(input_set.start_month) - 1
+        end_month = int(input_set.end_year) * 12 + int(input_set.end_month) - 1
+        selected_month = int(year) * 12 + int(month) - 1
+        if not start_month <= selected_month <= end_month:
+            raise ValueError("Selected IDR month is outside the saved input range")
 
     created: list[dict] = []
     skipped: list[dict] = []
@@ -52,12 +74,17 @@ def import_idr_documents(
         if slot not in _USER_SLOTS:
             errors.append(f"Document {doc_id}: choose a File Upload slot")
             continue
-        existing = PlazaMonthlyExceptionInput.query.filter_by(
+        existing_query = PlazaMonthlyExceptionInput.query.filter_by(
             plaza_identifier=plaza_identifier,
-            year=int(year),
-            month=int(month),
             idr_document_id=doc_id,
-        ).first()
+        )
+        if input_set is not None:
+            existing_query = existing_query.filter_by(input_set_id=input_set.id)
+        else:
+            existing_query = existing_query.filter_by(
+                year=int(year), month=int(month)
+            )
+        existing = existing_query.first()
         if existing is not None:
             skipped.append(existing.to_dict())
             continue
@@ -72,15 +99,25 @@ def import_idr_documents(
             original_name = f"idr_{doc_id}.bin"
 
         try:
-            stored = upload_monthly_bytes(
-                body=body,
-                plaza_name=plaza.plaza_name or plaza_identifier,
-                year=int(year),
-                month=int(month),
-                slot=slot,
-                original_file_name=original_name,
-                content_type=content_type,
-            )
+            if input_set is not None:
+                stored = upload_input_range_bytes(
+                    body=body,
+                    plaza_name=plaza.plaza_name or plaza_identifier,
+                    input_set_uuid=input_set.input_set_uuid,
+                    slot=slot,
+                    original_file_name=original_name,
+                    content_type=content_type,
+                )
+            else:
+                stored = upload_monthly_bytes(
+                    body=body,
+                    plaza_name=plaza.plaza_name or plaza_identifier,
+                    year=int(year),
+                    month=int(month),
+                    slot=slot,
+                    original_file_name=original_name,
+                    content_type=content_type,
+                )
         except Exception as exc:  # noqa: BLE001
             errors.append(f"Document {doc_id}: could not store file ({exc})")
             continue
@@ -89,6 +126,7 @@ def import_idr_documents(
             plaza_identifier=plaza_identifier,
             year=int(year),
             month=int(month),
+            input_set_id=input_set.id if input_set is not None else None,
             slot=slot,
             original_file_name=original_name,
             s3_key=stored["s3_key"],
@@ -113,12 +151,16 @@ def import_idr_documents(
         "imported": created,
         "skipped": skipped,
         "errors": errors,
-        "period": period_status(
-            plaza_identifier,
-            int(year),
-            int(month),
-            prune_missing=False,
-            include_scrape_preview=False,
+        "period": (
+            input_set_status(input_set.input_set_uuid, include_scrape_preview=False)
+            if input_set is not None
+            else period_status(
+                plaza_identifier,
+                int(year),
+                int(month),
+                prune_missing=False,
+                include_scrape_preview=False,
+            )
         ),
     }
 

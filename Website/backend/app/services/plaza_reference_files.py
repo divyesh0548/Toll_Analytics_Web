@@ -78,13 +78,17 @@ def find_overlap(
 
 
 def job_reference_period(job) -> tuple[date, date]:
-    """File Upload month when this job belongs to a batch; otherwise today."""
+    """File Upload month/range when this job belongs to a batch; otherwise today."""
     from app.models.exception_pipeline import ExceptionPipelineBatchStep
 
     step = ExceptionPipelineBatchStep.query.filter_by(
         child_job_uuid=job.job_uuid
     ).first()
     if step is not None and step.batch is not None:
+        if step.batch.input_set is not None:
+            from app.services.exception_pipeline_service import input_set_reference_period
+
+            return input_set_reference_period(step.batch.input_set)
         return month_bounds(step.batch.year, step.batch.month)
     today = date.today()
     return today, today

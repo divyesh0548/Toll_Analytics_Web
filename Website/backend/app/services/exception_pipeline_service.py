@@ -12,6 +12,7 @@ from app.models.exception_job import ExceptionJob, ExceptionJobFile
 from app.models.exception_pipeline import (
     ExceptionPipelineBatch,
     ExceptionPipelineBatchStep,
+    ExceptionPipelineInputSet,
     PlazaMonthlyExceptionInput,
 )
 from app.models.plaza import Plaza
@@ -113,6 +114,97 @@ def present_slots_for_period(plaza_identifier: str, year: int, month: int) -> se
     return {str(r[0]) for r in rows if r and r[0]}
 
 
+def present_slots_for_input_set(input_set_id: int) -> set[str]:
+    rows = (
+        PlazaMonthlyExceptionInput.query.filter_by(input_set_id=int(input_set_id))
+        .with_entities(PlazaMonthlyExceptionInput.slot)
+        .distinct()
+        .all()
+    )
+    return {str(row[0]) for row in rows if row and row[0]}
+
+
+def present_slots_for_batch(batch: ExceptionPipelineBatch) -> set[str]:
+    if batch.input_set_id:
+        return present_slots_for_input_set(batch.input_set_id)
+    return present_slots_for_period(batch.plaza_identifier, batch.year, batch.month)
+
+
+def input_set_months(input_set: ExceptionPipelineInputSet) -> list[tuple[int, int]]:
+    start = int(input_set.start_year) * 12 + int(input_set.start_month) - 1
+    end = int(input_set.end_year) * 12 + int(input_set.end_month) - 1
+    if end < start:
+        return []
+    return [(value // 12, value % 12 + 1) for value in range(start, end + 1)]
+
+
+def input_set_reference_period(input_set: ExceptionPipelineInputSet):
+    from app.services.plaza_reference_files import month_bounds
+
+    months = input_set_months(input_set)
+    if not months:
+        raise ValueError("Input range end must be on or after its start month.")
+    start, _ = month_bounds(*months[0])
+    _, end = month_bounds(*months[-1])
+    return start, end
+
+
+def input_set_status(input_set_uuid: str, *, include_scrape_preview: bool = True) -> dict:
+    input_set = ExceptionPipelineInputSet.query.filter_by(
+        input_set_uuid=str(input_set_uuid).strip()
+    ).first()
+    if input_set is None:
+        raise ValueError("Uploaded month range not found")
+    files = (
+        PlazaMonthlyExceptionInput.query.filter_by(input_set_id=input_set.id)
+        .order_by(PlazaMonthlyExceptionInput.slot, PlazaMonthlyExceptionInput.id)
+        .all()
+    )
+    present = {str(file.slot) for file in files if file.slot}
+    analytics_ready = bool(present & {"vrn", "etc"})
+    scrape_preview: dict = {}
+    if include_scrape_preview:
+        try:
+            from app.services.scrape_vehicle_preview import preview_scrape_vehicles
+
+            scrape_preview = preview_scrape_vehicles(files)
+        except Exception:  # noqa: BLE001
+            logger.exception("Scrape vehicle preview failed")
+    start, end = input_set_reference_period(input_set)
+    rates = {"exists": False, "file_name": None}
+    try:
+        from app.services.plaza_reference_files import find_covering
+
+        rate_row = find_covering(input_set.plaza_identifier, "rates", start, end)
+        if rate_row is not None:
+            rates = {
+                "exists": True,
+                "file_name": rate_row.original_file_name,
+                "valid_from": rate_row.valid_from.isoformat() if rate_row.valid_from else None,
+                "valid_to": rate_row.valid_to.isoformat() if rate_row.valid_to else None,
+            }
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not check Rates coverage for input set %s", input_set_uuid)
+    return {
+        "input_set": input_set.to_dict(),
+        "plaza_identifier": input_set.plaza_identifier,
+        "year": int(input_set.start_year),
+        "month": int(input_set.start_month),
+        "range_start_year": int(input_set.start_year),
+        "range_start_month": int(input_set.start_month),
+        "range_end_year": int(input_set.end_year),
+        "range_end_month": int(input_set.end_month),
+        "range_label": input_set.range_label,
+        "present_slots": sorted(present),
+        "files": [file.to_dict() for file in files],
+        "programs": evaluate_program_availability(present),
+        "analytics_ready": analytics_ready,
+        "analytics_label": ANALYTICS_VRN_ETC_PROGRAM.get("label") or "Plaza analytics (VRN / ETC)",
+        "rates": rates,
+        "scrape_preview": scrape_preview,
+    }
+
+
 def plaza_period_coverage(plaza_identifier: str) -> list[dict]:
     """Summarize which month periods have stored files for a plaza."""
     rows = (
@@ -200,8 +292,9 @@ def period_status(
 def create_batch(
     *,
     plaza_identifier: str,
-    year: int,
-    month: int,
+    year: int | None = None,
+    month: int | None = None,
+    input_set_uuid: str | None = None,
     program_codes: list[str],
     display_name: str | None = None,
     pipeline_plaza_key: str | None = None,
@@ -218,8 +311,22 @@ def create_batch(
         resolved_key = resolve_pipeline_plaza_key(plaza_identifier)
     pipeline_plaza_key = resolved_key
 
-    prune_missing_monthly_inputs(plaza_identifier, year, month)
-    present = present_slots_for_period(plaza_identifier, year, month)
+    input_set = None
+    if input_set_uuid:
+        input_set = ExceptionPipelineInputSet.query.filter_by(
+            input_set_uuid=str(input_set_uuid).strip(),
+            plaza_identifier=plaza_identifier,
+        ).first()
+        if input_set is None:
+            raise ValueError("Uploaded month range not found for this plaza")
+        year = int(input_set.start_year)
+        month = int(input_set.start_month)
+        present = present_slots_for_input_set(input_set.id)
+    else:
+        if year is None or month is None:
+            raise ValueError("year and month are required for a monthly batch")
+        prune_missing_monthly_inputs(plaza_identifier, year, month)
+        present = present_slots_for_period(plaza_identifier, year, month)
     availability = {
         p["code"]: p for p in evaluate_program_availability(present)
     }
@@ -262,7 +369,10 @@ def create_batch(
                 month_bounds,
             )
 
-            period_start, period_end = month_bounds(int(year), int(month))
+            if input_set is not None:
+                period_start, period_end = input_set_reference_period(input_set)
+            else:
+                period_start, period_end = month_bounds(int(year), int(month))
             block = full_exempt_reference_block_reason(
                 plaza_identifier=plaza_identifier,
                 pipeline_plaza_key=pipeline_plaza_key,
@@ -287,6 +397,7 @@ def create_batch(
     batch = ExceptionPipelineBatch(
         batch_uuid=str(uuid.uuid4()),
         plaza_identifier=plaza_identifier,
+        input_set_id=input_set.id if input_set is not None else None,
         display_name=str(display_name or "").strip() or None,
         pipeline_plaza_key=str(pipeline_plaza_key or "").strip() or None,
         year=int(year),
@@ -315,19 +426,21 @@ def create_batch(
 def _attach_monthly_files_to_job(
     job: ExceptionJob,
     *,
-    plaza_identifier: str,
-    year: int,
-    month: int,
+    batch: ExceptionPipelineBatch,
     program: dict,
 ) -> None:
     slot_map: dict[str, str] = dict(program.get("slot_map") or {})
     for monthly_slot, job_slot in slot_map.items():
-        inputs = PlazaMonthlyExceptionInput.query.filter_by(
-            plaza_identifier=plaza_identifier,
-            year=int(year),
-            month=int(month),
-            slot=monthly_slot,
-        ).all()
+        query = PlazaMonthlyExceptionInput.query.filter_by(slot=monthly_slot)
+        if batch.input_set_id:
+            query = query.filter_by(input_set_id=batch.input_set_id)
+        else:
+            query = query.filter_by(
+                plaza_identifier=batch.plaza_identifier,
+                year=int(batch.year),
+                month=int(batch.month),
+            )
+        inputs = query.order_by(PlazaMonthlyExceptionInput.id.asc()).all()
         for row in inputs:
             db.session.add(
                 ExceptionJobFile(
@@ -346,7 +459,7 @@ def enqueue_analytics_track(batch: ExceptionPipelineBatch) -> ExceptionJob | Non
     Queue plaza VRN/ETC analytics in parallel with the exception chain.
     Uses the same monthly vrn/etc inputs. Does not write pipeline_* tables.
     """
-    present = present_slots_for_period(batch.plaza_identifier, batch.year, batch.month)
+    present = present_slots_for_batch(batch)
     if not (present & {"vrn", "etc"}):
         batch.analytics_job_uuid = None
         return None
@@ -374,9 +487,7 @@ def enqueue_analytics_track(batch: ExceptionPipelineBatch) -> ExceptionJob | Non
     db.session.flush()
     _attach_monthly_files_to_job(
         job,
-        plaza_identifier=batch.plaza_identifier,
-        year=batch.year,
-        month=batch.month,
+        batch=batch,
         program={"slot_map": ANALYTICS_SLOT_MAP},
     )
     batch.analytics_job_uuid = job.job_uuid
@@ -544,9 +655,7 @@ def _queue_pipeline_step_job(
     db.session.flush()
     _attach_monthly_files_to_job(
         job,
-        plaza_identifier=batch.plaza_identifier,
-        year=batch.year,
-        month=batch.month,
+        batch=batch,
         program=program,
     )
     step.status = "queued"
@@ -592,9 +701,7 @@ def enqueue_ready_pipeline_steps(
                 db.session.commit()
             break
 
-        present = present_slots_for_period(
-            batch.plaza_identifier, batch.year, batch.month
-        )
+        present = present_slots_for_batch(batch)
         chosen: ExceptionPipelineBatchStep | None = None
         chosen_program: dict | None = None
         saw_waiting = False
@@ -706,11 +813,13 @@ def start_batch(
         batch.finished_at = None
         batch.analytics_job_uuid = None
 
-    # Free worker slots: stop any earlier active run for the same plaza/month.
+    # Replace only the active run for this exact stored input set. Overlapping
+    # ranges remain independent and may run concurrently.
     supersede_active_batches_for_period(
         plaza_identifier=batch.plaza_identifier,
         year=int(batch.year),
         month=int(batch.month),
+        input_set_id=batch.input_set_id,
         keep_batch_uuid=batch.batch_uuid,
     )
 
@@ -864,6 +973,9 @@ def _resolve_full_exempt_periods(job: ExceptionJob, path) -> list[tuple[int, int
     """
     step = find_batch_step_for_job(job.job_uuid)
     if step is not None and step.batch is not None:
+        if step.batch.input_set is not None:
+            from_file = _periods_from_final_workbook(path)
+            return from_file or input_set_months(step.batch.input_set)
         return [(int(step.batch.year), int(step.batch.month))]
 
     from_file = _periods_from_final_workbook(path)
@@ -911,6 +1023,7 @@ def register_full_exempt_final_local(
     plaza = job.plaza or Plaza.query.filter_by(plaza_identifier=plaza_identifier).first()
     plaza_name = (plaza.plaza_name if plaza else None) or plaza_identifier
 
+    step = find_batch_step_for_job(job.job_uuid)
     periods = _resolve_full_exempt_periods(job, path)
     if not periods:
         logger.warning("No periods resolved for full_exempt_final on job %s", job.job_uuid)
@@ -979,13 +1092,18 @@ def register_full_exempt_final_local(
 
     first_row: PlazaMonthlyExceptionInput | None = None
     for year, month in periods:
-        PlazaMonthlyExceptionInput.query.filter_by(
+        delete_query = PlazaMonthlyExceptionInput.query.filter_by(
             plaza_identifier=plaza_identifier,
             year=year,
             month=month,
             slot="full_exempt_final",
             source="pipeline_output",
-        ).delete()
+        )
+        if step is not None and step.batch is not None and step.batch.input_set_id:
+            delete_query = delete_query.filter(
+                PlazaMonthlyExceptionInput.input_set_id.is_(None)
+            )
+        delete_query.delete()
         row = PlazaMonthlyExceptionInput(
             plaza_identifier=plaza_identifier,
             year=year,
@@ -1006,6 +1124,35 @@ def register_full_exempt_final_local(
         db.session.add(row)
         if first_row is None:
             first_row = row
+
+    if step is not None:
+        batch = step.batch
+        if batch is not None and batch.input_set_id:
+            PlazaMonthlyExceptionInput.query.filter_by(
+                input_set_id=batch.input_set_id,
+                slot="full_exempt_final",
+                source="pipeline_output",
+            ).delete()
+            db.session.add(
+                PlazaMonthlyExceptionInput(
+                    plaza_identifier=plaza_identifier,
+                    year=int(batch.year),
+                    month=int(batch.month),
+                    input_set_id=batch.input_set_id,
+                    slot="full_exempt_final",
+                    original_file_name=friendly_name,
+                    s3_key=key,
+                    file_url=file_url,
+                    file_size_bytes=size,
+                    content_type=content_type,
+                    source="pipeline_output",
+                    source_job_uuid=job.job_uuid,
+                    source_job_display_name=(
+                        job.display_name
+                        or job.to_dict(include_files=False).get("job_name")
+                    ),
+                )
+            )
 
     db.session.commit()
     period_label = ", ".join(f"{y}-{m:02d}" for y, m in periods)
@@ -1088,13 +1235,18 @@ def register_invalid_table_from_lookup(
         key = f"{LOCAL_OBJECT_PREFIX}{dest}"
         file_url = None
 
-    PlazaMonthlyExceptionInput.query.filter_by(
+    monthly_delete = PlazaMonthlyExceptionInput.query.filter_by(
         plaza_identifier=batch.plaza_identifier,
         year=year,
         month=month,
         slot="invalid_table",
         source="pipeline_output",
-    ).delete()
+    )
+    if batch.input_set_id:
+        monthly_delete = monthly_delete.filter(
+            PlazaMonthlyExceptionInput.input_set_id.is_(None)
+        )
+    monthly_delete.delete()
     row = PlazaMonthlyExceptionInput(
         plaza_identifier=batch.plaza_identifier,
         year=year,
@@ -1108,6 +1260,29 @@ def register_invalid_table_from_lookup(
         source="pipeline_output",
     )
     db.session.add(row)
+    if batch.input_set_id:
+        PlazaMonthlyExceptionInput.query.filter_by(
+            input_set_id=batch.input_set_id,
+            slot="invalid_table",
+            source="pipeline_output",
+        ).delete()
+        db.session.add(
+            PlazaMonthlyExceptionInput(
+                plaza_identifier=batch.plaza_identifier,
+                year=year,
+                month=month,
+                input_set_id=batch.input_set_id,
+                slot="invalid_table",
+                original_file_name=friendly_name,
+                s3_key=key,
+                file_url=file_url,
+                file_size_bytes=path.stat().st_size,
+                content_type="text/csv",
+                source="pipeline_output",
+                source_job_uuid=job.job_uuid,
+                source_job_display_name=job.display_name,
+            )
+        )
     db.session.commit()
     return row
 
@@ -1118,6 +1293,13 @@ def register_full_exempt_final_from_job(job: ExceptionJob) -> PlazaMonthlyExcept
     if step is None:
         return None
     batch = step.batch
+    if batch.input_set_id:
+        row = PlazaMonthlyExceptionInput.query.filter_by(
+            input_set_id=batch.input_set_id,
+            slot="full_exempt_final",
+        ).order_by(PlazaMonthlyExceptionInput.id.desc()).first()
+        if row is not None:
+            return row
     return PlazaMonthlyExceptionInput.query.filter_by(
         plaza_identifier=batch.plaza_identifier,
         year=batch.year,
@@ -1359,9 +1541,13 @@ def reconcile_duplicate_active_batches() -> int:
     if not active:
         return 0
 
-    newest_by_period: dict[tuple[str, int, int], ExceptionPipelineBatch] = {}
+    newest_by_period: dict[tuple, ExceptionPipelineBatch] = {}
     for batch in active:
-        key = (batch.plaza_identifier, int(batch.year), int(batch.month))
+        key = (
+            (batch.plaza_identifier, "range", int(batch.input_set_id))
+            if batch.input_set_id
+            else (batch.plaza_identifier, "month", int(batch.year), int(batch.month))
+        )
         newest_by_period[key] = batch  # ascending id → last wins
 
     cancelled = 0
@@ -1374,7 +1560,11 @@ def reconcile_duplicate_active_batches() -> int:
         "Uploaded input files were kept."
     )
     for batch in active:
-        key = (batch.plaza_identifier, int(batch.year), int(batch.month))
+        key = (
+            (batch.plaza_identifier, "range", int(batch.input_set_id))
+            if batch.input_set_id
+            else (batch.plaza_identifier, "month", int(batch.year), int(batch.month))
+        )
         keep = newest_by_period.get(key)
         if keep is None or keep.id == batch.id:
             continue
@@ -1406,6 +1596,7 @@ def supersede_active_batches_for_period(
     plaza_identifier: str,
     year: int,
     month: int,
+    input_set_id: int | None = None,
     keep_batch_uuid: str,
 ) -> int:
     """
@@ -1413,14 +1604,21 @@ def supersede_active_batches_for_period(
     is not blocked by leftover jobs after a restart or a prior incomplete run.
     Monthly uploaded inputs are left unchanged.
     """
-    others = (
-        ExceptionPipelineBatch.query.filter(
-            ExceptionPipelineBatch.plaza_identifier == plaza_identifier,
+    query = ExceptionPipelineBatch.query.filter(
+        ExceptionPipelineBatch.plaza_identifier == plaza_identifier,
+        ExceptionPipelineBatch.status.in_(("queued", "running")),
+        ExceptionPipelineBatch.batch_uuid != keep_batch_uuid,
+    )
+    if input_set_id:
+        query = query.filter(ExceptionPipelineBatch.input_set_id == int(input_set_id))
+    else:
+        query = query.filter(
+            ExceptionPipelineBatch.input_set_id.is_(None),
             ExceptionPipelineBatch.year == int(year),
             ExceptionPipelineBatch.month == int(month),
-            ExceptionPipelineBatch.status.in_(("queued", "running")),
-            ExceptionPipelineBatch.batch_uuid != keep_batch_uuid,
         )
+    others = (
+        query
         .order_by(ExceptionPipelineBatch.id.asc())
         .all()
     )
