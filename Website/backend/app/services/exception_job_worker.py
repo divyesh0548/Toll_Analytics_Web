@@ -2240,13 +2240,14 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     if plaza is None:
         raise RuntimeError(f"Plaza not found: {job.plaza_identifier}")
 
-    # Ensure entity_name exists before starting downloads.
+    # E4 still needs the plaza entity name for its rates lookup; transaction
+    # files are supplied by the user and are no longer fetched from submissions.
     entity_name = require_entity_name(job.plaza_identifier)
 
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"e4_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
-    job.progress_message = f"Downloading pass files from S3 (entity={entity_name})…"
+    job.progress_message = "Downloading uploaded Pass, ETC, and VRN files from S3…"
     db.session.commit()
 
     e4_root = e4_program_root()
@@ -2260,28 +2261,33 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
     process_dir = jobs_root / process_name
     pass_dir = process_dir / "pass"
+    etc_dir = process_dir / "etc"
+    vrn_dir = process_dir / "vrn"
     output_dir = process_dir / "output"
     pass_dir.mkdir(parents=True, exist_ok=True)
+    etc_dir.mkdir(parents=True, exist_ok=True)
+    vrn_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    files = (
-        ExceptionJobFile.query.filter_by(job_id=job.id, slot="pass")
-        .order_by(ExceptionJobFile.id.asc())
-        .all()
-    )
-    if not files:
-        raise RuntimeError("No pass files on this E4 job.")
+    input_dirs = {"pass": pass_dir, "etc": etc_dir, "vrn": vrn_dir}
+    for slot, destination_dir in input_dirs.items():
+        files = (
+            ExceptionJobFile.query.filter_by(job_id=job.id, slot=slot)
+            .order_by(ExceptionJobFile.id.asc())
+            .all()
+        )
+        if not files:
+            raise RuntimeError(f"No {slot.upper()} files on this E4 job.")
 
-    used_names: set[str] = set()
-    for row in files:
-        base_name = shorten_local_filename(Path(row.original_file_name).name)
-        if base_name.lower() in used_names:
-            stem = Path(base_name).stem[:40]
-            suffix = Path(base_name).suffix
-            base_name = f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
-        used_names.add(base_name.lower())
-        dest = pass_dir / base_name
-        download_to_path(row.s3_key, dest)
+        used_names: set[str] = set()
+        for row in files:
+            base_name = shorten_local_filename(Path(row.original_file_name).name)
+            if base_name.lower() in used_names:
+                stem = Path(base_name).stem[:40]
+                suffix = Path(base_name).suffix
+                base_name = f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
+            used_names.add(base_name.lower())
+            download_to_path(row.s3_key, destination_dir / base_name)
 
     job.progress_message = "Running E4 pipeline (pass → ETC/VRN → rates → metrics)…"
     db.session.commit()
@@ -2293,6 +2299,8 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     output_file = output_dir / "merged_pass_files.xlsx"
     env = _build_e4_subprocess_env()
     env["E4_ENTITY_NAME"] = entity_name
+    env["E4_VRN_INPUT_FOLDER"] = str(vrn_dir)
+    env["E4_ETC_INPUT_FOLDER"] = str(etc_dir)
     child = _popen_job(
         [
             sys.executable,

@@ -427,7 +427,13 @@ def list_local_etc_files(folder: Path) -> list[Path]:
     return sorted(files)
 
 
-def merge_etc_files(paths: list[Path], config: dict, output_path: Path) -> Path:
+def merge_etc_files(
+    paths: list[Path],
+    config: dict,
+    output_path: Path,
+    *,
+    strict: bool = False,
+) -> Path:
     keywords = config.get("header_keywords") or []
     scan_rows = int(config.get("header_scan_rows") or 25)
     min_matches = int(config.get("min_header_matches") or 3)
@@ -460,6 +466,11 @@ def merge_etc_files(paths: list[Path], config: dict, output_path: Path) -> Path:
     if not frames:
         raise RuntimeError(
             "No ETC files could be parsed for merge.\n" + "\n".join(errors)
+        )
+    if strict and errors:
+        raise RuntimeError(
+            "Some uploaded ETC files could not be merged; refusing partial E4 input:\n"
+            + "\n".join(errors)
         )
 
     merged = pd.concat(frames, ignore_index=True)

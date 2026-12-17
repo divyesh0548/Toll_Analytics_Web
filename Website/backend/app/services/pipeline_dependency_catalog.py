@@ -125,9 +125,9 @@ PIPELINE_PROGRAMS: list[dict] = [
         "label": "E04 — Local passes to commercial vehicles",
         "sort_order": 20,
         "requires_pipeline_plaza_key": False,
-        "required_slots": ["pass"],
+        "required_slots": ["pass", "etc", "vrn"],
         "optional_slots": [],
-        "slot_map": {"pass": "pass"},
+        "slot_map": {"pass": "pass", "etc": "etc", "vrn": "vrn"},
         "produces_slots": [],
     },
     {

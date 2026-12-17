@@ -1293,7 +1293,7 @@ export function ExceptionUploadsPage() {
                       />
                       {(activeProcess?.requires_entity_name ?? selectedProgram.requires_entity_name) ? (
                         <p className="text-small text-muted-foreground">
-                          Entity name for rates and downloads is configured on the plaza record.
+                          Entity name for rate lookup is configured on the plaza record.
                         </p>
                       ) : null}
                     </div>

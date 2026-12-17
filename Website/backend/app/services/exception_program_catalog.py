@@ -78,9 +78,9 @@ E04_PROGRAM = {
     "code": "e04",
     "label": "E04 — Local passes to commercial vehicles",
     "description": (
-        "Upload pass files; ETC/VRN are downloaded automatically when needed. "
-        "Updates E04 metrics and uploads merged output to S3. "
-        "Plaza only — exception entity name is stored on the plaza record."
+        "Upload Pass, ETC, and VRN files. Multiple files of each type are merged "
+        "before processing. Updates E04 metrics and uploads merged output to S3. "
+        "The plaza's configured entity name is used for rate lookup."
     ),
     "group_exception_codes": ["E04"],
     "group_exception_type_ids": [4],
@@ -92,6 +92,20 @@ E04_PROGRAM = {
         {
             "key": "pass",
             "label": "Pass files",
+            "required": True,
+            "multiple": True,
+            "accept": ".xlsx,.xls,.xlsm,.csv",
+        },
+        {
+            "key": "etc",
+            "label": "ETC files",
+            "required": True,
+            "multiple": True,
+            "accept": ".xlsx,.xls,.xlsm,.csv",
+        },
+        {
+            "key": "vrn",
+            "label": "VRN files",
             "required": True,
             "multiple": True,
             "accept": ".xlsx,.xls,.xlsm,.csv",

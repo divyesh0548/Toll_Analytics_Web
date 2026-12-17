@@ -571,6 +571,8 @@ def merge_vrn_files(
     config: dict,
     output_path: Path,
     date_order: str = "",
+    *,
+    strict: bool = False,
 ) -> Path:
     keywords = config.get("header_keywords") or []
     scan_rows = int(config.get("header_scan_rows") or 25)
@@ -603,6 +605,11 @@ def merge_vrn_files(
 
     if not frames:
         raise RuntimeError("No VRN files could be parsed.\n" + "\n".join(errors))
+    if strict and errors:
+        raise RuntimeError(
+            "Some uploaded VRN files could not be merged; refusing partial E4 input:\n"
+            + "\n".join(errors)
+        )
 
     merged = pd.concat(frames, ignore_index=True)
     data_cols = [c for c in merge_columns.keys() if c in merged.columns]

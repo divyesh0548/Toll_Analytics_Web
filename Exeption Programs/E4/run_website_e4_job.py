@@ -6,6 +6,9 @@ Usage:
     --pass-folder <dir with uploaded pass files> \\
     --plaza-identifier <uuid> \\
     [--output-file <merged xlsx path>]
+
+ETC and VRN input folders are supplied through E4_ETC_INPUT_FOLDER and
+E4_VRN_INPUT_FOLDER. Each may contain multiple uploaded source files.
 """
 
 from __future__ import annotations

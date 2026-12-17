@@ -1,11 +1,10 @@
 """
 E4 — Pass merge → Trips taken (ETC if needed) → VRN TC Class → rates → Loss → DB.
 
-1. Merge pass files. Stop if a Pass Type is not in config.json.
+1. Merge uploaded pass files. Stop if a Pass Type is not in config.json.
    Then drop empty vehicles and MP + Car/Jeep/Van rows.
-2. If Trips taken missing: download/merge ETC for the Start Effective Date
-   range (earliest → latest after merge) and count trips.
-3. Download/merge VRN for the same date range; map TC Class onto pass vehicles.
+2. Merge uploaded ETC files and, when Trips taken is missing, count trips from ETC.
+3. Merge uploaded VRN files and map TC Class onto pass vehicles.
    Pass and VRN date order is inferred once per file from date values.
 4. Map TC Class → index → single journey rate (PLAZA_RATES vs Apr26 onwards by
    validity end date). Total Charge = Trips × Rate; Loss = Total Charge − Issuance Fee
@@ -15,7 +14,8 @@ E4 — Pass merge → Trips taken (ETC if needed) → VRN TC Class → rates →
 6. Optional: upload merged_pass_files.xlsx to S3 when UPLOAD_OUTPUT_TO_S3=True.
 
 Run:
-  1. Set PASS_INPUT_FOLDER / PLAZA_IDENTIFIER (entity_name from plaza_entity_map.json)
+  1. Set PASS_INPUT_FOLDER, ETC_INPUT_FOLDER, VRN_INPUT_FOLDER, and PLAZA_IDENTIFIER.
+     The plaza entity_name is used only to select rates.
   2. python E4_main.py
      or: python E4_main.py <plaza_uuid>
   Website jobs set E4_* environment variables (see run_website_e4_job.py).
@@ -29,7 +29,7 @@ import json
 import os
 import re
 import sys
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -56,13 +56,16 @@ from common.s3_output_upload import (  # noqa: E402
 )
 
 CONFIG_PATH = BASE_DIR / "config.json"
-ETC_DOWNLOAD_MERGE_PATH = BASE_DIR / "etc-download-merge.py"
-VRN_DOWNLOAD_MERGE_PATH = BASE_DIR / "vrn-download-merge.py"
+ETC_MERGE_MODULE_PATH = BASE_DIR / "etc-download-merge.py"
+VRN_MERGE_MODULE_PATH = BASE_DIR / "vrn-download-merge.py"
 
 # --- Runtime inputs (edit these; not in config.json) ---
-# Website overrides via env: E4_PASS_INPUT_FOLDER, E4_MERGED_OUTPUT_FILE,
-# E4_PLAZA_IDENTIFIER, E4_ENTITY_NAME, E4_METRICS_DB_UPDATE, E4_UPLOAD_OUTPUT_TO_S3, E4_DB_DRY_RUN.
+# Website overrides via env: E4_PASS_INPUT_FOLDER, E4_VRN_INPUT_FOLDER,
+# E4_ETC_INPUT_FOLDER, E4_MERGED_OUTPUT_FILE, E4_PLAZA_IDENTIFIER,
+# E4_ENTITY_NAME, E4_METRICS_DB_UPDATE, E4_UPLOAD_OUTPUT_TO_S3, E4_DB_DRY_RUN.
 PASS_INPUT_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E4\Pass"
+VRN_INPUT_FOLDER = ""
+ETC_INPUT_FOLDER = ""
 MERGED_OUTPUT_FILE = BASE_DIR / "output" / "merged_pass_files.xlsx"
 # Optional override. Prefer resolving from PLAZA_IDENTIFIER via
 # common/plaza_entity_map.json (shared by all exception programs).
@@ -87,10 +90,15 @@ def _env_flag(name: str, default: bool) -> bool:
 def _apply_runtime_env_overrides() -> None:
     """Apply E4_* env vars set by the Website worker (or CLI wrapper)."""
     global PASS_INPUT_FOLDER, MERGED_OUTPUT_FILE, ENTITY_NAME, PLAZA_IDENTIFIER
+    global VRN_INPUT_FOLDER, ETC_INPUT_FOLDER
     global DB_DRY_RUN, Metrics_DB_Update, UPLOAD_OUTPUT_TO_S3
 
     if os.environ.get("E4_PASS_INPUT_FOLDER", "").strip():
         PASS_INPUT_FOLDER = os.environ["E4_PASS_INPUT_FOLDER"].strip()
+    if os.environ.get("E4_VRN_INPUT_FOLDER", "").strip():
+        VRN_INPUT_FOLDER = os.environ["E4_VRN_INPUT_FOLDER"].strip()
+    if os.environ.get("E4_ETC_INPUT_FOLDER", "").strip():
+        ETC_INPUT_FOLDER = os.environ["E4_ETC_INPUT_FOLDER"].strip()
     if os.environ.get("E4_MERGED_OUTPUT_FILE", "").strip():
         MERGED_OUTPUT_FILE = Path(os.environ["E4_MERGED_OUTPUT_FILE"].strip())
     if os.environ.get("E4_ENTITY_NAME", "").strip():
@@ -583,10 +591,10 @@ def resolve_plaza_identifier() -> str:
 
 def resolve_entity_name() -> str:
     """
-    submissions.entity_name for rates + ETC/VRN downloads.
+    Entity name used to select E4 rates for this plaza.
 
     Order: ENTITY_NAME / E4_ENTITY_NAME → plaza_entity_map.json (via plaza) →
-    legacy CLI entity → prompt.
+    legacy CLI entity → prompt. ETC and VRN are supplied as job inputs.
     """
     name = str(ENTITY_NAME or "").strip()
     if name:
@@ -607,7 +615,7 @@ def resolve_entity_name() -> str:
     name = input("Enter entity_name (submissions.entity_name): ").strip()
     if not name:
         raise RuntimeError(
-            "entity_name is required for ETC/VRN download and rates. "
+            "entity_name is required for E4 rate lookup. "
             "Set it in common/plaza_entity_map.json for this plaza_identifier, "
             "or pass ENTITY_NAME / CLI args."
         )
@@ -647,47 +655,11 @@ def months_from_pass_start(df: pd.DataFrame, config: dict) -> list[tuple[int, in
     return pairs
 
 
-def validity_date_range(df: pd.DataFrame, config: dict) -> tuple[date, date]:
-    """Earliest and latest Start Effective Date after the pass merge (end date unused)."""
-    headers = [str(c) for c in df.columns]
-    start_aliases = config.get("pass_start_date_column_names") or []
-    if not start_aliases:
-        raise RuntimeError("pass_start_date_column_names is empty in config.json")
-
-    start_col = resolve_column(headers, start_aliases)
-    if not start_col:
-        raise RuntimeError(
-            "Could not resolve Start Effective Date column "
-            f"(pass_start_date_column_names={start_aliases!r}). "
-            f"Available: {list(df.columns)}"
-        )
-
-    order = str(config.get("pass_date_order") or "").strip()
-    start_parsed = parse_datetime_series(df[start_col], order or None)
-    if start_parsed.isna().all():
-        raise RuntimeError(f"No valid datetimes in start column {start_col!r}")
-
-    earliest = start_parsed.min()
-    latest = start_parsed.max()
-    start_d = earliest.date() if hasattr(earliest, "date") else pd.Timestamp(earliest).date()
-    end_d = latest.date() if hasattr(latest, "date") else pd.Timestamp(latest).date()
-    if end_d < start_d:
-        raise RuntimeError(
-            f"Invalid start-date range: earliest {start_d} is after latest {end_d}"
-        )
-
-    print(
-        f"Start Effective Date range from {start_col!r}: "
-        f"{start_d.isoformat()} → {end_d.isoformat()}"
-    )
-    return start_d, end_d
-
-
-def load_etc_download_merge_module():
-    path = ETC_DOWNLOAD_MERGE_PATH
+def load_etc_merge_module():
+    path = ETC_MERGE_MODULE_PATH
     if not path.is_file():
-        raise FileNotFoundError(f"ETC download script not found: {path}")
-    spec = importlib.util.spec_from_file_location("e4_etc_download_merge", path)
+        raise FileNotFoundError(f"ETC merge module not found: {path}")
+    spec = importlib.util.spec_from_file_location("e4_etc_merge", path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not load module from {path}")
     module = importlib.util.module_from_spec(spec)
@@ -695,11 +667,11 @@ def load_etc_download_merge_module():
     return module
 
 
-def load_vrn_download_merge_module():
-    path = VRN_DOWNLOAD_MERGE_PATH
+def load_vrn_merge_module():
+    path = VRN_MERGE_MODULE_PATH
     if not path.is_file():
-        raise FileNotFoundError(f"VRN download script not found: {path}")
-    spec = importlib.util.spec_from_file_location("e4_vrn_download_merge", path)
+        raise FileNotFoundError(f"VRN merge module not found: {path}")
+    spec = importlib.util.spec_from_file_location("e4_vrn_merge", path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not load module from {path}")
     module = importlib.util.module_from_spec(spec)
@@ -1004,19 +976,25 @@ def run_vrn_tc_rates_loss(
     config: dict,
     output_path: Path,
 ) -> pd.DataFrame:
-    start_d, end_d = validity_date_range(merged, config)
     entity_name = resolve_entity_name()
-    print(f"Starting VRN download/merge for entity_name={entity_name!r}")
-
-    vrn_mod = load_vrn_download_merge_module()
-    vrn_path = vrn_mod.run_vrn_download_merge(
-        entity_name,
-        start_d.isoformat(),
-        end_d.isoformat(),
-        delete_downloads=False,
+    print("Merging user-uploaded VRN files…")
+    vrn_mod = load_vrn_merge_module()
+    vrn_folder = Path(VRN_INPUT_FOLDER).expanduser()
+    if not VRN_INPUT_FOLDER or not vrn_folder.is_dir():
+        raise FileNotFoundError(
+            f"E4 VRN input folder not found: {VRN_INPUT_FOLDER or '(not configured)'}"
+        )
+    vrn_files = vrn_mod.list_local_files(vrn_folder)
+    if not vrn_files:
+        raise FileNotFoundError(f"No VRN files found in {vrn_folder}")
+    vrn_config = vrn_mod.load_config()
+    vrn_path = vrn_mod.merge_vrn_files(
+        vrn_files,
+        vrn_config,
+        Path(output_path).parent / "merged_vrn.csv",
+        date_order="",
+        strict=True,
     )
-    if vrn_path is None:
-        raise RuntimeError("VRN download finished without a merged file path.")
     print(f"VRN merge complete: {vrn_path}")
 
     vrn_lookup = build_vrn_tc_class_lookup(Path(vrn_path))
@@ -1165,35 +1143,41 @@ def save_merged_pass(df: pd.DataFrame, output_path: Path) -> Path:
     return output_path
 
 
-def maybe_run_etc_download(merged: pd.DataFrame, config: dict, output_path: Path) -> pd.DataFrame:
+def merge_uploaded_etc_files(output_path: Path) -> Path:
+    folder = Path(ETC_INPUT_FOLDER).expanduser()
+    if not ETC_INPUT_FOLDER or not folder.is_dir():
+        raise FileNotFoundError(
+            f"E4 ETC input folder not found: {ETC_INPUT_FOLDER or '(not configured)'}"
+        )
+    etc_mod = load_etc_merge_module()
+    files = etc_mod.list_local_etc_files(folder)
+    if not files:
+        raise FileNotFoundError(f"No ETC files found in {folder}")
+    print(f"Merging {len(files)} user-uploaded ETC file(s)…")
+    etc_config = etc_mod.load_config()
+    return etc_mod.merge_etc_files(files, etc_config, output_path, strict=True)
+
+
+def maybe_fill_trips_from_etc(
+    merged: pd.DataFrame,
+    config: dict,
+    output_path: Path,
+    etc_path: Path,
+) -> pd.DataFrame:
     headers = [str(c) for c in merged.columns]
     trips_col = resolve_column(headers, config.get("trips_taken_column_names") or [])
     if trips_col:
         print(
             f"Trips taken column found ({trips_col!r}) — "
-            "skipping ETC download/merge and trip counting."
+            "uploaded ETC files were merged, but trip counting is not needed."
         )
         return merged
 
-    print(
-        "Trips taken column not found — deriving ETC date range "
-        "from Start Effective Date (earliest → latest)."
-    )
-    start_d, end_d = validity_date_range(merged, config)
-    entity_name = resolve_entity_name()
-    print(f"Starting ETC download/merge for entity_name={entity_name!r}")
-
-    etc_mod = load_etc_download_merge_module()
-    etc_path = etc_mod.run_etc_download_merge(
-        entity_name,
-        start_d.isoformat(),
-        end_d.isoformat(),
-    )
     if etc_path is None:
-        raise RuntimeError("ETC download finished without a merged file path.")
-    print(f"ETC merge complete: {etc_path}")
+        raise RuntimeError("Uploaded ETC files were not merged.")
 
-    updated = fill_trips_taken_from_etc(merged, Path(etc_path), config)
+    print(f"Trips taken column not found — filling from uploaded ETC merge: {etc_path}")
+    updated = fill_trips_taken_from_etc(merged, etc_path, config)
     save_merged_pass(updated, output_path)
     return updated
 
@@ -1246,7 +1230,8 @@ def main() -> int:
         _write_empty_filter_metrics(months_hint, dry_run=bool(DB_DRY_RUN))
         return 0
 
-    merged = maybe_run_etc_download(merged, config, output_path)
+    etc_path = merge_uploaded_etc_files(Path(output_path).parent / "merged_etc.csv")
+    merged = maybe_fill_trips_from_etc(merged, config, output_path, etc_path)
     merged = run_vrn_tc_rates_loss(merged, config, output_path)
 
     if not Metrics_DB_Update:
