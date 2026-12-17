@@ -14,41 +14,35 @@ Why not physically move into `backend/`?
 
 If you later want them under `backend/programs/`, set those env vars — catalogs already honor them.
 
-### 2. Fat image + Selenium — does scraping run in Docker?
+### 2. Backend container + externally hosted Selenium Grid
 
-**Yes.** Two modes, both controlled only from `Website/backend/.env`
-(via `Exeption Programs/common/selenium_scrape_config.py`):
+The Compose stack starts only the application backend and frontend. Selenium Grid
+is hosted separately; the backend reads its URL and scrape limits from
+`Website/backend/.env` (via `Exeption Programs/common/selenium_scrape_config.py`).
 
 | Mode | When | How |
 |------|------|-----|
-| **Local Chrome** | `SCRAPE_USE_GRID=0` | Chrome runs **inside the backend container** (fat image). No Grid containers needed. |
-| **Selenium Grid** | `SCRAPE_USE_GRID=1` | Backend opens remote sessions on an existing **selenium-hub**; Chrome nodes can be auto-spawned or started via Compose. |
+| **Local Chrome** | `SCRAPE_USE_GRID=0` | Chrome runs inside the backend container. |
+| **Selenium Grid** | `SCRAPE_USE_GRID=1` | Backend connects to the URL in `backend/.env` and uses the Grid's registered nodes. |
 
-In `backend/.env`:
+For the separately hosted Grid, configure `backend/.env` with its reachable URL.
+Compose pins `SCRAPE_AUTO_MANAGE_NODES=0`, so it uses the Grid's existing nodes and
+does not start Selenium or Chrome containers. It does not override `SCRAPE_GRID_URL`.
+Use an address reachable **from inside the backend container** (for example,
+`host.docker.internal` for a Grid published on the Docker host, or the server's
+LAN/host address for a remote Grid).
+
+Relevant `backend/.env` settings:
 
 ```bash
 SCRAPE_ENABLED=1
 SCRAPE_USE_GRID=1
-SCRAPE_GRID_URL=http://localhost:4444/wd/hub   # host Python; use host.docker.internal from Docker
-SCRAPE_MAX_NODES=3                              # Chrome node containers to auto-start
+SCRAPE_GRID_URL=http://your-grid-host:4444/wd/hub
+SCRAPE_MAX_NODES=3
 SCRAPE_MAX_CONCURRENCY=3                        # parallel scrape sessions
-SCRAPE_AUTO_MANAGE_NODES=1                      # spawn auto-chrome-node-* against existing hub
+SCRAPE_AUTO_MANAGE_NODES=0  # Compose forces this off for the hosted-Grid setup
 SCRAPE_HEADLESS=1
 ```
-
-**Auto nodes (recommended with an existing hub):** start/keep `selenium-hub` running, set
-`SCRAPE_AUTO_MANAGE_NODES=1`. Jobs spawn `SCRAPE_MAX_NODES` Chrome containers on the
-`selenium-grid` Docker network, scrape with `SCRAPE_MAX_CONCURRENCY` workers, then remove
-the nodes. Backend needs Docker socket access for this (Compose mounts it when Grid is used).
-
-**Static Compose nodes (optional):** leave auto-manage off and start the profile:
-
-```bash
-docker compose --profile selenium up --build
-```
-
-If the hub runs on the **host** and jobs run in Docker, set
-`SCRAPE_GRID_URL=http://host.docker.internal:4444/wd/hub` (Docker Desktop).
 
 ### 5. Multithreading for jobs?
 
@@ -74,8 +68,9 @@ Scale later with a dedicated `worker` service + DB lock if needed — not now.
 
 ## Quick start
 
-1. Ensure secrets live in **one** file: `Website/backend/.env`  
-   (see `backend/.env.example`; keys from old `Exeption Programs/.env` / `E4/.env` were merged if missing).
+1. Ensure secrets and the external Selenium URL live in `Website/backend/.env`
+   (see `backend/.env.example`). Copy `Website/.env.example` to `Website/.env` if
+   you want to override Compose port defaults.
 
 2. From `Website/`:
 
@@ -83,7 +78,8 @@ Scale later with a dedicated `worker` service + DB lock if needed — not now.
 docker compose up --build
 ```
 
-3. Open **http://localhost:8080** (frontend). Backend direct: **http://localhost:5000**.
+3. Open **http://localhost:5177** (frontend). Backend direct: **http://localhost:5005**.
+   Change `FRONTEND_PORT` and `BACKEND_PORT` in `Website/.env` to use different host ports.
 
 ---
 
@@ -181,8 +177,8 @@ paste (adjust origins as needed):
     "AllowedHeaders": ["*"],
     "AllowedMethods": ["GET", "PUT", "HEAD"],
     "AllowedOrigins": [
-      "http://localhost:8080",
-      "http://127.0.0.1:8080",
+      "http://localhost:5177",
+      "http://127.0.0.1:5177",
       "http://localhost:5173",
       "https://mariah-pernickety-phraseologically.ngrok-free.dev"
     ],

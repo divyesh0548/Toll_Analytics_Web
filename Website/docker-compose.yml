@@ -1,18 +1,8 @@
 # Run from Website/:
 #   docker compose up --build
 #
-# Optional Selenium Grid:
-#   Preferred: existing selenium-hub + SCRAPE_AUTO_MANAGE_NODES=1
-#     (jobs spawn SCRAPE_MAX_NODES Chrome containers, then remove them)
-#   Or: docker compose --profile selenium up  (static hub + 3 chrome-node-*)
-#
-# In backend/.env:
-#   SCRAPE_USE_GRID=1
-#   SCRAPE_GRID_URL=http://host.docker.internal:4444/wd/hub   # from Docker backend
-#   SCRAPE_MAX_NODES=3
-#   SCRAPE_MAX_CONCURRENCY=3
-#   Total scrape sessions = nodes × concurrency (sessions on each node).
-#   SCRAPE_AUTO_MANAGE_NODES=1
+# Host ports are configurable in Website/.env (see .env.example).
+# Selenium Grid is hosted separately; its URL is read from backend/.env.
 #
 # Requires Website/backend/.env (see backend/.env.example + DOCKER.md).
 
@@ -31,9 +21,8 @@ services:
       EXCEPTION_PROGRAMS_ROOT: "/app/Exeption Programs"
       PLAZA_DB_UPDATE_ROOT: /app/Plaza_db_update
       FLASK_ENV: production
-      # Hub is published on the host; from the backend container use Docker Desktop DNS.
-      # Override in .env with SCRAPE_GRID_URL=http://selenium-hub:4444/wd/hub if hub is on this network.
-      SCRAPE_GRID_URL: ${SCRAPE_GRID_URL:-http://host.docker.internal:4444/wd/hub}
+      # Use the externally hosted Grid and its already-running nodes.
+      SCRAPE_AUTO_MANAGE_NODES: "0"
     volumes:
       # Only scratch dirs — do NOT mount over program source trees
       - e4_jobs:/app/Exeption Programs/E4/jobs
@@ -51,12 +40,10 @@ services:
       # Annexure defaults (gitignored xlsx) — mount from host so rates/approved maps resolve
       - "../Exeption Programs/Exemptio query E1-2-3-13-14/Scripts/Excempy_Query/RatesAfter April:/app/Exeption Programs/Exemptio query E1-2-3-13-14/Scripts/Excempy_Query/RatesAfter April:ro"
       - "../Exeption Programs/Exemptio query E1-2-3-13-14/Scripts/Excempy_Query/Approved Exmption:/app/Exeption Programs/Exemptio query E1-2-3-13-14/Scripts/Excempy_Query/Approved Exmption:ro"
-      # Needed for SCRAPE_AUTO_MANAGE_NODES=1 (spawn chrome nodes against existing hub)
-      - /var/run/docker.sock:/var/run/docker.sock
     shm_size: "2gb"
     mem_limit: 16g
     ports:
-      - "5000:5000"
+      - "${BACKEND_PORT:-5005}:5000"
     restart: unless-stopped
 
   frontend:
@@ -64,66 +51,9 @@ services:
       context: ..
       dockerfile: Website/docker/Dockerfile.frontend
     ports:
-      - "8080:80"
+      - "${FRONTEND_PORT:-5177}:80"
     depends_on:
       - backend
-    restart: unless-stopped
-
-  # --- Optional Selenium Grid (same Docker network as backend) ---
-  selenium-hub:
-    profiles: ["selenium"]
-    image: selenium/hub:4.27.0
-    container_name: selenium-hub
-    ports:
-      - "4444:4444"
-    environment:
-      SE_NODE_MAX_SESSIONS: 3
-      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
-    restart: unless-stopped
-
-  chrome-node-1:
-    profiles: ["selenium"]
-    image: selenium/node-chrome:4.27.0
-    shm_size: "2gb"
-    depends_on:
-      - selenium-hub
-    environment:
-      SE_EVENT_BUS_HOST: selenium-hub
-      SE_EVENT_BUS_PUBLISH_PORT: 4442
-      SE_EVENT_BUS_SUBSCRIBE_PORT: 4443
-      SE_NODE_MAX_SESSIONS: 1
-      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
-      SE_NODE_SESSION_TIMEOUT: 300
-    restart: unless-stopped
-
-  chrome-node-2:
-    profiles: ["selenium"]
-    image: selenium/node-chrome:4.27.0
-    shm_size: "2gb"
-    depends_on:
-      - selenium-hub
-    environment:
-      SE_EVENT_BUS_HOST: selenium-hub
-      SE_EVENT_BUS_PUBLISH_PORT: 4442
-      SE_EVENT_BUS_SUBSCRIBE_PORT: 4443
-      SE_NODE_MAX_SESSIONS: 1
-      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
-      SE_NODE_SESSION_TIMEOUT: 300
-    restart: unless-stopped
-
-  chrome-node-3:
-    profiles: ["selenium"]
-    image: selenium/node-chrome:4.27.0
-    shm_size: "2gb"
-    depends_on:
-      - selenium-hub
-    environment:
-      SE_EVENT_BUS_HOST: selenium-hub
-      SE_EVENT_BUS_PUBLISH_PORT: 4442
-      SE_EVENT_BUS_SUBSCRIBE_PORT: 4443
-      SE_NODE_MAX_SESSIONS: 1
-      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
-      SE_NODE_SESSION_TIMEOUT: 300
     restart: unless-stopped
 
 volumes:
