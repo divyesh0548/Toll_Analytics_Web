@@ -13,6 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     EXCEPTION_PROGRAMS_ROOT="/app/Exeption Programs" \
     PLAZA_DB_UPDATE_ROOT=/app/Plaza_db_update \
     DEBIAN_FRONTEND=noninteractive \
+    TESSERACT_CMD=/usr/bin/tesseract \
     CHROME_BIN=/usr/bin/google-chrome \
     SCRAPE_HEADLESS=1
 
