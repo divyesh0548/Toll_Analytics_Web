@@ -657,14 +657,14 @@ def _stream_child_output(job: ExceptionJob, child: subprocess.Popen) -> str:
 
 
 def _job_failure_message(combined: str, *, limit: int = 2000) -> str:
-    """Prefer the last RuntimeError/ERROR line over a mid-traceback tail slice."""
+    """Prefer the last error block over a mid-traceback tail slice."""
     text = (combined or "").strip()
     if not text:
         return "Job failed with no output"
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    for ln in reversed(lines):
-        if ln.startswith("RuntimeError:") or ln.startswith("[ERROR]"):
-            return ln[:limit]
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].startswith(("RuntimeError:", "ERROR:", "[ERROR]")):
+            return "\n".join(lines[index:])[:limit]
     return text[-limit:]
 
 
