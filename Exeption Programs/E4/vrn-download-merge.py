@@ -107,9 +107,28 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     programs = BASE_DIR.parent
     if str(programs) not in sys.path:
         sys.path.insert(0, str(programs))
-    from common.mapping_store import overlay_shared_config
+    from common.header_match import normalize_header_match
+    from common.mapping_store import alias_list, overlay_shared_config
 
-    return overlay_shared_config(config, header_source="vrn", match_source="vrn_thin")
+    config = overlay_shared_config(
+        config, header_source="vrn", match_source="vrn_thin"
+    )
+    merge_columns = config.get("merge_columns") or {}
+    for canonical, local_aliases in merge_columns.items():
+        local_aliases = (
+            local_aliases if isinstance(local_aliases, list) else [local_aliases]
+        )
+        aliases = alias_list("column_alias", str(canonical)) + local_aliases
+        merged: list[str] = []
+        seen: set[str] = set()
+        for alias in aliases:
+            text = str(alias)
+            key = normalize_header_match(text)
+            if key and key not in seen:
+                merged.append(text)
+                seen.add(key)
+        merge_columns[canonical] = merged
+    return config
 
 
 _BLANK_DATE = {"", "na", "n/a", "null", "none", "nat", "nan", "-"}
@@ -574,10 +593,12 @@ def merge_vrn_files(
     *,
     strict: bool = False,
 ) -> Path:
-    keywords = config.get("header_keywords") or []
+    merge_columns = config.get("merge_columns") or {}
+    keywords = list(config.get("header_keywords") or [])
+    for aliases in merge_columns.values():
+        keywords.extend(aliases if isinstance(aliases, list) else [aliases])
     scan_rows = int(config.get("header_scan_rows") or 25)
     min_matches = int(config.get("min_header_matches") or 2)
-    merge_columns = config.get("merge_columns") or {}
     if not paths:
         raise FileNotFoundError("No VRN files to merge.")
 
