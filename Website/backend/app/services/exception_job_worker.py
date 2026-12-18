@@ -663,6 +663,16 @@ def _job_failure_message(combined: str, *, limit: int = 2000) -> str:
         return "Job failed with no output"
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     for index in range(len(lines) - 1, -1, -1):
+        if lines[index].startswith("Fatal Python error:"):
+            reading_line = ""
+            for previous in range(index - 1, -1, -1):
+                if lines[previous].startswith("Reading:"):
+                    reading_line = lines[previous]
+                    break
+            fatal_block = "\n".join(lines[index:])
+            if reading_line:
+                fatal_block = f"{reading_line}\n{fatal_block}"
+            return fatal_block[:limit]
         if lines[index].startswith(("RuntimeError:", "ERROR:", "[ERROR]")):
             return "\n".join(lines[index:])[:limit]
     return text[-limit:]
