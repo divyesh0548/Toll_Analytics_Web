@@ -41,7 +41,12 @@ def _read_raw(path: Path) -> pd.DataFrame:
                 path, header=None, dtype=str, encoding="cp1252", engine="python",
                 on_bad_lines="warn", keep_default_na=False,
             )
-    return pd.read_excel(path, sheet_name=0, header=None, dtype=object)
+    try:
+        return pd.read_excel(
+            path, sheet_name=0, header=None, dtype=object, engine="calamine"
+        )
+    except Exception as exc:
+        raise ValueError(f"Could not read Excel input {path.name}: {exc}") from exc
 
 
 def _header_index(raw: pd.DataFrame) -> int:
