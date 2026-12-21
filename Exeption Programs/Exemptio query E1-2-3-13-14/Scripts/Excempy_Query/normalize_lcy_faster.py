@@ -16,6 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from openpyxl import load_workbook
@@ -24,6 +25,14 @@ from merge_files import merge_files_in_folder
 from lc_normalization_config import get_normalization_groups
 from header_matching import normalize_header_match
 from lane_labels import canonicalize_lane_label
+
+
+_WORKBOOK_LOAD_LOCK = Lock()
+
+
+def _load_workbook(*args, **kwargs):
+    with _WORKBOOK_LOAD_LOCK:
+        return load_workbook(*args, **kwargs)
 
 
 def _require_win32():
@@ -279,7 +288,7 @@ def normalize_csv_file(file_path: Path, lookup: Dict[str, str]) -> int:
 
 def normalize_xlsx_file(file_path: Path, lookup: Dict[str, str]) -> int:
     print(f"[START][XLSX] {file_path.name}")
-    wb = load_workbook(file_path, keep_links=False)
+    wb = _load_workbook(file_path, keep_links=False)
     total_changes = 0
     try:
         for ws in wb.worksheets:
@@ -577,7 +586,7 @@ def convert_xlsx_to_csv_with_normalization(
 
     sheet_specs: List[Tuple[int, int, int]] = []
     skipped_sheets: List[str] = []
-    wb1 = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    wb1 = _load_workbook(path, read_only=True, data_only=True, keep_links=False)
     try:
         for si, ws in enumerate(wb1.worksheets):
             sheet_name = getattr(ws, "title", f"Sheet{si}")
@@ -615,7 +624,7 @@ def convert_xlsx_to_csv_with_normalization(
 
     out_cols = max(p[2] for p in sheet_specs)
     rows_written = 0
-    wb2 = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    wb2 = _load_workbook(path, read_only=True, data_only=True, keep_links=False)
     try:
         with out_path.open("w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
