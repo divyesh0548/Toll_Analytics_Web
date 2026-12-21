@@ -250,6 +250,48 @@ export function ExceptionPipelinePage() {
     return data
   }
 
+  async function handleOpenIdr() {
+    if (!plazaIdentifier) return
+    if (!createRangeOpen) {
+      if (!selectedRangeUuid) return
+      setIdrOpen(true)
+      return
+    }
+
+    setBusy(true)
+    setError('')
+    try {
+      let targetRangeUuid = draftRangeUuid
+      if (!targetRangeUuid) {
+        const [startYear, startMonth] = rangeStart.split('-').map(Number)
+        const [endYear, endMonth] = rangeEnd.split('-').map(Number)
+        const created = await createExceptionPipelineInputRange({
+          plaza_identifier: plazaIdentifier,
+          start_year: startYear,
+          start_month: startMonth,
+          end_year: endYear,
+          end_month: endMonth,
+        })
+        targetRangeUuid = created.input_range.input_set_uuid
+        setInputRanges((previous) => [
+          created.input_range,
+          ...previous.filter(
+            (range) => range.input_set_uuid !== targetRangeUuid,
+          ),
+        ])
+      }
+
+      setSelectedRangeUuid(targetRangeUuid)
+      setDraftRangeUuid('')
+      setCreateRangeOpen(false)
+      setIdrOpen(true)
+    } catch (err) {
+      setError(err.message || 'Could not prepare month range for IDR import')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   function fileKey(file) {
     return `${file.name}::${file.size}::${file.lastModified}`
   }
@@ -716,8 +758,12 @@ export function ExceptionPipelinePage() {
               <Button
                 type="button"
                 variant="outline"
-                disabled={!plazaIdentifier || !selectedRangeUuid || createRangeOpen}
-                onClick={() => setIdrOpen(true)}
+                disabled={
+                  !plazaIdentifier ||
+                  busy ||
+                  (!selectedRangeUuid && !createRangeOpen)
+                }
+                onClick={handleOpenIdr}
               >
                 Fetch from IDR
               </Button>
