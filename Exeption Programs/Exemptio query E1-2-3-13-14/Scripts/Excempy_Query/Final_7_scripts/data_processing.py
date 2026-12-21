@@ -152,7 +152,7 @@ def load_and_preprocess_data(file_path):
     exempt_vehicle_list = df[df['MOP Final'] == 'EXEMPT'][['Veh Reg No.']].drop_duplicates()
 
     # Lane to Side Mapping — L1/L01 collapse to L01 before the half split.
-    df["Lane No"] = df["Lane No"].map(canonicalize_lane_label)
+    df["Lane No"] = df["Lane No"].astype("string[python]").map(canonicalize_lane_label)
     allocate_side_lanes(df["Lane No"])
     df['Side'] = df['Lane No'].apply(map_lane_to_side)
 
