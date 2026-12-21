@@ -57,6 +57,7 @@ export function ExceptionPipelinePage() {
   const [plazas, setPlazas] = useState([])
   const [catalog, setCatalog] = useState(null)
   const [plazaIdentifier, setPlazaIdentifier] = useState('')
+  const [loadingInputRanges, setLoadingInputRanges] = useState(false)
   const [inputRanges, setInputRanges] = useState([])
   const [selectedRangeUuid, setSelectedRangeUuid] = useState('')
   const [createRangeOpen, setCreateRangeOpen] = useState(false)
@@ -153,6 +154,9 @@ export function ExceptionPipelinePage() {
       })
       .catch((err) => {
         if (active) setError(err.message || 'Could not load saved month ranges')
+      })
+      .finally(() => {
+        if (active) setLoadingInputRanges(false)
       })
     return () => {
       active = false
@@ -251,9 +255,12 @@ export function ExceptionPipelinePage() {
   }
 
   async function handleOpenIdr() {
-    if (!plazaIdentifier) return
-    if (!createRangeOpen) {
-      if (!selectedRangeUuid) return
+    if (!plazaIdentifier) {
+      setError('Select a plaza before fetching files from IDR.')
+      return
+    }
+    if (loadingInputRanges) return
+    if (selectedRangeUuid) {
       setIdrOpen(true)
       return
     }
@@ -290,6 +297,12 @@ export function ExceptionPipelinePage() {
     } finally {
       setBusy(false)
     }
+  }
+
+  function handlePlazaChange(value) {
+    setLoadingInputRanges(Boolean(value))
+    setPlazaIdentifier(value)
+    setRunDisplayName('')
   }
 
   function fileKey(file) {
@@ -758,11 +771,7 @@ export function ExceptionPipelinePage() {
               <Button
                 type="button"
                 variant="outline"
-                disabled={
-                  !plazaIdentifier ||
-                  busy ||
-                  (!selectedRangeUuid && !createRangeOpen)
-                }
+                disabled={!plazaIdentifier || busy || loadingInputRanges}
                 onClick={handleOpenIdr}
               >
                 Fetch from IDR
@@ -839,10 +848,7 @@ export function ExceptionPipelinePage() {
                 label: p.plaza_name || p.plaza_identifier,
               }))}
               value={plazaIdentifier}
-              onChange={(value) => {
-                setPlazaIdentifier(value)
-                setRunDisplayName('')
-              }}
+              onChange={handlePlazaChange}
               placeholder="Select plaza…"
               searchPlaceholder="Search plaza…"
             />
