@@ -271,7 +271,11 @@ def words_not_in_cells(words: list[str], cells: set[str]) -> list[str]:
     return [word for word in _unique_words(words) if _header_key(word) not in cells]
 
 
-def prompt_skip_or_stop(path: Path, missing_words: list[str]) -> None:
+def prompt_skip_or_stop(
+    path: Path,
+    missing_words: list[str],
+    diagnostic: str = "",
+) -> None:
     """Ask to skip this file or stop. Skip raises SkipFile."""
     print(f"\n  Not detected in {path.name}:")
     for word in missing_words:
@@ -279,14 +283,14 @@ def prompt_skip_or_stop(path: Path, missing_words: list[str]) -> None:
     # Website / Docker jobs: auto-skip bad files (no interactive stdin).
     if _env_flag("E11_NONINTERACTIVE", False) or not sys.stdin.isatty():
         print("  Non-interactive — skipping this file.")
-        raise SkipFile(path.name)
+        raise SkipFile(diagnostic or path.name)
     while True:
         try:
             choice = input("  Skip this file [s] or stop the program [x]? ").strip().lower()
         except EOFError:
             raise RuntimeError("No input — program stopped.") from None
         if choice in {"s", "skip"}:
-            raise SkipFile(path.name)
+            raise SkipFile(diagnostic or path.name)
         if choice in {"x", "stop"}:
             raise RuntimeError("Stopped by user.")
         print("  Type s to skip this file, or x to stop the program.")
@@ -309,7 +313,21 @@ def detect_header_row(df_raw: pd.DataFrame, keywords: list[str], scan_rows: int,
             best_cells = cells
     if best_idx is None or best_score < int(min_matches):
         missing = words_not_in_cells(keyword_list, best_cells)
-        raise LookupError(", ".join(missing) if missing else "header keywords")
+        available = (
+            [
+                _header_cell(value)
+                for value in df_raw.iloc[best_idx].tolist()
+                if _header_cell(value)
+            ]
+            if best_idx is not None
+            else []
+        )
+        raise LookupError(
+            f"header not detected at best row "
+            f"{best_idx + 1 if best_idx is not None else 'none'} "
+            f"(score={best_score}/{len(keyword_keys)}); missing aliases={missing!r}; "
+            f"cells in best row={available!r}"
+        )
     return best_idx
 
 
@@ -395,6 +413,7 @@ def read_vrn_file(path: Path, config: dict) -> pd.DataFrame:
                 candidate_sheets.append((sheet_name, sample))
 
     last_missing_words: list[str] = []
+    sheet_issues: list[str] = []
     usable_candidates: list[tuple[int, int, str | None, pd.DataFrame, dict[str, str]]] = []
     for sheet_name, sample in candidate_sheets:
         try:
@@ -404,9 +423,10 @@ def read_vrn_file(path: Path, config: dict) -> pd.DataFrame:
                 scan_rows,
                 min_matches,
             )
-        except LookupError:
-            if sheet_name is not None:
-                print(f"  Skipping sheet {sheet_name!r}: no matching header row.")
+        except LookupError as exc:
+            issue = f"sheet {sheet_name!r}: {exc}" if sheet_name is not None else f"CSV: {exc}"
+            sheet_issues.append(issue)
+            print(f"  Skipping {issue}")
             continue
 
         headers = [_header_cell(value) for value in sample.iloc[header_idx].tolist()]
@@ -424,11 +444,17 @@ def read_vrn_file(path: Path, config: dict) -> pd.DataFrame:
                 missing_words.extend(words_not_in_cells(columns[role], header_cells))
         if missing_words:
             last_missing_words = _unique_words(missing_words)
-            if sheet_name is not None:
-                print(
-                    f"  Skipping sheet {sheet_name!r}: missing required "
-                    f"column(s) {last_missing_words!r}."
-                )
+            missing_fields = [
+                f"{role} (aliases={columns[role]!r})"
+                for role, column in found.items()
+                if column is None
+            ]
+            issue = (
+                f"sheet {sheet_name!r}: missing required field(s) "
+                f"{', '.join(missing_fields)}; available headers={headers!r}"
+            )
+            sheet_issues.append(issue)
+            print(f"  Skipping {issue}")
             continue
 
         if sheet_name is None:
@@ -461,6 +487,9 @@ def read_vrn_file(path: Path, config: dict) -> pd.DataFrame:
             f"vehicle={found['vehicle']!r}, date={found['date']!r}, "
             f"avc={found['avc']!r}"
         )
+        frame.attrs["selected_sheet"] = sheet_name or "CSV"
+        frame.attrs["header_row"] = header_idx + 1
+        frame.attrs["resolved_columns"] = dict(found)
         usable_candidates.append(
             (eligible_count, len(frame), sheet_name, frame, found)
         )
@@ -481,11 +510,14 @@ def read_vrn_file(path: Path, config: dict) -> pd.DataFrame:
     if workbook is not None:
         workbook.close()
     missing_words = last_missing_words or _unique_words(keywords)
-    prompt_skip_or_stop(path, missing_words)
-    raise LookupError(
-        f"{path.name}: no worksheet contained the required vehicle, date, "
-        "and AVC columns"
+    diagnostic = (
+        f"{path.name}: no worksheet contained all required vehicle/date/AVC "
+        f"columns. Expected alias groups={columns!r}. "
+        + (" | ".join(sheet_issues) if sheet_issues else "No non-empty worksheets found.")
     )
+    print(f"  {diagnostic}")
+    prompt_skip_or_stop(path, missing_words, diagnostic)
+    raise LookupError(diagnostic)
 
 
 def right_count(counts: Counter, class_names: list[str]) -> int:
@@ -508,12 +540,14 @@ def month_frames(paths: list[Path], config: dict):
     skipped_date = 0
     skipped_vehicle = 0
     skipped_excluded = 0
+    file_diagnostics: list[str] = []
 
     for path in paths:
         try:
             frame = read_vrn_file(path, config)
-        except SkipFile:
-            print(f"SKIP FILE: {path.name}")
+        except SkipFile as exc:
+            print(f"SKIP FILE: {exc}")
+            file_diagnostics.append(str(exc))
             continue
         except (zipfile.BadZipFile, OSError, ValueError) as exc:
             message = str(exc).lower()
@@ -536,6 +570,7 @@ def month_frames(paths: list[Path], config: dict):
         file_skipped_vehicle = 0
         file_skipped_date = 0
         file_skipped_excluded = 0
+        invalid_date_examples: list[str] = []
         for record in frame.itertuples(index=False):
             vehicle = vehicle_key(record.vehicle)
             if not vehicle:
@@ -546,6 +581,9 @@ def month_frames(paths: list[Path], config: dict):
             if when is None:
                 skipped_date += 1
                 file_skipped_date += 1
+                raw_date = _header_cell(record.date)
+                if raw_date and len(invalid_date_examples) < 5:
+                    invalid_date_examples.append(raw_date)
                 continue
             raw_avc = _header_cell(record.avc)
             if raw_avc and is_excluded_vehicle_class(raw_avc):
@@ -565,13 +603,31 @@ def month_frames(paths: list[Path], config: dict):
             file_eligible += 1
 
         if not file_eligible:
+            diagnostic = (
+                f"{path.name}: sheet={frame.attrs.get('selected_sheet', 'unknown')!r}, "
+                f"columns={frame.attrs.get('resolved_columns', {})!r}, "
+                f"accepted=0, no_vehicle={file_skipped_vehicle}, "
+                f"invalid_or_missing_date={file_skipped_date}, "
+                f"excluded_class={file_skipped_excluded}, "
+                f"invalid_date_examples={invalid_date_examples!r}"
+            )
+            file_diagnostics.append(diagnostic)
             print(
                 f"  NO ELIGIBLE ROWS in file {path.name}: "
+                f"sheet={frame.attrs.get('selected_sheet', 'unknown')!r}, "
+                f"columns={frame.attrs.get('resolved_columns', {})!r}, "
                 f"accepted=0, no vehicle={file_skipped_vehicle:,}, "
                 f"invalid/missing date={file_skipped_date:,}, "
-                f"excluded vehicle class={file_skipped_excluded:,}"
+                f"excluded vehicle class={file_skipped_excluded:,}, "
+                f"invalid date examples={invalid_date_examples!r}"
             )
         else:
+            file_diagnostics.append(
+                f"{path.name}: sheet={frame.attrs.get('selected_sheet', 'unknown')!r}, "
+                f"columns={frame.attrs.get('resolved_columns', {})!r}, "
+                f"accepted={file_eligible}, invalid_or_missing_date={file_skipped_date}, "
+                f"excluded_class={file_skipped_excluded}"
+            )
             print(
                 f"  File eligible rows: {path.name}: {file_eligible:,} "
                 f"(no vehicle={file_skipped_vehicle:,}, "
@@ -584,7 +640,7 @@ def month_frames(paths: list[Path], config: dict):
         key: pd.DataFrame(rows) if rows else pd.DataFrame(columns=["vehicle", "avc"])
         for key, rows in buckets.items()
     }
-    return months, undefined_labels, class_names
+    return months, undefined_labels, class_names, file_diagnostics
 
 
 def build_month_pivot(month_df: pd.DataFrame, class_names: list[str]) -> tuple[pd.DataFrame, dict]:
@@ -882,14 +938,13 @@ def main() -> int:
     else:
         paths = download_vrn(entity_name, FROM_DATE, TO_DATE)
 
-    months, undefined_labels, class_names = month_frames(paths, config)
+    months, undefined_labels, class_names, file_diagnostics = month_frames(paths, config)
 
     if not months:
         raise RuntimeError(
             "No eligible dated VRN rows were found. E11 cannot produce its "
-            "monthly workbook or update metrics. Check the configured vehicle, "
-            "date, and AVC columns, the date values, and excluded vehicle-class "
-            "rules."
+            "monthly workbook or update metrics. Per-file diagnostics: "
+            + " | ".join(file_diagnostics)
         )
 
     out_dir = Path(OUTPUT_DIR) / entity_name

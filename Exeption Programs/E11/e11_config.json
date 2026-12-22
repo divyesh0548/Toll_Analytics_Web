@@ -6,13 +6,16 @@
     "Veh Reg No.",
     "Date",
     "AVC",
-    "DATE TIME"
+    "DATE TIME",
+    "TRANSACTION_NO",
+    "MVC_MOP",
+    "AVC_CLASS"
   ],
   "header_scan_rows": 25,
   "min_header_matches": 2,
   "columns": {
-    "vehicle": ["VEH REG NO", "VEH REG NO.", "Veh Reg No.", "Veh Reg No", "Vehicle Reg No"],
-    "date": ["Date", "DATE", "Date & Time", "Transaction Date"],
+    "vehicle": ["VEH REG NO", "VEH REG NO.", "Veh Reg No.", "Veh Reg No", "Vehicle Reg No", "TC_VEH_REG_NO"],
+    "date": ["Date", "DATE", "Date & Time", "Transaction Date", "TXN_DATE"],
     "avc": ["AVC", "AVC Class", "AVC_CLASS"]
   }
 }
