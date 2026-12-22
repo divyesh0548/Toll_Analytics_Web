@@ -496,9 +496,10 @@ def _job_output_upload_arg(job: ExceptionJob) -> str:
 
 
 def _publish_separate_job_outputs(job: ExceptionJob, process_dir: Path) -> int:
-    """Upload successful separate-job output files and attach them to the job."""
+    """Upload successful job output files and attach them to the job."""
     from app.services.exception_pipeline_service import find_batch_step_for_job
-    if find_batch_step_for_job(job.job_uuid) is not None:
+    is_e4_job = job.program_code == E04_PROGRAM["code"]
+    if find_batch_step_for_job(job.job_uuid) is not None and not is_e4_job:
         return 0
     if (
         not publish_exception_results_enabled()
@@ -756,6 +757,10 @@ def _is_database_connection_error(exc: BaseException) -> bool:
     pending: list[BaseException] = [exc]
     visited: set[int] = set()
     disconnect_markers = (
+        "could not translate host name",
+        "no address associated with hostname",
+        "temporary failure in name resolution",
+        "name or service not known",
         "server closed the connection unexpectedly",
         "connection reset by peer",
         "connection already closed",
@@ -1677,7 +1682,7 @@ def start_exception_job_worker(app) -> None:
                         _maybe_cleanup_permit_scrape_cache()
                         futures = {f for f in futures if not f.done()}
                         while len(futures) < _WORKER_MAX_PARALLEL:
-                            job_id = _claim_next_queued_job_id()
+                            job_id = _claim_next_queued_job_id_with_retry()
                             if job_id is None:
                                 break
                             futures.add(pool.submit(_run_job_in_thread, job_id))
@@ -1828,6 +1833,50 @@ def _claim_next_queued_job_id() -> int | None:
     return int(job.id)
 
 
+def _claim_next_queued_job_id_with_retry(max_attempts: int = 5) -> int | None:
+    """Retry a transient DB disconnect while polling for the next queued job."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            return _claim_next_queued_job_id()
+        except Exception as exc:  # noqa: BLE001
+            if not _is_database_connection_error(exc):
+                raise
+
+            # A failed SQLAlchemy transaction cannot be reused. Remove it and
+            # discard idle pooled connections before the next attempt.
+            try:
+                db.session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            db.session.remove()
+            try:
+                db.engine.dispose()
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not dispose DB pool after disconnect", exc_info=True)
+
+            if attempt >= attempts:
+                logger.error(
+                    "Could not claim queued job after %s DB connection attempts; "
+                    "will resume polling on the next worker cycle",
+                    attempts,
+                    exc_info=True,
+                )
+                return None
+
+            delay = min(2 ** (attempt - 1), 8)
+            logger.warning(
+                "DB connection failed while claiming a queued job "
+                "(attempt %s/%s); retrying in %s second(s): %s",
+                attempt,
+                attempts,
+                delay,
+                exc,
+            )
+            time.sleep(delay)
+    return None
+
+
 def _process_one_queued_job() -> None:
     """Claim and run one queued job (used by tests / single-shot callers)."""
     job_id = _claim_next_queued_job_id()
@@ -1910,7 +1959,13 @@ def _process_claimed_job(job_id: int) -> None:
             job.finished_at = _utc_now()
             job.update_total_runtime()
             db.session.commit()
-            if not pipeline_mode and process_dir is not None:
+            # E04's runner separately writes the Audit Exception output record.
+            # Attach its generated workbook to the job as well, including when
+            # E04 is a pipeline child, so the jobs page can list/download it.
+            if (
+                (not pipeline_mode or job.program_code == E04_PROGRAM["code"])
+                and process_dir is not None
+            ):
                 try:
                     uploaded_outputs = _publish_separate_job_outputs(job, process_dir)
                     if uploaded_outputs:
@@ -3226,6 +3281,47 @@ def _run_e11_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             if combined
             else f"E11 failed with exit code {child.returncode}"
         )
+    e11_output_dir = output_dir / entity_name
+    expected_outputs = (
+        e11_output_dir / "monthly_right_avc.csv",
+        e11_output_dir / f"{entity_name}_avc_accuracy.xlsx",
+    )
+    missing_outputs = [path.name for path in expected_outputs if not path.is_file()]
+    if missing_outputs:
+        raise RuntimeError(
+            "E11 runner exited successfully but did not create its required "
+            f"output file(s) in {e11_output_dir}: {', '.join(missing_outputs)}. "
+            "The job is marked failed so missing metrics/output cannot appear "
+            "as a successful run."
+        )
+    if publish_exception_results_enabled():
+        from app.models.audit_exception import (
+            AuditExceptionMetric,
+            AuditExceptionOutputFile,
+        )
+
+        started_at = job.started_at or job.created_at
+        metric_rows = AuditExceptionMetric.query.filter_by(
+            plaza_identifier=job.plaza_identifier,
+            exception_type_id=11,
+        ).filter(AuditExceptionMetric.updated_at >= started_at).count()
+        output_rows = AuditExceptionOutputFile.query.filter_by(
+            plaza_identifier=job.plaza_identifier,
+            exception_type_id=11,
+            is_final_output=True,
+        ).filter(AuditExceptionOutputFile.created_at >= started_at).count()
+        missing_publish_results = []
+        if not metric_rows:
+            missing_publish_results.append("E11 percentage metrics")
+        if not output_rows:
+            missing_publish_results.append("E11 final output record")
+        if missing_publish_results:
+            raise RuntimeError(
+                "E11 runner exited successfully but did not publish "
+                f"{', '.join(missing_publish_results)} to the audit exception "
+                "tables. The job is marked failed so missing results are not "
+                "reported as a successful run."
+            )
     _raise_progress_write_error(progress_error, label="E11")
     return process_dir, child
 

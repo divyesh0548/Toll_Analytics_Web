@@ -227,8 +227,10 @@ export function PlazaDetailPage() {
     ;(async () => {
       try {
         const data = await getPlazaAuditExceptions(plazaIdentifier, {
-          year: auditApplied.year,
-          month: auditApplied.wholeYear ? undefined : auditApplied.month,
+          year: auditApplied.rangeEnabled ? undefined : auditApplied.year,
+          month: auditApplied.rangeEnabled || auditApplied.wholeYear ? undefined : auditApplied.month,
+          startMonth: auditApplied.rangeEnabled ? auditApplied.startMonth : undefined,
+          endMonth: auditApplied.rangeEnabled ? auditApplied.endMonth : undefined,
           metricsSource,
         })
         if (!active) return
@@ -251,6 +253,9 @@ export function PlazaDetailPage() {
     auditApplied.year,
     auditApplied.month,
     auditApplied.wholeYear,
+    auditApplied.rangeEnabled,
+    auditApplied.startMonth,
+    auditApplied.endMonth,
     auditApplied.metricsSource,
     auditRefreshKey,
     developmentExceptions,
@@ -536,6 +541,9 @@ export function PlazaDetailPage() {
           yearValue={auditDraft.year}
           monthValue={auditDraft.month}
           wholeYear={auditDraft.wholeYear}
+          rangeEnabled={auditDraft.rangeEnabled}
+          startMonthValue={auditDraft.startMonth}
+          endMonthValue={auditDraft.endMonth}
           metricsSource={
             developmentExceptions ? auditDraft.metricsSource || 'manual' : 'manual'
           }
@@ -544,6 +552,9 @@ export function PlazaDetailPage() {
             auditDraft.year !== auditApplied.year ||
             auditDraft.month !== auditApplied.month ||
             Boolean(auditDraft.wholeYear) !== Boolean(auditApplied.wholeYear) ||
+            Boolean(auditDraft.rangeEnabled) !== Boolean(auditApplied.rangeEnabled) ||
+            auditDraft.startMonth !== auditApplied.startMonth ||
+            auditDraft.endMonth !== auditApplied.endMonth ||
             (Boolean(developmentExceptions) &&
               (auditDraft.metricsSource || 'manual') !==
                 (auditApplied.metricsSource || 'manual'))
@@ -556,18 +567,29 @@ export function PlazaDetailPage() {
               ...prev,
               month: String(month),
               wholeYear: false,
+              rangeEnabled: false,
             }))
           }
           onWholeYearChange={(enabled) =>
             setAuditDraft((prev) => {
               if (enabled) {
-                return { ...prev, wholeYear: true }
+                return { ...prev, wholeYear: true, rangeEnabled: false }
               }
               const fallback =
                 prev.month ||
                 String(new Date().getMonth() + 1).padStart(2, '0')
-              return { ...prev, wholeYear: false, month: fallback }
+              return { ...prev, wholeYear: false, rangeEnabled: false, month: fallback }
             })
+          }
+          onRangeEnabledChange={(enabled) =>
+            setAuditDraft((prev) => ({
+              ...prev,
+              rangeEnabled: enabled,
+              wholeYear: false,
+            }))
+          }
+          onMonthRangeChange={({ startMonth, endMonth }) =>
+            setAuditDraft((prev) => ({ ...prev, startMonth, endMonth }))
           }
           onMetricsSourceChange={(source) =>
             setAuditDraft((prev) => ({
@@ -580,6 +602,9 @@ export function PlazaDetailPage() {
               year: String(auditDraft.year),
               month: String(auditDraft.month),
               wholeYear: Boolean(auditDraft.wholeYear),
+              rangeEnabled: Boolean(auditDraft.rangeEnabled),
+              startMonth: auditDraft.startMonth,
+              endMonth: auditDraft.endMonth,
               metricsSource: auditDraft.metricsSource || 'manual',
             })
             setAuditRefreshKey((key) => key + 1)
@@ -589,6 +614,9 @@ export function PlazaDetailPage() {
               year: String(auditDraft.year),
               month: String(auditDraft.month),
               wholeYear: Boolean(auditDraft.wholeYear),
+              rangeEnabled: Boolean(auditDraft.rangeEnabled),
+              startMonth: auditDraft.startMonth,
+              endMonth: auditDraft.endMonth,
               metricsSource: auditDraft.metricsSource || 'manual',
             })
           }

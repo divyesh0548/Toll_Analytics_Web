@@ -93,10 +93,14 @@ function formatBytes(value) {
 
 export function defaultAuditPeriod() {
   const now = new Date()
+  const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
   return {
     year: String(now.getFullYear()),
     month: String(now.getMonth() + 1).padStart(2, '0'),
     wholeYear: true,
+    rangeEnabled: false,
+    startMonth: currentMonth,
+    endMonth: currentMonth,
   }
 }
 
@@ -229,12 +233,17 @@ export function AuditExceptionsPanel({
   yearValue,
   monthValue,
   wholeYear = false,
+  rangeEnabled = false,
+  startMonthValue = '',
+  endMonthValue = '',
   metricsSource = 'manual',
   showMetricsSource = false,
   canApply = false,
   onYearChange,
   onMonthChange,
   onWholeYearChange,
+  onRangeEnabledChange,
+  onMonthRangeChange,
   onMetricsSourceChange,
   onApply,
   onRefresh,
@@ -255,6 +264,8 @@ export function AuditExceptionsPanel({
     (data?.selection?.month != null
       ? String(data.selection.month).padStart(2, '0')
       : String(new Date().getMonth() + 1).padStart(2, '0'))
+  const validMonthRange =
+    Boolean(startMonthValue && endMonthValue) && startMonthValue <= endMonthValue
 
   return (
     <div className="space-y-4">
@@ -283,28 +294,72 @@ export function AuditExceptionsPanel({
           ) : null}
           <label className="flex h-10 items-center gap-2">
             <Switch
+              checked={Boolean(rangeEnabled)}
+              onCheckedChange={(checked) => onRangeEnabledChange?.(Boolean(checked))}
+              disabled={loading}
+              aria-label="Month range"
+            />
+            <span className="text-body text-foreground">Month range</span>
+          </label>
+          <label className="flex h-10 items-center gap-2">
+            <Switch
               checked={Boolean(wholeYear)}
               onCheckedChange={(checked) => onWholeYearChange?.(Boolean(checked))}
-              disabled={loading}
+              disabled={loading || rangeEnabled}
               aria-label="Whole year"
             />
             <span className="text-body text-foreground">Whole year</span>
           </label>
-          <label className="min-w-[7rem] space-y-1">
-            <span className="block text-small text-muted-foreground">Year</span>
-            <SearchableSelect
-              options={yearOptions.map((year) => ({
-                value: String(year),
-                label: String(year),
-              }))}
-              value={selectedYear}
-              onChange={(value) => onYearChange?.(value)}
-              disabled={loading}
-              placeholder="Year"
-              searchPlaceholder="Search year…"
-            />
-          </label>
-          {!wholeYear ? (
+          {!rangeEnabled ? (
+            <label className="min-w-[7rem] space-y-1">
+              <span className="block text-small text-muted-foreground">Year</span>
+              <SearchableSelect
+                options={yearOptions.map((year) => ({
+                  value: String(year),
+                  label: String(year),
+                }))}
+                value={selectedYear}
+                onChange={(value) => onYearChange?.(value)}
+                disabled={loading}
+                placeholder="Year"
+                searchPlaceholder="Search year…"
+              />
+            </label>
+          ) : null}
+          {rangeEnabled ? (
+            <>
+              <label className="min-w-[9rem] space-y-1">
+                <span className="block text-small text-muted-foreground">Start month</span>
+                <input
+                  type="month"
+                  value={startMonthValue}
+                  onChange={(event) =>
+                    onMonthRangeChange?.({
+                      startMonth: event.target.value,
+                      endMonth: endMonthValue,
+                    })
+                  }
+                  disabled={loading}
+                  className="h-10 rounded-sm border border-input bg-background px-3 text-body"
+                />
+              </label>
+              <label className="min-w-[9rem] space-y-1">
+                <span className="block text-small text-muted-foreground">End month</span>
+                <input
+                  type="month"
+                  value={endMonthValue}
+                  onChange={(event) =>
+                    onMonthRangeChange?.({
+                      startMonth: startMonthValue,
+                      endMonth: event.target.value,
+                    })
+                  }
+                  disabled={loading}
+                  className="h-10 rounded-sm border border-input bg-background px-3 text-body"
+                />
+              </label>
+            </>
+          ) : !wholeYear ? (
             <label className="min-w-[8rem] space-y-1">
               <span className="block text-small text-muted-foreground">Month</span>
               <SearchableSelect
@@ -320,11 +375,16 @@ export function AuditExceptionsPanel({
               />
             </label>
           ) : null}
+          {rangeEnabled && !validMonthRange ? (
+            <span className="pb-2 text-small text-destructive">
+              Choose a start month on or before the end month.
+            </span>
+          ) : null}
           {canApply ? (
             <Button
               type="button"
               className="h-10"
-              disabled={loading}
+              disabled={loading || (rangeEnabled && !validMonthRange)}
               onClick={() => onApply?.()}
             >
               Apply
@@ -344,6 +404,8 @@ export function AuditExceptionsPanel({
                 await downloadPlazaAuditExceptions(plazaIdentifier, {
                   year: selection.year,
                   month: selection.scope === 'year' ? undefined : selection.month,
+                  startMonth: selection.start_month,
+                  endMonth: selection.end_month,
                   metricsSource: data?.metrics_source || metricsSource,
                 })
               } catch (err) {
@@ -360,7 +422,7 @@ export function AuditExceptionsPanel({
             type="button"
             variant="outline"
             className="h-10"
-            disabled={loading}
+            disabled={loading || (rangeEnabled && !validMonthRange)}
             onClick={() => onRefresh?.()}
             aria-label="Refresh audit exceptions"
           >
@@ -478,7 +540,10 @@ export function AuditExceptionsPanel({
                             {sharePct == null ? '—' : `${sharePct.toFixed(2)}%`}
                           </td>
                           <td className="num whitespace-nowrap">
-                            <OutputCell line={line} wholeYear={Boolean(wholeYear)} />
+                            <OutputCell
+                              line={line}
+                              wholeYear={Boolean(wholeYear || rangeEnabled)}
+                            />
                           </td>
                         </tr>
                       )

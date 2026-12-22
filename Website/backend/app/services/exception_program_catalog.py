@@ -287,8 +287,9 @@ E11_PROGRAM = {
     "label": "E11 — AVC class consistency",
     "description": (
         "Upload VRN files. Builds monthly AVC pivot by vehicle, stores the "
-        "right-class percentage for E11 metrics, and uploads monthly_right_avc.csv "
-        "to S3. Plaza only — exception entity name is stored on the plaza record."
+        "right-class percentage for E11 metrics, and uploads the AVC accuracy "
+        "workbook to S3. Plaza only — exception entity name is stored on the "
+        "plaza record."
     ),
     "group_exception_codes": ["E11"],
     "group_exception_type_ids": [11],

@@ -172,8 +172,10 @@ def input_set_status(input_set_uuid: str, *, include_scrape_preview: bool = True
             logger.exception("Scrape vehicle preview failed")
     start, end = input_set_reference_period(input_set)
     rates = {"exists": False, "file_name": None}
+    rate_references = []
     try:
         from app.services.plaza_reference_files import find_covering
+        from app.models.plaza_reference_file import PlazaReferenceFile
 
         rate_row = find_covering(input_set.plaza_identifier, "rates", start, end)
         if rate_row is not None:
@@ -183,6 +185,15 @@ def input_set_status(input_set_uuid: str, *, include_scrape_preview: bool = True
                 "valid_from": rate_row.valid_from.isoformat() if rate_row.valid_from else None,
                 "valid_to": rate_row.valid_to.isoformat() if rate_row.valid_to else None,
             }
+        rate_references = [
+            row.to_dict()
+            for row in PlazaReferenceFile.query.filter_by(
+                plaza_identifier=input_set.plaza_identifier,
+                kind="rates",
+            )
+            .order_by(PlazaReferenceFile.valid_from.desc(), PlazaReferenceFile.id.desc())
+            .all()
+        ]
     except Exception:  # noqa: BLE001
         logger.exception("Could not check Rates coverage for input set %s", input_set_uuid)
     return {
@@ -201,6 +212,7 @@ def input_set_status(input_set_uuid: str, *, include_scrape_preview: bool = True
         "analytics_ready": analytics_ready,
         "analytics_label": ANALYTICS_VRN_ETC_PROGRAM.get("label") or "Plaza analytics (VRN / ETC)",
         "rates": rates,
+        "rate_references": rate_references,
         "scrape_preview": scrape_preview,
     }
 
@@ -383,6 +395,23 @@ def create_batch(
             )
             if block:
                 raise ValueError(block)
+        if code == "e05" and "rates" not in present:
+            from app.services.plaza_reference_files import find_covering, month_bounds
+
+            if input_set is not None:
+                period_start, period_end = input_set_reference_period(input_set)
+            else:
+                period_start, period_end = month_bounds(int(year), int(month))
+            if find_covering(
+                plaza_identifier,
+                "rates",
+                period_start,
+                period_end,
+            ) is None:
+                raise ValueError(
+                    "E05 needs a Rates workbook. Upload one in this saved month "
+                    "range, or add a plaza Rates file covering the entire range."
+                )
         selected.append(program)
 
     analytics_ready = bool(present & {"vrn", "etc"})
@@ -452,6 +481,37 @@ def _attach_monthly_files_to_job(
                     file_size_bytes=row.file_size_bytes,
                 )
             )
+
+    # E05 accepts an explicitly uploaded range Rates workbook above. If there
+    # is none, attach the plaza Rates workbook that covers the full run period.
+    if program.get("code") == "e05":
+        has_job_rates = ExceptionJobFile.query.filter_by(
+            job_id=job.id,
+            slot="rates",
+        ).first() is not None
+        if not has_job_rates:
+            from app.services.plaza_reference_files import find_covering, month_bounds
+
+            if batch.input_set is not None:
+                period_start, period_end = input_set_reference_period(batch.input_set)
+            else:
+                period_start, period_end = month_bounds(batch.year, batch.month)
+            reference = find_covering(
+                batch.plaza_identifier,
+                "rates",
+                period_start,
+                period_end,
+            )
+            if reference is not None:
+                db.session.add(
+                    ExceptionJobFile(
+                        job_id=job.id,
+                        slot="rates",
+                        original_file_name=reference.original_file_name,
+                        s3_key=reference.s3_key,
+                        file_size_bytes=reference.file_size_bytes,
+                    )
+                )
 
 
 def enqueue_analytics_track(batch: ExceptionPipelineBatch) -> ExceptionJob | None:

@@ -130,6 +130,7 @@
     "reason_keep_values": [
       "Discount Local Price",
       "DISCOUNTLP",
+      "DISCOUNTMP",
       "Local Tariff Pass Comm"
     ],
     "etc_class_remove_indexes": ["1"]

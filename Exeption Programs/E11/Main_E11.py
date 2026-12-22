@@ -366,52 +366,125 @@ def vehicle_key(value) -> str:
 
 def read_vrn_file(path: Path, config: dict) -> pd.DataFrame:
     print(f"Reading: {path.name}")
+    columns = config["columns"]
+    keywords = config.get("header_keywords") or []
+    scan_rows = int(config.get("header_scan_rows") or 25)
+    min_matches = int(config.get("min_header_matches") or 2)
+
+    workbook = None
     if path.suffix.lower() == ".csv":
         raw = pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
+        if raw.empty:
+            raise ValueError(f"File is empty: {path.name}")
+        candidate_sheets = [(None, raw)]
     else:
-        raw = pd.read_excel(path, sheet_name=0, header=None, dtype=str)
-    if raw.empty:
-        raise ValueError(f"File is empty: {path.name}")
-    keywords = config.get("header_keywords") or []
-    try:
-        header_idx = detect_header_row(
-            raw,
-            keywords,
-            int(config.get("header_scan_rows") or 25),
-            int(config.get("min_header_matches") or 2),
-        )
-    except LookupError as exc:
-        prompt_skip_or_stop(path, [part.strip() for part in str(exc).split(",") if part.strip()])
-        raise
-    headers = [_header_cell(value) for value in raw.iloc[header_idx].tolist()]
-    while headers and headers[-1] == "":
-        headers.pop()
-    body = raw.iloc[header_idx + 1 :, : len(headers)].copy()
-    body.columns = headers
-    body = body.dropna(how="all").reset_index(drop=True)
+        candidate_sheets = []
+        try:
+            workbook = pd.ExcelFile(path)
+        except Exception:
+            raise
+        for sheet_name in workbook.sheet_names:
+            sample = pd.read_excel(
+                workbook,
+                sheet_name=sheet_name,
+                header=None,
+                dtype=str,
+                nrows=scan_rows,
+            )
+            if not sample.empty:
+                candidate_sheets.append((sheet_name, sample))
 
-    header_cells = {_header_key(header) for header in headers}
-    columns = config["columns"]
-    found = {
-        role: resolve_column(headers, aliases)
-        for role, aliases in columns.items()
-    }
-    missing_words: list[str] = []
-    for role, column in found.items():
-        if column is None:
-            missing_words.extend(words_not_in_cells(columns[role], header_cells))
-    if missing_words:
-        prompt_skip_or_stop(path, missing_words)
-    print(
-        f"  Header at row {header_idx + 1}: "
-        f"vehicle={found['vehicle']!r}, date={found['date']!r}, avc={found['avc']!r}"
-    )
-    return pd.DataFrame(
-        {
-            "vehicle": body[found["vehicle"]].map(_header_cell),
-            "date": body[found["date"]].map(_header_cell),
-            "avc": body[found["avc"]].map(_header_cell),
+    last_missing_words: list[str] = []
+    usable_candidates: list[tuple[int, int, str | None, pd.DataFrame, dict[str, str]]] = []
+    for sheet_name, sample in candidate_sheets:
+        try:
+            header_idx = detect_header_row(
+                sample,
+                keywords,
+                scan_rows,
+                min_matches,
+            )
+        except LookupError:
+            if sheet_name is not None:
+                print(f"  Skipping sheet {sheet_name!r}: no matching header row.")
+            continue
+
+        headers = [_header_cell(value) for value in sample.iloc[header_idx].tolist()]
+        while headers and headers[-1] == "":
+            headers.pop()
+
+        found = {
+            role: resolve_column(headers, aliases)
+            for role, aliases in columns.items()
         }
+        missing_words = []
+        header_cells = {_header_key(header) for header in headers}
+        for role, column in found.items():
+            if column is None:
+                missing_words.extend(words_not_in_cells(columns[role], header_cells))
+        if missing_words:
+            last_missing_words = _unique_words(missing_words)
+            if sheet_name is not None:
+                print(
+                    f"  Skipping sheet {sheet_name!r}: missing required "
+                    f"column(s) {last_missing_words!r}."
+                )
+            continue
+
+        if sheet_name is None:
+            body = sample.iloc[header_idx + 1 :, : len(headers)].copy()
+            body.columns = headers
+        else:
+            body = pd.read_excel(
+                workbook,
+                sheet_name=sheet_name,
+                header=header_idx,
+                dtype=str,
+            )
+        body = body.dropna(how="all").reset_index(drop=True)
+        frame = pd.DataFrame(
+            {
+                "vehicle": body[found["vehicle"]].map(_header_cell),
+                "date": body[found["date"]].map(_header_cell),
+                "avc": body[found["avc"]].map(_header_cell),
+            }
+        )
+        date_signal = infer_day_first(frame["date"].tolist())
+        candidate_order = "mm/dd/yyyy" if date_signal is False else "dd/mm/yyyy"
+        eligible_count = sum(
+            bool(vehicle_key(vehicle)) and parse_date(date_value, candidate_order) is not None
+            for vehicle, date_value in zip(frame["vehicle"], frame["date"])
+        )
+        print(
+            f"  Sheet {sheet_name!r}: matching header at row {header_idx + 1}; "
+            f"rows={len(frame):,}, eligible vehicle/date rows={eligible_count:,}; "
+            f"vehicle={found['vehicle']!r}, date={found['date']!r}, "
+            f"avc={found['avc']!r}"
+        )
+        usable_candidates.append(
+            (eligible_count, len(frame), sheet_name, frame, found)
+        )
+
+    if usable_candidates:
+        eligible_count, _row_count, sheet_name, frame, found = max(
+            usable_candidates,
+            key=lambda candidate: (candidate[0], candidate[1]),
+        )
+        print(
+            f"  Selected sheet {sheet_name!r} for {path.name}: "
+            f"eligible vehicle/date rows={eligible_count:,}"
+        )
+        if workbook is not None:
+            workbook.close()
+        return frame
+
+    if workbook is not None:
+        workbook.close()
+    missing_words = last_missing_words or _unique_words(keywords)
+    prompt_skip_or_stop(path, missing_words)
+    raise LookupError(
+        f"{path.name}: no worksheet contained the required vehicle, date, "
+        "and AVC columns"
     )
 
 
@@ -459,18 +532,25 @@ def month_frames(paths: list[Path], config: dict):
             file_order = "dd/mm/yyyy"
             order_description = "ambiguous; defaulting to day-first"
         print(f"  Date order: {file_order} ({order_description})")
+        file_eligible = 0
+        file_skipped_vehicle = 0
+        file_skipped_date = 0
+        file_skipped_excluded = 0
         for record in frame.itertuples(index=False):
             vehicle = vehicle_key(record.vehicle)
             if not vehicle:
                 skipped_vehicle += 1
+                file_skipped_vehicle += 1
                 continue
             when = parse_date(record.date, file_order)
             if when is None:
                 skipped_date += 1
+                file_skipped_date += 1
                 continue
             raw_avc = _header_cell(record.avc)
             if raw_avc and is_excluded_vehicle_class(raw_avc):
                 skipped_excluded += 1
+                file_skipped_excluded += 1
                 continue
             canonical = try_normalize_vehicle_class(raw_avc) if raw_avc else None
             if canonical is None:
@@ -481,6 +561,22 @@ def month_frames(paths: list[Path], config: dict):
                 label = canonical
             buckets[f"{when.year:04d}-{when.month:02d}"].append(
                 {"vehicle": vehicle, "avc": label}
+            )
+            file_eligible += 1
+
+        if not file_eligible:
+            print(
+                f"  NO ELIGIBLE ROWS in file {path.name}: "
+                f"accepted=0, no vehicle={file_skipped_vehicle:,}, "
+                f"invalid/missing date={file_skipped_date:,}, "
+                f"excluded vehicle class={file_skipped_excluded:,}"
+            )
+        else:
+            print(
+                f"  File eligible rows: {path.name}: {file_eligible:,} "
+                f"(no vehicle={file_skipped_vehicle:,}, "
+                f"invalid/missing date={file_skipped_date:,}, "
+                f"excluded vehicle class={file_skipped_excluded:,})"
             )
 
     print(f"Rows skipped — no vehicle: {skipped_vehicle}, no date: {skipped_date}, excluded class: {skipped_excluded}")
@@ -789,9 +885,12 @@ def main() -> int:
     months, undefined_labels, class_names = month_frames(paths, config)
 
     if not months:
-        print("No dated VRN rows in this range.")
-        write_undefined(OUTPUT_DIR / "undefined_avc.txt", undefined_labels)
-        return 0
+        raise RuntimeError(
+            "No eligible dated VRN rows were found. E11 cannot produce its "
+            "monthly workbook or update metrics. Check the configured vehicle, "
+            "date, and AVC columns, the date values, and excluded vehicle-class "
+            "rules."
+        )
 
     out_dir = Path(OUTPUT_DIR) / entity_name
     out_dir.mkdir(parents=True, exist_ok=True)

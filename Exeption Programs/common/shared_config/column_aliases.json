@@ -229,7 +229,8 @@
     "Chassis Vehicle No",
     "Vehicle No",
     "Vehicle Reg No",
-    "Veh Reg No"
+    "Veh Reg No",
+    "Licence Plate No."
   ],
   "pass_start_date": [
     "Validity Start Date",

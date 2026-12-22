@@ -13,6 +13,7 @@ import { LocalOutputDownloads } from '@/components/local-output-downloads'
 import { useAuth } from '@/components/auth-provider'
 import { useToast } from '@/components/toast-provider'
 import {
+  attachPipelineRangeRates,
   createExceptionPipelineBatch,
   createExceptionPipelineInputRange,
   deleteExceptionPipelineInput,
@@ -65,6 +66,7 @@ export function ExceptionPipelinePage() {
   const [rangeStart, setRangeStart] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`)
   const [rangeEnd, setRangeEnd] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`)
   const [period, setPeriod] = useState(null)
+  const [rateReferenceId, setRateReferenceId] = useState('')
   const [selectedCodes, setSelectedCodes] = useState([])
   const [runAnalytics, setRunAnalytics] = useState(true)
   const [runDisplayName, setRunDisplayName] = useState('')
@@ -129,6 +131,7 @@ export function ExceptionPipelinePage() {
     setInputRanges([])
     setSelectedRangeUuid('')
     setPeriod(null)
+    setRateReferenceId('')
     setCreateRangeOpen(false)
     setDraftRangeUuid('')
     setPendingBySlot({})
@@ -203,13 +206,6 @@ export function ExceptionPipelinePage() {
       } finally {
         if (active) setPeriodLoading(false)
       }
-      if (!active) return
-      try {
-        const preview = await getExceptionPipelineInputRange(selectedRangeUuid)
-        if (active) setPeriod(preview)
-      } catch {
-        /* Scrape preview is optional UI text. */
-      }
     })()
     return () => {
       active = false
@@ -252,6 +248,24 @@ export function ExceptionPipelinePage() {
     })
     setPeriod(data)
     return data
+  }
+
+  async function attachSelectedRatesReference() {
+    if (!selectedRangeUuid || !rateReferenceId) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = await attachPipelineRangeRates(selectedRangeUuid, rateReferenceId)
+      setPeriod(result.range)
+      setRateReferenceId('')
+      const rangesData = await listExceptionPipelineInputRanges(plazaIdentifier)
+      setInputRanges(rangesData.ranges || [])
+      showToast('Selected Rates workbook attached to this saved range.')
+    } catch (err) {
+      setError(err.message || 'Could not select this Rates workbook')
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function handleOpenIdr() {
@@ -312,7 +326,11 @@ export function ExceptionPipelinePage() {
   function stageFiles(slotKey, fileList) {
     const incoming = Array.from(fileList || [])
     if (!incoming.length) return
+    const slot = uploadSlots.find((item) => item.key === slotKey)
     setPendingBySlot((prev) => {
+      if (slot && !slot.multiple) {
+        return { ...prev, [slotKey]: [incoming[incoming.length - 1]] }
+      }
       const existing = prev[slotKey] || []
       const seen = new Set(existing.map(fileKey))
       const merged = [...existing]
@@ -377,6 +395,15 @@ export function ExceptionPipelinePage() {
     try {
       let removed = 0
       let uploaded = 0
+      if ((pendingBySlot.rates || []).length) {
+        const savedRates = (period?.files || []).filter(
+          (item) => item.slot === 'rates' && !pendingRemoveIds.has(item.id),
+        )
+        for (const item of savedRates) {
+          await deleteExceptionPipelineInput(item.id)
+          removed += 1
+        }
+      }
       if (createRangeOpen && !draftRangeUuid) {
         if (!pendingCount) {
           throw new Error('Select at least one input file for the new month range.')
@@ -537,15 +564,16 @@ export function ExceptionPipelinePage() {
 
   const analyticsReady = Boolean(period?.analytics_ready)
   const shouldRunAnalytics = runAnalytics && analyticsReady
-  const fullExemptSelected = selectedCodes.includes(FULL_EXEMPT_CODE)
+  const ratesAvailable = Boolean(
+    period?.rates?.exists || (period?.present_slots || []).includes('rates'),
+  )
   const ratesBlockRun = Boolean(
-    fullExemptSelected &&
-      !period?.rates?.exists &&
-      !(period?.present_slots || []).includes('rates'),
+    selectedCodes.some((code) => code === FULL_EXEMPT_CODE || code === 'e05') &&
+      !ratesAvailable,
   )
   const referenceBlockMessage = ratesBlockRun
-    ? 'A Rates workbook covering the entire selected range is required. Add one with Configure rates and other files.'
-      : ''
+    ? 'E05 and Full Exempt need a Rates workbook. Upload one in this saved range or add a plaza Rates file covering the entire range.'
+    : ''
   const canStart =
     Boolean(plazaIdentifier) &&
     Boolean(selectedRangeUuid) &&
@@ -938,7 +966,7 @@ export function ExceptionPipelinePage() {
         <CardHeader>
           <CardTitle>Shared input files</CardTitle>
           <CardDescription>
-            Upload multiple files for the selected month range and save them as one reusable set. A later run uses all files in that saved range. Scraped vehicle/permit is optional; To-plaza VRN is separate from this plaza&apos;s VRN.
+            Add or remove files in the selected saved range, or upload files while creating a new range. Changes are saved to that range and used by later runs. Scraped vehicle/permit is optional; To-plaza VRN is separate from this plaza&apos;s VRN.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -971,16 +999,62 @@ export function ExceptionPipelinePage() {
                     <p className="text-body font-medium">{slot.label}</p>
                     <p className="text-small text-muted-foreground">{slot.description}</p>
                     <p className="text-small text-muted-foreground">{slot.required_hint}</p>
+                    {slot.key === 'rates' &&
+                    period?.rates?.exists &&
+                    !uploaded.length ? (
+                      <p className="text-small text-emerald-700 dark:text-emerald-300">
+                        Matching plaza Rates file will be used automatically: {period.rates.file_name}
+                      </p>
+                    ) : null}
+                    {slot.key === 'rates' &&
+                    selectedRangeUuid &&
+                    !uploaded.length &&
+                    (period?.rate_references || []).length ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <select
+                          className="h-9 min-w-64 rounded-sm border border-input bg-background px-3 text-small"
+                          value={rateReferenceId}
+                          disabled={busy}
+                          onChange={(event) => setRateReferenceId(event.target.value)}
+                        >
+                          <option value="">Select existing plaza Rates file…</option>
+                          {(period.rate_references || []).map((reference) => (
+                            <option key={reference.id} value={String(reference.id)}>
+                              {reference.original_file_name} · {reference.valid_from} to {reference.valid_to || 'open'}
+                            </option>
+                          ))}
+                        </select>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={busy || !rateReferenceId}
+                          onClick={attachSelectedRatesReference}
+                        >
+                          {busy ? 'Attaching…' : 'Use for this range'}
+                        </Button>
+                      </div>
+                    ) : null}
                   </div>
-                  {createRangeOpen ? (
+                  {selectedRangeUuid || createRangeOpen ? (
                     <label className="cursor-pointer">
                       <span className="inline-flex h-9 items-center rounded-sm border border-input px-3 text-small">
-                        {pending.length ? 'Add more files' : 'Select files'}
+                        {pending.length
+                          ? slot.multiple
+                            ? 'Add more files'
+                            : 'Replace file'
+                          : selectedRangeUuid && uploaded.length && !slot.multiple
+                            ? 'Replace file'
+                            : selectedRangeUuid && slot.multiple
+                              ? 'Add files'
+                              : slot.multiple
+                                ? 'Select files'
+                                : 'Select file'}
                       </span>
                       <input
                         type="file"
                         className="hidden"
-                        multiple
+                        multiple={Boolean(slot.multiple)}
                         accept={slot.accept}
                         disabled={busy || !plazaIdentifier || periodLoading}
                         onChange={(e) => {
@@ -991,7 +1065,7 @@ export function ExceptionPipelinePage() {
                     </label>
                   ) : null}
                 </div>
-                {createRangeOpen && pending.length ? (
+                {(selectedRangeUuid || createRangeOpen) && pending.length ? (
                   <ul className="mt-2 space-y-1">
                     {pending.map((file) => (
                       <li
@@ -1028,6 +1102,8 @@ export function ExceptionPipelinePage() {
                             {f.original_file_name}
                             {f.source === 'pipeline_output'
                               ? ' (auto)'
+                              : f.source === 'reference'
+                                ? ' (selected plaza reference)'
                               : f.source === 'idr'
                                 ? markedRemove
                                   ? ' (from IDR, will remove on Save)'
@@ -1207,9 +1283,12 @@ export function ExceptionPipelinePage() {
                     'No Full Exempt final is registered for this range. Select E15 to run Full Exempt as well.'
                 } else if (!p.enabled) {
                   statusText = `Missing: ${(p.missing_slots || []).map(slotLabel).join(', ') || 'inputs'}`
-                } else if (p.code === FULL_EXEMPT_CODE && ratesBlockRun) {
+                } else if (
+                  (p.code === FULL_EXEMPT_CODE || p.code === 'e05') &&
+                  !ratesAvailable
+                ) {
                   statusText =
-                    'A Rates workbook covering the entire selected range is required. Upload or attach one with Configure rates and other files.'
+                    'Rates needed: upload one in this range, or add a plaza Rates file covering the whole range.'
                 } else if (
                   p.code === 'e05' &&
                   !(period?.files || []).some((f) => f.slot === 'scraped') &&
@@ -1227,7 +1306,11 @@ export function ExceptionPipelinePage() {
                   key={p.code}
                   className={`flex items-start gap-3 rounded-sm border border-border p-3 ${
                     choosable &&
-                    !(p.code === FULL_EXEMPT_CODE && ratesBlockRun)
+                    !(
+                      (p.code === FULL_EXEMPT_CODE || p.code === 'e05') &&
+                      !ratesAvailable &&
+                      !selectedCodes.includes(p.code)
+                    )
                       ? ''
                       : 'opacity-55'
                   }`}
@@ -1239,14 +1322,14 @@ export function ExceptionPipelinePage() {
                     disabled={
                       busy ||
                       (!choosable && !selectedCodes.includes(p.code)) ||
-                      (p.code === FULL_EXEMPT_CODE &&
-                        ratesBlockRun &&
+                      ((p.code === FULL_EXEMPT_CODE || p.code === 'e05') &&
+                        !ratesAvailable &&
                         !selectedCodes.includes(p.code))
                     }
                     onChange={() => {
                       if (
-                        p.code === FULL_EXEMPT_CODE &&
-                        ratesBlockRun &&
+                        (p.code === FULL_EXEMPT_CODE || p.code === 'e05') &&
+                        !ratesAvailable &&
                         !selectedCodes.includes(p.code)
                       ) {
                         return

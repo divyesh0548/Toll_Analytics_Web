@@ -56,7 +56,8 @@
     "Chassis/Vehicle No",
     "Chassis Vehicle No",
     "Vehicle No",
-    "Vehicle Reg No"
+    "Vehicle Reg No",
+    "Licence Plate No."
   ],
   "trips_taken_column_names": [
     "Trips taken",

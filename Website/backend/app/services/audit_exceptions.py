@@ -64,6 +64,30 @@ def _plaza_period_revenue(plaza_identifier: str, year: int, month: int | None) -
     return float(row["total"] or 0)
 
 
+def _plaza_date_range_revenue(
+    plaza_identifier: str, start: date, end: date
+) -> float | None:
+    table = REVENUE_DISTRIBUTION_PER_CLASS_TABLE
+    if not str(table).replace("_", "").isalnum():
+        raise RuntimeError(f"Invalid revenue table name: {table!r}")
+    row = db.session.execute(
+        text(
+            f"""
+            SELECT COUNT(*)::int AS row_count,
+                   COALESCE(SUM(revenue), 0)::float AS total
+            FROM {table}
+            WHERE plaza_identifier = :plaza
+              AND date >= :start
+              AND date <= :end
+            """
+        ),
+        {"plaza": plaza_identifier, "start": start, "end": end},
+    ).mappings().first()
+    if not row or int(row["row_count"] or 0) == 0:
+        return None
+    return float(row["total"] or 0)
+
+
 def parse_month_label_periods(month_label: str) -> set[tuple[int, int]]:
     """
     Parse output month_label into (year, month) pairs.
@@ -121,6 +145,17 @@ def _output_file_matches(
     return (year, month) in periods
 
 
+def _output_file_matches_range(
+    month_label: str, *, start: tuple[int, int], end: tuple[int, int]
+) -> bool:
+    start_key = start[0] * 12 + start[1]
+    end_key = end[0] * 12 + end[1]
+    return any(
+        start_key <= year * 12 + month <= end_key
+        for year, month in parse_month_label_periods(month_label)
+    )
+
+
 def _metric_models(*, metrics_source: str):
     """All job entry points now share the audit exception tables."""
     return AuditExceptionMetric, AuditExceptionOutputFile
@@ -132,6 +167,7 @@ def _load_output_files_by_type(
     year: int,
     month: int | None,
     metrics_source: str = "manual",
+    month_range: tuple[tuple[int, int], tuple[int, int]] | None = None,
 ) -> dict[int, list[dict]]:
     """Newest-first output files per exception_type_id matching the selection."""
     _Metric, OutputFile = _metric_models(metrics_source=metrics_source)
@@ -145,7 +181,16 @@ def _load_output_files_by_type(
     )
     by_type: dict[int, list[dict]] = defaultdict(list)
     for row in rows:
-        if not _output_file_matches(row.month_label, year=year, month=month):
+        matches = (
+            _output_file_matches_range(
+                row.month_label,
+                start=month_range[0],
+                end=month_range[1],
+            )
+            if month_range
+            else _output_file_matches(row.month_label, year=year, month=month)
+        )
+        if not matches:
             continue
         by_type[int(row.exception_type_id)].append(row.to_dict())
     return by_type
@@ -186,10 +231,13 @@ def build_plaza_audit_exceptions(
     year: int | None = None,
     month: int | None = None,
     metrics_source: str = "manual",
+    start_month: str | None = None,
+    end_month: str | None = None,
 ) -> dict:
     """
     Build audit exceptions for a plaza.
 
+    - start_month + end_month: inclusive calendar month range (YYYY-MM)
     - year + month: single calendar month
     - year only (month is None): sum metrics across all months in that year
     - neither: default to the current calendar month
@@ -202,6 +250,30 @@ def build_plaza_audit_exceptions(
     today = date.today()
     periods = _available_periods(plaza_identifier, metrics_source=source)
     years = _available_years(periods, today)
+
+    month_range = None
+    range_start_date = range_end_date = None
+    if bool(start_month) != bool(end_month):
+        raise ValueError("start_month and end_month must both be provided")
+    if start_month and end_month:
+        try:
+            start_date = date.fromisoformat(f"{start_month}-01")
+            end_date = date.fromisoformat(f"{end_month}-01")
+        except ValueError as exc:
+            raise ValueError("start_month and end_month must use YYYY-MM format") from exc
+        if not (1990 <= start_date.year <= 2100 and 1990 <= end_date.year <= 2100):
+            raise ValueError("month range year out of supported range")
+        start_pair = (start_date.year, start_date.month)
+        end_pair = (end_date.year, end_date.month)
+        if start_pair > end_pair:
+            raise ValueError("start_month must be on or before end_month")
+        month_range = (start_pair, end_pair)
+        range_start_date = start_date
+        range_end_date = date(
+            end_date.year,
+            end_date.month,
+            monthrange(end_date.year, end_date.month)[1],
+        )
 
     # Default = current month (not the latest month that happens to have data).
     if year is None:
@@ -228,7 +300,49 @@ def build_plaza_audit_exceptions(
         if row.parent_id is not None:
             children_by_parent[row.parent_id].append(row)
 
-    if month is None:
+    if month_range:
+        metrics = Metric.query.filter_by(plaza_identifier=plaza_identifier).all()
+        start_key = month_range[0][0] * 12 + month_range[0][1]
+        end_key = month_range[1][0] * 12 + month_range[1][1]
+        totals: dict[int, dict] = defaultdict(
+            lambda: {
+                "total_amount": 0.0,
+                "total_count": 0,
+                "percentage_values": [],
+                "severity": None,
+                "status": None,
+                "notes": None,
+                "has_metric": False,
+            }
+        )
+        for metric in metrics:
+            key = int(metric.year) * 12 + int(metric.month)
+            if not start_key <= key <= end_key:
+                continue
+            bucket = totals[metric.exception_type_id]
+            bucket["has_metric"] = True
+            if metric.percentage is not None:
+                bucket["percentage_values"].append(float(metric.percentage))
+                continue
+            bucket["total_amount"] += float(metric.total_amount or 0)
+            bucket["total_count"] += int(metric.total_count or 0)
+            if metric.severity and not bucket["severity"]:
+                bucket["severity"] = metric.severity
+            if metric.status and not bucket["status"]:
+                bucket["status"] = metric.status
+            if metric.notes and not bucket["notes"]:
+                bucket["notes"] = metric.notes
+        by_type_id = {}
+        for type_id, bucket in totals.items():
+            percentages = bucket.pop("percentage_values")
+            if percentages:
+                bucket["percentage"] = round(sum(percentages) / len(percentages), 2)
+                bucket["total_amount"] = None
+                bucket["total_count"] = None
+            else:
+                bucket["percentage"] = None
+            by_type_id[type_id] = bucket
+    elif month is None:
         metrics = Metric.query.filter_by(
             plaza_identifier=plaza_identifier,
             year=year,
@@ -299,7 +413,11 @@ def build_plaza_audit_exceptions(
             "has_metric": False,
         }
     output_files_by_type = _load_output_files_by_type(
-        plaza_identifier, year=year, month=month, metrics_source=source
+        plaza_identifier,
+        year=year,
+        month=month,
+        metrics_source=source,
+        month_range=month_range,
     )
 
     exceptions = []
@@ -363,7 +481,22 @@ def build_plaza_audit_exceptions(
             }
         )
 
-    if month is None:
+    if month_range:
+        start_pair, end_pair = month_range
+        selection = {
+            "year": None,
+            "month": None,
+            "start_month": f"{start_pair[0]:04d}-{start_pair[1]:02d}",
+            "end_month": f"{end_pair[0]:04d}-{end_pair[1]:02d}",
+            "value": f"{start_pair[0]:04d}-{start_pair[1]:02d} to {end_pair[0]:04d}-{end_pair[1]:02d}",
+            "label": (
+                f"{_period_label(*start_pair)} – {_period_label(*end_pair)}"
+                if start_pair != end_pair
+                else _period_label(*start_pair)
+            ),
+            "scope": "range",
+        }
+    elif month is None:
         selection = {
             "year": year,
             "month": None,
@@ -389,6 +522,11 @@ def build_plaza_audit_exceptions(
         exceptions=exceptions,
         year=year,
         month=month,
+        period_revenue=(
+            _plaza_date_range_revenue(plaza_identifier, range_start_date, range_end_date)
+            if month_range
+            else _plaza_period_revenue(plaza_identifier, year, month)
+        ),
     )
 
 
@@ -402,6 +540,7 @@ def _audit_payload(
     exceptions: list,
     year: int,
     month: int | None,
+    period_revenue: float | None = None,
 ) -> dict:
     return {
         "plaza_identifier": plaza_identifier,
@@ -421,7 +560,7 @@ def _audit_payload(
             ),
             "exception_types": len(exceptions),
             # Plaza ETC revenue for the selected month/year (denominator for % of Revenue).
-            "period_revenue": _plaza_period_revenue(plaza_identifier, year, month),
+            "period_revenue": period_revenue,
         },
     }
 

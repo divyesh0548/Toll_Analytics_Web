@@ -16,4 +16,4 @@ flask --app run:app seed-e05-tc-class-aliases
 
 # Run command
 
-waitress-serve --listen=0.0.0.0:5000 run:app
+waitress-serve --listen=0.0.0.0:5000 --threads=12 run:app

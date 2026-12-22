@@ -12,6 +12,7 @@ from app.models.exception_pipeline import (
     PlazaMonthlyExceptionInput,
 )
 from app.models.plaza import Plaza
+from app.models.plaza_reference_file import PlazaReferenceFile
 from app.services.auth_tokens import deny_viewer_writes, get_current_user
 from app.services.exception_job_s3 import (
     bucket_name,
@@ -280,6 +281,64 @@ def complete_input_range_file(input_set_uuid: str):
     return jsonify({"file": row.to_dict(), "range": input_set_status(input_set_uuid, include_scrape_preview=False)})
 
 
+@exception_pipeline_bp.post("/input-ranges/<input_set_uuid>/attach-reference")
+def attach_input_range_reference(input_set_uuid: str):
+    """Select an existing plaza Rates workbook for this saved input range."""
+    input_set = ExceptionPipelineInputSet.query.filter_by(
+        input_set_uuid=input_set_uuid
+    ).first()
+    if input_set is None:
+        return jsonify({"error": "Uploaded month range not found"}), 404
+
+    body = request.get_json(silent=True) or {}
+    try:
+        reference_id = int(body.get("reference_id") or 0)
+    except (TypeError, ValueError):
+        reference_id = 0
+    if not reference_id:
+        return jsonify({"error": "reference_id is required"}), 400
+
+    reference = PlazaReferenceFile.query.filter_by(
+        id=reference_id,
+        plaza_identifier=input_set.plaza_identifier,
+        kind="rates",
+    ).first()
+    if reference is None:
+        return jsonify({"error": "Rates file not found for this plaza"}), 404
+
+    existing = PlazaMonthlyExceptionInput.query.filter_by(
+        input_set_id=input_set.id,
+        slot="rates",
+    ).first()
+    if existing is not None:
+        return jsonify({"error": "A Rates file is already attached to this range"}), 409
+
+    row = PlazaMonthlyExceptionInput(
+        plaza_identifier=input_set.plaza_identifier,
+        year=int(input_set.start_year),
+        month=int(input_set.start_month),
+        input_set_id=input_set.id,
+        slot="rates",
+        original_file_name=reference.original_file_name,
+        s3_key=reference.s3_key,
+        file_url=f"s3://{reference.s3_key}",
+        file_size_bytes=reference.file_size_bytes,
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        source="reference",
+    )
+    db.session.add(row)
+    db.session.commit()
+    log_ok(
+        f"attached Rates reference id={reference.id} to input range {input_set_uuid}"
+    )
+    return jsonify(
+        {
+            "file": row.to_dict(),
+            "range": input_set_status(input_set_uuid, include_scrape_preview=False),
+        }
+    ), 201
+
+
 @exception_pipeline_bp.post("/inputs/presign")
 def presign_monthly_input():
     body = request.get_json(silent=True) or {}
@@ -440,9 +499,12 @@ def delete_monthly_input(file_id: int):
     plaza_identifier = row.plaza_identifier
     year, month = row.year, row.month
     s3_key = row.s3_key
+    source = row.source
     db.session.delete(row)
     db.session.commit()
-    if s3_key:
+    # A selected plaza reference is shared with other jobs; deleting its link
+    # from a range must not delete the shared Rates object from S3.
+    if s3_key and source != "reference":
         try:
             delete_object(s3_key)
         except Exception:  # noqa: BLE001

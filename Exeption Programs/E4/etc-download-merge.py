@@ -300,6 +300,20 @@ def detect_header_row(
     if not keyword_keys:
         raise ValueError("header_keywords is empty in etc_merge_config.json")
 
+    best_idx, best_score = _best_header_candidate(df_raw, keyword_keys, scan_rows)
+    if best_idx is None or best_score < int(min_matches):
+        raise ValueError(
+            f"Header row not detected (need >= {min_matches} keyword matches; "
+            f"best score={best_score})."
+        )
+    return best_idx
+
+
+def _best_header_candidate(
+    df_raw: pd.DataFrame,
+    keyword_keys: set[str],
+    scan_rows: int,
+) -> tuple[int | None, int]:
     limit = min(int(scan_rows), len(df_raw))
     best_idx = None
     best_score = -1
@@ -311,13 +325,7 @@ def detect_header_row(
         if score > best_score:
             best_score = score
             best_idx = row_idx
-
-    if best_idx is None or best_score < int(min_matches):
-        raise ValueError(
-            f"Header row not detected (need >= {min_matches} keyword matches; "
-            f"best score={best_score})."
-        )
-    return best_idx
+    return best_idx, best_score
 
 
 def read_first_sheet_raw(path: Path) -> pd.DataFrame:
@@ -343,6 +351,56 @@ def read_first_sheet_raw(path: Path) -> pd.DataFrame:
                 warn_bad_lines=True,
             )
     return pd.read_excel(path, sheet_name=0, header=None, dtype=str)
+
+
+def read_best_workbook_sheet(
+    path: Path,
+    *,
+    keywords: list[str],
+    scan_rows: int,
+    min_matches: int,
+) -> tuple[pd.DataFrame, int, str]:
+    """Select the workbook sheet whose top rows best match the ETC header."""
+    keyword_keys = {
+        _normalize_header_key(keyword)
+        for keyword in keywords
+        if str(keyword).strip()
+    }
+    if not keyword_keys:
+        raise ValueError("header_keywords is empty in etc_merge_config.json")
+
+    best: tuple[int, int, int, pd.DataFrame, str] | None = None
+    best_score_seen = -1
+    with pd.ExcelFile(path) as workbook:
+        for sheet_index, sheet_name in enumerate(workbook.sheet_names):
+            raw = workbook.parse(
+                sheet_name=sheet_name,
+                header=None,
+                dtype=str,
+            )
+            header_idx, score = _best_header_candidate(
+                raw, keyword_keys, scan_rows
+            )
+            best_score_seen = max(best_score_seen, score)
+            if header_idx is None or score < int(min_matches):
+                continue
+            candidate = (score, len(raw), -sheet_index, raw, sheet_name)
+            if best is None or candidate[:3] > best[:3]:
+                best = candidate
+
+    if best is None:
+        raise ValueError(
+            f"Header row not detected in any worksheet (need >= {min_matches} "
+            f"keyword matches; best score={best_score_seen})."
+        )
+    score, _row_count, _sheet_order, raw, sheet_name = best
+    header_idx, _ = _best_header_candidate(raw, keyword_keys, scan_rows)
+    assert header_idx is not None
+    print(
+        f"  Selected worksheet {sheet_name!r} "
+        f"(header row {header_idx + 1}, score={score})"
+    )
+    return raw, header_idx, sheet_name
 
 
 def dataframe_from_header(
@@ -380,16 +438,24 @@ def extract_merge_frame(
     merge_columns: dict[str, list[str]],
     ) -> pd.DataFrame:
     print(f"Reading: {path}")
-    df_raw = read_first_sheet_raw(path)
-    if df_raw.empty:
-        raise ValueError(f"File is empty: {path.name}")
-
-    header_idx = detect_header_row(
-        df_raw,
-        keywords,
-        scan_rows=scan_rows,
-        min_matches=min_matches,
-    )
+    if path.suffix.lower() != ".csv":
+        df_raw, header_idx, sheet_name = read_best_workbook_sheet(
+            path,
+            keywords=keywords,
+            scan_rows=scan_rows,
+            min_matches=min_matches,
+        )
+        print(f"  Workbook sheet selected: {sheet_name}")
+    else:
+        df_raw = read_first_sheet_raw(path)
+        if df_raw.empty:
+            raise ValueError(f"File is empty: {path.name}")
+        header_idx = detect_header_row(
+            df_raw,
+            keywords,
+            scan_rows=scan_rows,
+            min_matches=min_matches,
+        )
     headers, df = dataframe_from_header(df_raw, header_idx)
     print(f"  Header at row {header_idx + 1} ({len(headers)} cols, {len(df)} rows)")
 

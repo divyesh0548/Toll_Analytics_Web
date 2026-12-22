@@ -1,0 +1,9 @@
+run_plaza_etl processing log
+Started: 2026-12-22 09:58:57
+================================================================================
+Plaza identifier: 70159c24-78fc-4f34-acb7-4c93af73e5bf
+Plaza: Raibha
+Input folder: C:\Divyesh\Toll Analytics Dashboard\Plaza_db_update\jobs\an_43bebcc7_037078\vrn
+Files found: 5
+Dry run: False
+Execution stopped due to validation failure.

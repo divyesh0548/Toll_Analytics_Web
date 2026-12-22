@@ -794,14 +794,17 @@ export function ExceptionUploadsPage() {
     setNotice('')
     setScrapeModeOpen(false)
     try {
-      const rerun = activeJob.status === 'succeeded'
+      const wasCancelled = activeJob.status === 'cancelled'
+      const rerun = ['succeeded', 'cancelled'].includes(activeJob.status)
       const data = await startExceptionJob(activeJob.job_uuid, {
         scrapeMode: scrapeMode || undefined,
         rerun,
       })
       setActiveJob(data.job)
       setNotice(
-        rerun
+        wasCancelled
+          ? 'Cancelled job restarted. Partial outputs were cleared; uploaded inputs were kept.'
+          : rerun
           ? 'Rerun queued. Previous outputs were removed; uploaded inputs were kept.'
           : scrapeMode === 'export'
           ? 'Job queued — will export vehicles to scrape, then stop.'
@@ -832,6 +835,15 @@ export function ExceptionUploadsPage() {
     if (!activeJob) return
     const confirmed = window.confirm(
       'Rerun this succeeded job? Its existing output files will be removed immediately. Uploaded inputs will be kept and reused.',
+    )
+    if (!confirmed) return
+    await handleStart()
+  }
+
+  async function handleRestartCancelled() {
+    if (!activeJob) return
+    const confirmed = window.confirm(
+      'Restart this cancelled job? Partial outputs will be removed. Uploaded inputs will be kept and reused.',
     )
     if (!confirmed) return
     await handleStart()
@@ -1838,6 +1850,22 @@ export function ExceptionUploadsPage() {
                         <RotateCcw className="h-4 w-4" />
                       )}
                       Rerun job
+                    </Button>
+                  ) : null}
+
+                  {activeJob.status === 'cancelled' ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={busy || missingAnyRequiredSlot}
+                      onClick={handleRestartCancelled}
+                    >
+                      {busy ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-4 w-4" />
+                      )}
+                      Restart cancelled job
                     </Button>
                   ) : null}
 

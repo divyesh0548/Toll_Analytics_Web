@@ -13,6 +13,6 @@
   "columns": {
     "vehicle": ["VEH REG NO", "VEH REG NO.", "Veh Reg No.", "Veh Reg No", "Vehicle Reg No"],
     "date": ["Date", "DATE", "Date & Time", "Transaction Date"],
-    "avc": ["AVC"]
+    "avc": ["AVC", "AVC Class", "AVC_CLASS"]
   }
 }

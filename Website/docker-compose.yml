@@ -2,7 +2,8 @@
 #   docker compose up --build
 #
 # Host ports can be changed in Website/.env (see .env.example).
-# Selenium Grid is hosted separately; SCRAPE_GRID_URL comes from backend/.env.
+# Local Selenium Grid hub is included. The backend creates temporary Chrome
+# nodes through the mounted Docker socket when SCRAPE_AUTO_MANAGE_NODES=1.
 #
 # Requires Website/backend/.env (see backend/.env.example + DOCKER.md).
 
@@ -23,9 +24,14 @@ services:
       FLASK_ENV: production
       # Use the Linux binary installed in the backend image, not a host Windows path.
       TESSERACT_CMD: /usr/bin/tesseract
-      # Use the separately hosted Grid's existing nodes; do not spawn local nodes.
-      SCRAPE_AUTO_MANAGE_NODES: "0"
+    depends_on:
+      - selenium-hub
+    networks:
+      - default
+      - selenium-grid
     volumes:
+      # Auto-managed Selenium nodes are launched by the backend through Docker.
+      - /var/run/docker.sock:/var/run/docker.sock
       # Only scratch dirs — do NOT mount over program source trees
       - e4_jobs:/app/Exeption Programs/E4/jobs
       - e5_jobs:/app/Exeption Programs/E5/jobs
@@ -48,6 +54,15 @@ services:
       - "${BACKEND_PORT:-5005}:5000"
     restart: unless-stopped
 
+  selenium-hub:
+    image: selenium/hub:4
+    container_name: selenium-hub
+    ports:
+      - "${SELENIUM_PORT:-4444}:4444"
+    networks:
+      - selenium-grid
+    restart: unless-stopped
+
   frontend:
     build:
       context: ..
@@ -57,6 +72,10 @@ services:
     depends_on:
       - backend
     restart: unless-stopped
+
+networks:
+  selenium-grid:
+    name: selenium-grid
 
 volumes:
   e4_jobs:

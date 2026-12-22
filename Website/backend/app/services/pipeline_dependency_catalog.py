@@ -42,6 +42,18 @@ MONTHLY_INPUT_SLOTS: list[dict] = [
         "user_upload": True,
     },
     {
+        "key": "rates",
+        "label": "Rates workbook (optional override)",
+        "description": (
+            "Upload the Rates workbook to use for E05 or Full Exempt in this saved "
+            "range. If omitted, a plaza Rates file covering the whole range is used."
+        ),
+        "required_hint": "E05 + Full Exempt (or matching plaza Rates file)",
+        "multiple": False,
+        "accept": ".xlsx,.xls,.xlsm",
+        "user_upload": True,
+    },
+    {
         "key": "concessionaire",
         "label": "Concessionaire file(s)",
         "description": "Required for Full Exempt pipeline.",
@@ -117,6 +129,7 @@ PIPELINE_PROGRAMS: list[dict] = [
             "etc": "lc_etc",
             "pass": "pass",
             "concessionaire": "concessionaire",
+            "rates": "rates",
         },
         "produces_slots": ["full_exempt_final"],
     },
@@ -148,9 +161,10 @@ PIPELINE_PROGRAMS: list[dict] = [
         # ETC is required. A scraped IHMCL file is optional; without it the
         # worker live-scrapes so a scrape run can be tested.
         "required_slots": ["etc"],
-        "optional_slots": ["scraped", "invalid_table"],
+        "optional_slots": ["rates", "scraped", "invalid_table"],
         "slot_map": {
             "etc": "lifecycle",
+            "rates": "rates",
             "scraped": "ihmcl",
             "invalid_table": "invalid_table",
         },

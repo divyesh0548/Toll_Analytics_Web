@@ -14,30 +14,39 @@ Why not physically move into `backend/`?
 
 If you later want them under `backend/programs/`, set those env vars — catalogs already honor them.
 
-### 2. Backend container + externally hosted Selenium Grid
+### 2. Backend container + local Selenium Grid
 
-The Compose stack starts only the backend and frontend. Selenium Grid is hosted
-separately; the backend reads its URL and scrape limits from `Website/backend/.env`.
+The Compose stack starts the backend, frontend, and a local Selenium Grid hub.
+The backend launches temporary Chrome node containers through Docker whenever a
+scrape job runs, then removes those nodes when the job finishes.
 
 | Mode | When | How |
 |------|------|-----|
 | **Local Chrome** | `SCRAPE_USE_GRID=0` | Chrome runs inside the backend container. |
-| **Selenium Grid** | `SCRAPE_USE_GRID=1` | Backend connects to `SCRAPE_GRID_URL` from `backend/.env` and uses the Grid's existing nodes. |
+| **Local Selenium Grid** | `SCRAPE_USE_GRID=1` | Backend connects to `http://selenium-hub:4444/wd/hub` and auto-starts Chrome nodes. |
 
-Compose does not start Selenium containers, override `SCRAPE_GRID_URL`, or spawn
-nodes. Set the Grid URL in `backend/.env` to an address reachable from inside the
-backend container, and keep `SCRAPE_AUTO_MANAGE_NODES=0` when its nodes are already
-running.
+The backend needs `/var/run/docker.sock` to launch and remove managed nodes. The
+Compose network is named `selenium-grid`, matching `SELENIUM_NETWORK` in
+`backend/.env`. The hub is available from the host at `http://localhost:4444/ui/`.
 
 ```bash
 SCRAPE_ENABLED=1
 SCRAPE_USE_GRID=1
-SCRAPE_GRID_URL=http://your-grid-host:4444/wd/hub
-SCRAPE_MAX_NODES=3
-SCRAPE_MAX_CONCURRENCY=3                        # parallel scrape sessions
-SCRAPE_AUTO_MANAGE_NODES=0
+SCRAPE_GRID_URL=http://selenium-hub:4444/wd/hub
+SCRAPE_MAX_NODES=2
+SCRAPE_MAX_CONCURRENCY=6
+IHMCL_SCRAPE_MAX_NODES=2
+IHMCL_SCRAPE_MAX_CONCURRENCY=5
+SCRAPE_AUTO_MANAGE_NODES=1
+SELENIUM_HUB_CONTAINER=selenium-hub
+SELENIUM_NETWORK=selenium-grid
 SCRAPE_HEADLESS=1
 ```
+
+To use a Grid hosted elsewhere, change `SCRAPE_GRID_URL` to an address reachable
+from the backend container and set `SCRAPE_AUTO_MANAGE_NODES=0` if that Grid
+already has nodes. In that setup, remove or disable the local `selenium-hub`
+service and Docker socket mount.
 
 ### 5. Multithreading for jobs?
 

@@ -1193,10 +1193,14 @@ def start_job(job_uuid: str):
         return jsonify({"error": "Job not found"}), 404
     body = request.get_json(silent=True) or {}
     rerun = body.get("rerun") is True
-    if rerun and job.status != "succeeded":
-        return jsonify({"error": "Only succeeded jobs can be rerun."}), 409
+    rerunnable_statuses = {"succeeded", "cancelled"}
+    if rerun and job.status not in rerunnable_statuses:
+        return (
+            jsonify({"error": "Only succeeded or cancelled jobs can be rerun."}),
+            409,
+        )
     if job.status not in EDITABLE_STATUSES and not (
-        rerun and job.status == "succeeded"
+        rerun and job.status in rerunnable_statuses
     ):
         return (
             jsonify({"error": f"Cannot start job while status is {job.status}."}),
@@ -1220,8 +1224,8 @@ def start_job(job_uuid: str):
                 jsonify(
                     {
                         "error": (
-                            "Rerun the complete pipeline batch instead of an "
-                            "individual pipeline job."
+                            "Restart or rerun the complete pipeline batch instead "
+                            "of an individual pipeline job."
                         )
                     }
                 ),

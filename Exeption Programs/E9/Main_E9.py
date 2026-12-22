@@ -145,6 +145,32 @@ def column_names(config: dict) -> tuple[str, str, str]:
     return tuple(column_name(config, key) for key in COLUMN_KEYS)
 
 
+def column_aliases(config: dict, key: str) -> list[str]:
+    """Return Website DB aliases first, with this program's header as fallback."""
+    db_keys = {
+        "reader_read_time": "read_datetime",
+        "settlement_type": "settlement_type",
+        "amount": "net_settlement_amt",
+    }
+    aliases: list[str] = []
+    try:
+        from common.mapping_store import alias_list
+
+        aliases.extend(alias_list("column_alias", db_keys[key]))
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING: Could not load E09 header aliases from Website DB: {exc}")
+
+    fallback = column_name(config, key)
+    seen = {_header_key(value) for value in aliases if _header_key(value)}
+    if fallback and _header_key(fallback) not in seen:
+        aliases.append(fallback)
+    return aliases or [fallback]
+
+
+def column_alias_groups(config: dict) -> tuple[list[str], list[str], list[str]]:
+    return tuple(column_aliases(config, key) for key in COLUMN_KEYS)
+
+
 def list_etc_files(folder: Path) -> list[Path]:
     if not folder.is_dir():
         raise FileNotFoundError(
@@ -163,15 +189,20 @@ def list_etc_files(folder: Path) -> list[Path]:
     return files
 
 
-def detect_header_row(df_raw: pd.DataFrame, names: tuple[str, str, str]) -> int:
-    wanted = {_header_key(name) for name in names}
+def detect_header_row(
+    df_raw: pd.DataFrame, alias_groups: tuple[list[str], list[str], list[str]]
+) -> int:
+    wanted = [
+        {_header_key(alias) for alias in aliases if _header_key(alias)}
+        for aliases in alias_groups
+    ]
     limit = min(HEADER_SCAN_ROWS, len(df_raw))
     best_idx = None
     best_score = -1
     for row_idx in range(limit):
         cells = {_header_key(value) for value in df_raw.iloc[row_idx].tolist()}
         cells.discard("")
-        score = sum(1 for key in wanted if key in cells)
+        score = sum(1 for group in wanted if group.intersection(cells))
         if score > best_score:
             best_score = score
             best_idx = row_idx
@@ -180,25 +211,43 @@ def detect_header_row(df_raw: pd.DataFrame, names: tuple[str, str, str]) -> int:
     return best_idx
 
 
-def missing_column_names(headers: list[str], names: tuple[str, str, str]) -> list[str]:
+def missing_column_names(
+    headers: list[str],
+    names: tuple[str, str, str],
+    alias_groups: tuple[list[str], list[str], list[str]],
+) -> list[str]:
     found = {_header_key(header) for header in headers}
-    return [name for name in names if _header_key(name) not in found]
+    return [
+        name
+        for name, aliases in zip(names, alias_groups)
+        if not found.intersection(
+            {_header_key(alias) for alias in aliases if _header_key(alias)}
+        )
+    ]
 
 
-def resolve_header(headers: list[str], name: str) -> str:
-    key = _header_key(name)
-    if not key:
-        raise LookupError(name)
+def resolve_header(headers: list[str], aliases: list[str]) -> str:
+    keys = {_header_key(alias) for alias in aliases if _header_key(alias)}
+    if not keys:
+        raise LookupError(aliases)
     for header in headers:
-        if _header_key(header) == key:
+        if _header_key(header) in keys:
             return header
-    raise LookupError(name)
+    raise LookupError(", ".join(aliases))
 
 
 def read_etc_file(path: Path, config: dict) -> pd.DataFrame:
     print(f"Reading: {path.name}")
     names = column_names(config)
     time_name, type_name, amount_name = names
+    alias_groups = column_alias_groups(config)
+    print(
+        "  Header aliases: "
+        + "; ".join(
+            f"{name}={aliases!r}"
+            for name, aliases in zip(names, alias_groups)
+        )
+    )
     if path.suffix.lower() == ".csv":
         raw = pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
     else:
@@ -206,21 +255,21 @@ def read_etc_file(path: Path, config: dict) -> pd.DataFrame:
     if raw.empty:
         raise ValueError(f"File is empty: {path.name}")
     try:
-        header_idx = detect_header_row(raw, names)
+        header_idx = detect_header_row(raw, alias_groups)
     except LookupError as exc:
         raise LookupError(f"{path.name}: not detected: {exc}") from exc
     headers = [_header_cell(value) for value in raw.iloc[header_idx].tolist()]
     while headers and headers[-1] == "":
         headers.pop()
-    missing = missing_column_names(headers, names)
+    missing = missing_column_names(headers, names, alias_groups)
     if missing:
         raise LookupError(f"{path.name}: not detected: {', '.join(missing)}")
     body = raw.iloc[header_idx + 1 :, : len(headers)].copy()
     body.columns = headers
     body = body.dropna(how="all").reset_index(drop=True)
-    time_col = resolve_header(headers, time_name)
-    type_col = resolve_header(headers, type_name)
-    amount_col = resolve_header(headers, amount_name)
+    time_col = resolve_header(headers, alias_groups[0])
+    type_col = resolve_header(headers, alias_groups[1])
+    amount_col = resolve_header(headers, alias_groups[2])
     print(f"  Header at row {header_idx + 1} ({len(body)} rows)")
     return pd.DataFrame(
         {

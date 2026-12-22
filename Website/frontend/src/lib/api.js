@@ -193,11 +193,13 @@ export function getPlazaNumbers(plazaIdentifier, period = 'mtd', range = {}) {
 
 export async function downloadPlazaAuditExceptions(
   plazaIdentifier,
-  { year, month, metricsSource = 'manual' } = {},
+  { year, month, startMonth, endMonth, metricsSource = 'manual' } = {},
 ) {
   const params = new URLSearchParams()
   if (year != null && year !== '') params.set('year', String(year))
   if (month != null && month !== '') params.set('month', String(month))
+  if (startMonth) params.set('start_month', String(startMonth))
+  if (endMonth) params.set('end_month', String(endMonth))
   if (metricsSource) params.set('metrics_source', String(metricsSource))
   const token = getToken()
   const response = await fetch(
@@ -226,11 +228,13 @@ export async function downloadPlazaAuditExceptions(
 
 export function getPlazaAuditExceptions(
   plazaIdentifier,
-  { year, month, metricsSource = 'manual' } = {},
+  { year, month, startMonth, endMonth, metricsSource = 'manual' } = {},
 ) {
   const params = new URLSearchParams()
   if (year != null && year !== '') params.set('year', String(year))
   if (month != null && month !== '') params.set('month', String(month))
+  if (startMonth) params.set('start_month', String(startMonth))
+  if (endMonth) params.set('end_month', String(endMonth))
   if (metricsSource) params.set('metrics_source', String(metricsSource))
   const query = params.toString()
   return request(
@@ -274,6 +278,13 @@ export function getExceptionPipelineInputRange(inputSetUuid, options = {}) {
   if (options.includeScrapePreview === false) params.set('include_scrape_preview', '0')
   const query = params.toString() ? `?${params.toString()}` : ''
   return request(`/api/exception-pipeline/input-ranges/${inputSetUuid}${query}`)
+}
+
+export function attachPipelineRangeRates(inputSetUuid, referenceId) {
+  return request(`/api/exception-pipeline/input-ranges/${inputSetUuid}/attach-reference`, {
+    method: 'POST',
+    body: JSON.stringify({ reference_id: referenceId }),
+  })
 }
 
 export function createExceptionPipelineInputRange(payload) {

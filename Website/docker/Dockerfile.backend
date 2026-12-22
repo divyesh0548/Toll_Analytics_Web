@@ -72,5 +72,6 @@ WORKDIR /app/Website/backend
 EXPOSE 5000
 
 # One process: gunicorn + in-process job worker thread (do not scale replicas
-# of this service without an external job lock).
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "--threads", "4", "--timeout", "0", "run:app"]
+# of this service without an external job lock). Keep enough request threads
+# available while the worker is running long ETL child processes.
+CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:5000 --workers 1 --threads ${GUNICORN_THREADS:-12} --timeout 0 run:app"]

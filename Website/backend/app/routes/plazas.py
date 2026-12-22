@@ -173,6 +173,8 @@ def plaza_audit_exceptions_export(plaza_identifier: str):
     year_raw = (request.args.get("year") or "").strip()
     month_raw = (request.args.get("month") or "").strip()
     metrics_source = (request.args.get("metrics_source") or "manual").strip().lower()
+    start_month = (request.args.get("start_month") or "").strip() or None
+    end_month = (request.args.get("end_month") or "").strip() or None
     if metrics_source not in {"manual", "pipeline"}:
         metrics_source = "manual"
     try:
@@ -186,6 +188,8 @@ def plaza_audit_exceptions_export(plaza_identifier: str):
             year=year,
             month=month,
             metrics_source=metrics_source,
+            start_month=start_month,
+            end_month=end_month,
         )
         content = audit_exceptions_workbook(payload, plaza_name=plaza.plaza_name)
     except ValueError as exc:
@@ -210,6 +214,8 @@ def plaza_audit_exceptions(plaza_identifier: str):
     year_raw = (request.args.get("year") or "").strip()
     month_raw = (request.args.get("month") or "").strip()
     metrics_source = (request.args.get("metrics_source") or "manual").strip().lower()
+    start_month = (request.args.get("start_month") or "").strip() or None
+    end_month = (request.args.get("end_month") or "").strip() or None
     if metrics_source not in {"manual", "pipeline"}:
         metrics_source = "manual"
     try:
@@ -224,6 +230,8 @@ def plaza_audit_exceptions(plaza_identifier: str):
             year=year,
             month=month,
             metrics_source=metrics_source,
+            start_month=start_month,
+            end_month=end_month,
         )
     except ValueError as exc:
         log_fail(f"audit exceptions failed: {exc}")

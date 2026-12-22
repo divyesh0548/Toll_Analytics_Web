@@ -25,8 +25,10 @@ still work as fallbacks if SCRAPE_* is unset.
 from __future__ import annotations
 
 import os
+import warnings
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
@@ -74,6 +76,24 @@ def _first_set(*names: str) -> str | None:
         if name in os.environ and str(os.environ.get(name, "")).strip() != "":
             return name
     return None
+
+
+def _normalize_grid_url(value: str) -> str:
+    """Correct the common ``/wb/hub`` typo before WebDriver sessions start."""
+    raw = str(value or "").strip()
+    parsed = urlsplit(raw)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/wb/hub"):
+        path = f"{path[:-len('/wb/hub')]}/wd/hub"
+        warnings.warn(
+            "SCRAPE_GRID_URL used the invalid '/wb/hub' path; corrected it to "
+            f"'{path}'.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if path != parsed.path:
+        return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
+    return raw
 
 
 def ensure_website_env_loaded(*, override: bool = False) -> Path | None:
@@ -138,7 +158,7 @@ def load_selenium_scrape_config(
 
     url_key = _first_set("SCRAPE_GRID_URL", "SELENIUM_REMOTE_URL")
     if url_key:
-        cfg["selenium_remote_url"] = os.environ[url_key].strip()
+        cfg["selenium_remote_url"] = _normalize_grid_url(os.environ[url_key])
 
     # E5/IHMCL can have a lower session budget than E6 and other scrapers.
     # Program-specific keys take precedence, while generic keys remain the
