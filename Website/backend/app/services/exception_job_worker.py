@@ -94,6 +94,8 @@ SCRAPE_EXPORT_FAIL_MESSAGE = (
 _worker_started = False
 _active_child_lock = threading.Lock()
 _active_children: set[subprocess.Popen] = set()
+_web_scrape_locks_guard = threading.Lock()
+_web_scrape_locks: dict[int, object] = {}
 _pending_scrape_modes_lock = threading.Lock()
 # Survives progress_message overwrites within this process (gunicorn 1 worker).
 _pending_scrape_modes: dict[str, str] = {}
@@ -111,6 +113,7 @@ _WORKER_MAX_PARALLEL = exception_job_max_parallel()
 # Serialize claims across backend processes too. The thread-pool limit alone is
 # process-local, while the job table may be shared by more than one server.
 _JOB_CLAIM_ADVISORY_LOCK_KEY = 724193805117
+_WEB_SCRAPE_ADVISORY_LOCK_KEY = 724193805118
 _last_staging_cleanup_at: float = 0.0
 _STAGING_CLEANUP_INTERVAL_SEC = 3600
 _last_job_cleanup_at: float = 0.0
@@ -1721,6 +1724,60 @@ def _pop_scrape_mode(job: ExceptionJob) -> str:
     return mode
 
 
+def _job_requires_web_scrape(job: ExceptionJob) -> bool:
+    """Whether E05/E06 may launch live web scraping for this attempt."""
+    if str(job.program_code or "").strip().lower() not in {"e05", "e05_group", "e06"}:
+        return False
+
+    mode: str | None = None
+    with _pending_scrape_modes_lock:
+        mode = _pending_scrape_modes.get(str(job.job_uuid))
+    if mode not in {"live", "export"}:
+        mode = _read_scrape_mode_from_process_name(job)
+    if mode not in {"live", "export"}:
+        match = _SCRAPE_MODE_RE.match(job.progress_message or "")
+        mode = match.group(1).lower() if match else "live"
+    return mode == "live"
+
+
+def _try_acquire_web_scrape_lock(job_id: int) -> bool:
+    """Hold a PostgreSQL session advisory lock for one live E05/E06 job."""
+    connection = db.engine.connect()
+    try:
+        acquired = bool(
+            connection.execute(
+                text("SELECT pg_try_advisory_lock(CAST(:lock_key AS BIGINT))"),
+                {"lock_key": _WEB_SCRAPE_ADVISORY_LOCK_KEY},
+            ).scalar()
+        )
+        if not acquired:
+            connection.close()
+            return False
+        with _web_scrape_locks_guard:
+            _web_scrape_locks[int(job_id)] = connection
+        return True
+    except Exception:
+        connection.close()
+        raise
+
+
+def _release_web_scrape_lock(job_id: int) -> None:
+    with _web_scrape_locks_guard:
+        connection = _web_scrape_locks.pop(int(job_id), None)
+    if connection is None:
+        return
+    try:
+        connection.execute(
+            text("SELECT pg_advisory_unlock(CAST(:lock_key AS BIGINT))"),
+            {"lock_key": _WEB_SCRAPE_ADVISORY_LOCK_KEY},
+        )
+        connection.commit()
+    except Exception:  # noqa: BLE001
+        logger.exception("Failed releasing web-scrape lock for job_id=%s", job_id)
+    finally:
+        connection.close()
+
+
 def _attach_scrape_vehicles_export(job: ExceptionJob, export_path: Path) -> ExceptionJobFile:
     """Upload exported VRN CSV onto the job as slot=scrape_vehicles for download."""
     path = Path(export_path)
@@ -1870,6 +1927,7 @@ def start_exception_job_worker(app) -> None:
                     # too; a real worker failure must not leave a running row.
                     _schedule_worker_failed_status_recovery(job_id, str(exc))
             finally:
+                _release_web_scrape_lock(job_id)
                 # A failed transaction leaves Flask-SQLAlchemy's scoped session
                 # unusable until it is removed. The next worker task gets a fresh
                 # connection from the pool.
@@ -2007,11 +2065,25 @@ def _claim_next_queued_job_id() -> int | None:
         db.session.rollback()
         return None
 
-    job = (
+    queued_jobs = (
         ExceptionJob.query.filter_by(status="queued")
         .order_by(ExceptionJob.id.asc())
-        .first()
+        .all()
     )
+    job = None
+    scrape_lock_acquired = False
+    for candidate in queued_jobs:
+        if _job_requires_web_scrape(candidate):
+            if not _try_acquire_web_scrape_lock(int(candidate.id)):
+                logger.info(
+                    "Keeping scrape-capable job %s queued; another E05/E06 job "
+                    "holds the exclusive web-scrape slot",
+                    candidate.job_uuid,
+                )
+                continue
+            scrape_lock_acquired = True
+        job = candidate
+        break
     if job is None:
         db.session.rollback()
         return None
@@ -2039,7 +2111,12 @@ def _claim_next_queued_job_id() -> int | None:
         logger.exception(
             "Failed updating pipeline step status for job %s", job.job_uuid
         )
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception:
+        if scrape_lock_acquired:
+            _release_web_scrape_lock(int(job.id))
+        raise
     return int(job.id)
 
 
