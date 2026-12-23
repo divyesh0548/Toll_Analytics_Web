@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import logging
 import os
@@ -1462,6 +1463,215 @@ def _publish_new_ihmcl_scrape_cache(
     return len(paths)
 
 
+class _IhmclScrapeCacheCheckpointPublisher:
+    """Publish completed Selenium lookups while E05 browser sessions continue."""
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        job_uuid: str,
+        app,
+        *,
+        interval_seconds: int = 300,
+    ) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.sessions_dir = self.cache_dir / "sessions"
+        self.job_uuid = str(job_uuid)
+        self.app = app
+        self.interval_seconds = max(60, int(interval_seconds))
+        self.poll_seconds = min(30, max(5, self.interval_seconds // 5))
+        self.stop_event = threading.Event()
+        self.scan_lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+        self.last_checkpoint_at: dict[str, float] = {}
+        self.seen_rows: dict[str, set[str]] = {}
+        self.all_seen_rows: set[str] = set()
+        self.pending: dict[str, tuple[Path, set[str]]] = {}
+
+    @staticmethod
+    def _row_hash(values: tuple) -> str:
+        normalized = [
+            "" if value is None else str(value).strip()
+            for value in values
+        ]
+        payload = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def start(self) -> None:
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.thread = threading.Thread(
+            target=self._run,
+            name=f"ihmcl-checkpoint-{self.job_uuid[:8]}",
+            daemon=True,
+        )
+        self.thread.start()
+        logger.info(
+            "Started IHMCL checkpoint publisher for job %s; interval=%ss",
+            self.job_uuid,
+            self.interval_seconds,
+        )
+
+    def _run(self) -> None:
+        while not self.stop_event.wait(self.poll_seconds):
+            try:
+                with self.app.app_context():
+                    with self.scan_lock:
+                        self._scan(force=False)
+            except Exception:  # noqa: BLE001 - never disrupt browser scraping
+                logger.exception(
+                    "IHMCL checkpoint scan failed for job %s; scraping continues",
+                    self.job_uuid,
+                )
+
+    def _publish_pending(self, session_key: str) -> bool:
+        pending = self.pending.get(session_key)
+        if pending is None:
+            return True
+        path, row_hashes = pending
+        if not path.is_file():
+            self.pending.pop(session_key, None)
+            return True
+        try:
+            stored = upload_ihmcl_scrape_cache(
+                body=path.read_bytes(),
+                original_file_name=path.name,
+            )
+        except Exception:  # noqa: BLE001 - retry this checkpoint on next scan
+            logger.exception(
+                "Could not upload IHMCL checkpoint for job %s from %s; "
+                "will retry without interrupting scraping",
+                self.job_uuid,
+                path,
+            )
+            return False
+
+        published_path = path.with_name(f"ihmcl_checkpoint_published_{path.name}")
+        try:
+            path.replace(published_path)
+        except OSError:
+            # S3 already holds the checkpoint. Continue and index it even if the
+            # local rename fails; the final E05 delta remains a second safety net.
+            published_path = path
+            logger.warning("Could not rename published checkpoint file %s", path)
+
+        self.seen_rows.setdefault(session_key, set()).update(row_hashes)
+        self.all_seen_rows.update(row_hashes)
+        self.pending.pop(session_key, None)
+        try:
+            _track_ihmcl_scrape_cache_objects(
+                [
+                    {
+                        "Key": stored["s3_key"],
+                        "Size": stored.get("file_size_bytes"),
+                        "LastModified": _utc_now(),
+                    }
+                ],
+                source_job_uuid=self.job_uuid,
+            )
+        except Exception:  # noqa: BLE001 - S3 object is durable and listable
+            logger.exception(
+                "Could not index IHMCL checkpoint for job %s in the DB; "
+                "the S3 object will be indexed during a later cache scan",
+                self.job_uuid,
+            )
+        logger.info(
+            "Checkpointed %s IHMCL result row(s) for job %s to %s",
+            len(row_hashes),
+            self.job_uuid,
+            stored["s3_key"],
+        )
+        return True
+
+    def _scan(self, *, force: bool) -> None:
+        if not self.sessions_dir.is_dir():
+            return
+        try:
+            import pandas as pd
+        except Exception:  # noqa: BLE001
+            logger.exception("Pandas unavailable for IHMCL cache checkpoints")
+            return
+
+        now = time.monotonic()
+        for output_path in sorted(self.sessions_dir.rglob("output.xlsx")):
+            session_key = str(output_path.parent.resolve())
+            if not self._publish_pending(session_key):
+                continue
+            last = self.last_checkpoint_at.setdefault(session_key, now)
+            if not force and now - last < self.interval_seconds:
+                continue
+            try:
+                frame = pd.read_excel(output_path, dtype=object)
+            except Exception:  # noqa: BLE001 - file may be mid-write; retry later
+                logger.debug(
+                    "IHMCL session output is not readable yet: %s",
+                    output_path,
+                    exc_info=True,
+                )
+                continue
+            if frame.empty:
+                self.last_checkpoint_at[session_key] = now
+                continue
+
+            seen = self.seen_rows.setdefault(session_key, set())
+            new_indexes: list[int] = []
+            new_hashes: set[str] = set()
+            for row_index, values in enumerate(frame.itertuples(index=False, name=None)):
+                normalized_values = tuple(
+                    "" if pd.isna(value) else value for value in values
+                )
+                row_hash = self._row_hash(normalized_values)
+                if (
+                    row_hash not in seen
+                    and row_hash not in self.all_seen_rows
+                    and row_hash not in new_hashes
+                ):
+                    new_indexes.append(row_index)
+                    new_hashes.add(row_hash)
+            self.last_checkpoint_at[session_key] = now
+            if not new_indexes:
+                continue
+
+            delta = frame.iloc[new_indexes].copy()
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%f")
+            session_name = re.sub(r"[^A-Za-z0-9_-]+", "_", output_path.parent.name)
+            delta_path = self.cache_dir / (
+                f"ihmcl_checkpoint_pending_{self.job_uuid[:8]}_"
+                f"{session_name}_{stamp}.xlsx"
+            )
+            temporary_path = delta_path.with_name(f".{delta_path.name}.tmp.xlsx")
+            try:
+                delta.to_excel(temporary_path, index=False)
+                temporary_path.replace(delta_path)
+            except Exception:  # noqa: BLE001 - next scan can try a fresh snapshot
+                temporary_path.unlink(missing_ok=True)
+                logger.exception(
+                    "Could not write IHMCL checkpoint file for job %s",
+                    self.job_uuid,
+                )
+                continue
+            self.pending[session_key] = (delta_path, new_hashes)
+            self._publish_pending(session_key)
+
+    def stop_and_flush(self, *, force_partial: bool) -> None:
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=max(30, self.poll_seconds + 5))
+        if not force_partial or not self.sessions_dir.is_dir():
+            return
+        try:
+            with self.app.app_context():
+                with self.scan_lock:
+                    self._scan(force=True)
+                    # One last retry for any checkpoint upload that transiently failed.
+                    for session_key in list(self.pending):
+                        self._publish_pending(session_key)
+        except Exception:  # noqa: BLE001 - never replace E05's actual outcome
+            logger.exception(
+                "Final IHMCL checkpoint flush failed for job %s",
+                self.job_uuid,
+            )
+
+
 def _publish_new_permit_scrape_cache(cache_dir: Path) -> int:
     """Persist newly uploaded or scraped permit rows in shared S3."""
     if not cache_dir.is_dir():
@@ -2665,6 +2875,8 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         str(e5_runner),
         "--invalid-table",
         str(invalid_dest),
+        "--date-source-file",
+        str(lifecycle_dir),
         "--rates-file",
         str(rates_dest),
         "--plaza-identifier",
@@ -2691,10 +2903,35 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     _register_active_child(child)
 
     try:
+        checkpoint_interval = max(
+            60,
+            int(os.getenv("E5_IHMCL_S3_CHECKPOINT_INTERVAL_SECONDS", "300")),
+        )
+    except ValueError:
+        checkpoint_interval = 300
+    from flask import current_app
+
+    checkpoint_publisher = _IhmclScrapeCacheCheckpointPublisher(
+        ihmcl_cache_dir,
+        str(job.job_uuid),
+        current_app._get_current_object(),
+        interval_seconds=checkpoint_interval,
+    )
+    checkpoint_publisher.start()
+
+    try:
         stdout = _stream_child_output(job, child)
     except Exception:
         _kill_process_tree(child)
         raise
+    finally:
+        final_delta_exists = any(e5_output_dir.glob("invalid_lookup_ihmcl_*.xlsx"))
+        checkpoint_publisher.stop_and_flush(
+            force_partial=(
+                child.returncode != 0
+                and not final_delta_exists
+            )
+        )
 
     combined = (stdout or "").strip()
     cached_count = _publish_new_ihmcl_scrape_cache(e5_output_dir, job)

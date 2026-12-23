@@ -22,6 +22,11 @@ from pathlib import Path
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run E5 for a Website job")
     parser.add_argument("--invalid-table", required=True)
+    parser.add_argument(
+        "--date-source-file",
+        default="",
+        help="Original lifecycle input used to identify months with no E05 output.",
+    )
     parser.add_argument("--rates-file", required=True)
     parser.add_argument("--plaza-identifier", required=True)
     parser.add_argument("--ihmcl-file", default="")
@@ -66,6 +71,15 @@ def main() -> int:
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
     os.environ["E5_INPUT_FILE"] = str(invalid_table)
+    date_source = str(args.date_source_file or "").strip()
+    if date_source:
+        date_source_path = Path(date_source).expanduser().resolve()
+        if not date_source_path.exists():
+            print(f"ERROR: E05 date source not found: {date_source_path}")
+            return 1
+        os.environ["E5_DATE_SOURCE_FILE"] = str(date_source_path)
+    else:
+        os.environ.pop("E5_DATE_SOURCE_FILE", None)
     os.environ["E5_PLAZA_IDENTIFIER"] = plaza_identifier
     os.environ["E5_RATES_FILE"] = str(rates_file)
     os.environ["E5_OUTPUT_DIR"] = output_dir
@@ -100,8 +114,10 @@ def main() -> int:
         cache_path = Path(cache_dir).expanduser().resolve()
         cache_path.mkdir(parents=True, exist_ok=True)
         os.environ["E5_IHMCL_CACHE_DIR"] = str(cache_path)
+        os.environ["E5_IHMCL_CHECKPOINT_DIR"] = str(cache_path / "sessions")
     else:
         os.environ.pop("E5_IHMCL_CACHE_DIR", None)
+        os.environ.pop("E5_IHMCL_CHECKPOINT_DIR", None)
 
     scrape_mode = str(args.scrape_mode or "").strip().lower()
     if scrape_mode in {"live", "export"}:

@@ -92,6 +92,7 @@ USE_SELENIUM_GRID = False
 SKIP_SCRAPE = False  # True = split sheets only, no IHMCL
 # Optional pre-scraped IHMCL Excel/CSV (Vehicle Number + Mapper Vehicle Class).
 IHMCL_INPUT_FILE = ""
+E5_DATE_SOURCE_FILE = ""
 MATCHED_YES = {"yes", "y", "true", "1"}
 
 
@@ -106,7 +107,7 @@ def apply_website_env_overrides() -> None:
     """Apply E5_* / scrape env from Website job runner."""
     global INPUT_FILE, ENTITY_NAME, PLAZA_IDENTIFIER, PLAZA_NAME, UPDATE_DB, DB_DRY_RUN
     global UPLOAD_OUTPUT_TO_S3, USE_SELENIUM, USE_SELENIUM_GRID, SKIP_SCRAPE
-    global IHMCL_INPUT_FILE, MERGED_OUTPUT_HINT, RATES_FILE
+    global IHMCL_INPUT_FILE, MERGED_OUTPUT_HINT, RATES_FILE, E5_DATE_SOURCE_FILE
 
     if os.environ.get("E5_INPUT_FILE", "").strip():
         INPUT_FILE = Path(os.environ["E5_INPUT_FILE"].strip())
@@ -127,6 +128,8 @@ def apply_website_env_overrides() -> None:
     if os.environ.get("E5_IHMCL_INPUT_FILE", "").strip():
         IHMCL_INPUT_FILE = os.environ["E5_IHMCL_INPUT_FILE"].strip()
         SKIP_SCRAPE = False  # uploaded data seeds lookup; missing VRNs may be scraped
+    if os.environ.get("E5_DATE_SOURCE_FILE", "").strip():
+        E5_DATE_SOURCE_FILE = os.environ["E5_DATE_SOURCE_FILE"].strip()
     if "E5_SKIP_SCRAPE" in os.environ and not IHMCL_INPUT_FILE:
         SKIP_SCRAPE = _env_flag("E5_SKIP_SCRAPE", SKIP_SCRAPE)
     if os.environ.get("E5_OUTPUT_DIR", "").strip():
@@ -172,13 +175,19 @@ SHEET_TWO_AXLE = "2-axel and above"
 
 
 def load_config(path: Path = CONFIG_JSON) -> dict:
-    if not path.is_file():
-        return {}
-    with path.open(encoding="utf-8") as fh:
-        config = json.load(fh)
-    from common.mapping_store import overlay_shared_config
+    config = {}
+    if path.is_file():
+        with path.open(encoding="utf-8") as fh:
+            config = json.load(fh)
+    from common.mapping_store import overlay_shared_config, tc_class_index_map
 
-    return overlay_shared_config(config, header_source="etc")
+    config = overlay_shared_config(config, header_source="etc")
+    # E05's class indexes are edited in Website → Config → TC class index.
+    # Load them directly so a missing/stale local JSON key cannot hide DB data.
+    database_map = tc_class_index_map()
+    if database_map:
+        config["tc_class_index_map"] = database_map
+    return config
 
 
 def load_scrape_config(path: Path = CONFIG_JSON) -> dict:
@@ -193,7 +202,10 @@ def normalize_value_key(value) -> str:
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return ""
     text = str(value).strip().lower()
-    text = re.sub(r"[\s_\-]+", " ", text)
+    # Match the mapping-config normalizer: slash, hyphen, underscore, and
+    # whitespace are equivalent separators (e.g. "Car/Jeep/Van" vs
+    # "Car Jeep Van").
+    text = re.sub(r"[\s_\-/]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     if text in {"", "nan", "none", "nat"}:
         return ""
@@ -209,7 +221,10 @@ def build_tc_class_index_lookup(raw_map: dict) -> dict[str, int]:
             if key:
                 lookup[key] = idx
     if not lookup:
-        raise RuntimeError("tc_class_index_map is empty in e5_config.json")
+        raise RuntimeError(
+            "TC class index mappings are empty in the database config. "
+            "Add aliases under Website → Config → TC class index."
+        )
     return lookup
 
 
@@ -358,7 +373,7 @@ def add_exception_values(
     if unknown:
         raise RuntimeError(
             f"[{sheet_label}] Vehicle class(es) not in tc_class_index_map — "
-            "add aliases to e5_config.json: "
+            "add aliases under Website → Config → TC class index: "
             + ", ".join(sorted(repr(v) for v in unknown))
         )
 
@@ -496,6 +511,33 @@ def load_ihmcl_cache(cache_dir: Path) -> pd.DataFrame:
     cached["_cache_vehicle_key"] = cached[scrape_vehicle_col].map(normalize_key)
     cached = cached.loc[cached["_cache_vehicle_key"].ne("")]
     return cached.drop(columns=["_cache_vehicle_key"]).reset_index(drop=True)
+
+
+def load_checkpointed_ihmcl_vehicle_keys(cache_dir: Path | None) -> set[str]:
+    """Return keys in published checkpoints and completed session workbooks."""
+    if cache_dir is None or not cache_dir.is_dir():
+        return set()
+    keys: set[str] = set()
+    checkpoint_files = list(cache_dir.glob("ihmcl_checkpoint_published_*.xlsx"))
+    for path in sorted(set(checkpoint_files)):
+        try:
+            frame = load_ihmcl_file(path)
+            vehicle_col = resolve_column(
+                frame,
+                "Vehicle Number",
+                ["Vehicle Number", "Veh Reg No.", "Licence Plate No", *VEHICLE_COLUMN_ALIASES],
+            )
+            keys.update(
+                key
+                for key in frame[vehicle_col].map(normalize_key)
+                if key
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the completed scrape running
+            print(
+                f"WARNING: Could not read published IHMCL checkpoint "
+                f"{path.name}: {type(exc).__name__}: {exc}"
+            )
+    return keys
 
 
 def combine_ihmcl_frames(*frames: pd.DataFrame) -> pd.DataFrame:
@@ -829,7 +871,7 @@ def mark_matches(
     if unknown_mapper:
         raise RuntimeError(
             "IHMCL Mapper Vehicle Class value(s) not in tc_class_index_map — "
-            "add aliases to e5_config.json: "
+            "add aliases under Website → Config → TC class index: "
             + ", ".join(sorted(repr(v) for v in unknown_mapper))
         )
 
@@ -907,6 +949,55 @@ def resolve_plaza_id(config: dict) -> str:
     return plaza_id
 
 
+def input_month_periods(frame: pd.DataFrame, date_col: str | None) -> list[tuple[int, int]]:
+    """Find month periods in E05 input data, including the original lifecycle file."""
+    candidates: list[pd.DataFrame] = []
+    if E5_DATE_SOURCE_FILE:
+        source_path = Path(E5_DATE_SOURCE_FILE)
+        source_paths = (
+            sorted(
+                path
+                for path in source_path.iterdir()
+                if path.is_file() and path.suffix.lower() in {".csv", ".xlsx", ".xls", ".xlsm"}
+            )
+            if source_path.is_dir()
+            else [source_path]
+        )
+        for path in source_paths:
+            try:
+                candidates.append(load_input(path))
+                print(f"Using original lifecycle input for E05 month coverage: {path.name}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"Could not read E05 lifecycle date source {path}: {exc}")
+    candidates.append(frame)
+
+    programs = Path(__file__).resolve().parents[1]
+    if str(programs) not in sys.path:
+        sys.path.insert(0, str(programs))
+    from common.date_order import series_dayfirst
+
+    for candidate in candidates:
+        try:
+            resolved = resolve_column(candidate, DATE_COLUMN_ALIASES[0], DATE_COLUMN_ALIASES)
+        except KeyError:
+            continue
+        values = candidate[resolved].tolist()
+        day_first = series_dayfirst(values, default=True)
+        periods: set[tuple[int, int]] = set()
+        for value in values:
+            parsed = pd.to_datetime(value, errors="coerce", dayfirst=day_first)
+            if pd.notna(parsed):
+                periods.add((int(parsed.year), int(parsed.month)))
+        if periods:
+            print(
+                f"E05 input months from {resolved!r}: "
+                + ", ".join(f"{year}-{month:02d}" for year, month in sorted(periods))
+            )
+            return sorted(periods)
+    print("No parseable E05 input date months were found.")
+    return []
+
+
 def main() -> int:
     global UPLOADED_RATE_BOOK
     apply_website_env_overrides()
@@ -962,6 +1053,7 @@ def main() -> int:
         f"correct={correct_col!r}, vehicle={vehicle_col!r}, date={date_col!r}"
     )
     print(f"Input rows: {len(df):,}")
+    source_months = input_month_periods(df, date_col)
 
     upto_df, above_df = split_by_charged_class(df, charged_col, UPTO_LCV_CLASSES)
     out_dir = Path(MERGED_OUTPUT_HINT)
@@ -1044,6 +1136,13 @@ def main() -> int:
                 ["Vehicle Number", "Veh Reg No.", "Licence Plate No", *VEHICLE_COLUMN_ALIASES],
             )
             prior_keys = set(cached_scraped[cached_vehicle_col].map(normalize_key))
+        checkpointed_keys = load_checkpointed_ihmcl_vehicle_keys(cache_dir)
+        if checkpointed_keys:
+            print(
+                f"Already checkpointed during this E05 run: "
+                f"{len(checkpointed_keys):,} vehicle(s)"
+            )
+            prior_keys.update(checkpointed_keys)
         cache_delta = combine_ihmcl_frames(uploaded_scraped, fresh_scraped)
         if not cache_delta.empty:
             delta_vehicle_col = resolve_column(
@@ -1112,17 +1211,43 @@ def main() -> int:
     monthly = aggregate_invalid_lookup_workbook(
         {SHEET_UPTO_LCV: upto_df, SHEET_TWO_AXLE: above_df}
     )
+    if not monthly and upto_df.empty and above_df.empty:
+        out_path.unlink(missing_ok=True)
+        print("E05 produced no output workbook rows; removed the empty local workbook.")
+    output_months = {
+        (int(row["year"]), int(row["month"])) for row in monthly
+    }
+    no_output_months = [period for period in source_months if period not in output_months]
+    no_output_rows = [
+        {
+            "year": year,
+            "month": month,
+            "total_count": 0,
+            "total_amount": Decimal("0"),
+            "status": "no_output",
+            "notes": "No E05 output rows for this month in the input files",
+        }
+        for year, month in no_output_months
+    ]
+    metrics_rows = [*monthly, *no_output_rows]
+    if no_output_rows:
+        print(
+            "E05 input month(s) with no output: "
+            + ", ".join(f"{year}-{month:02d}" for year, month in no_output_months)
+        )
     dry_run = bool(DB_DRY_RUN) or bool(config.get("db_dry_run", False))
 
-    if UPDATE_DB:
+    # No-output periods are audit outcomes and must be recorded even when
+    # regular metric publishing is disabled for this run.
+    if UPDATE_DB or no_output_rows:
         plaza_id = resolve_plaza_id(config)
         print("-" * 60)
         print(
             f"Updating audit_exception_metrics (exception_type_id=5) "
-            f"for {len(monthly)} month(s)…"
+            f"for {len(metrics_rows)} month(s)…"
         )
         upsert_invalid_lookup_monthly(
-            monthly,
+            metrics_rows,
             plaza_id,
             exception_type_id=int(EXCEPTION_TYPE_ID),
             dry_run=dry_run,
@@ -1136,10 +1261,8 @@ def main() -> int:
 
     plaza_id = resolve_plaza_id(config)
     if not monthly:
-        raise RuntimeError(
-            "No months with Impact data — cannot build S3 month_label. "
-            "Check Reader Read Time / Impact on the output sheets."
-        )
+        print("No E05 output rows to publish to S3; no-output months were recorded in audit metrics.")
+        return 0
     month_periods = [(int(row["year"]), int(row["month"])) for row in monthly]
     label = month_label_from_periods(month_periods)
 

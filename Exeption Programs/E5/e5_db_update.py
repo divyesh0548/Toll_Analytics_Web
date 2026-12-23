@@ -195,7 +195,7 @@ def fetch_existing_metrics(
         cursor.execute(
             sql.SQL(
                 """
-                SELECT year, month, total_count, total_amount
+                SELECT year, month, total_count, total_amount, status, notes
                 FROM {table}
                 WHERE plaza_identifier = %s
                   AND exception_type_id = %s
@@ -209,6 +209,8 @@ def fetch_existing_metrics(
         (int(row["year"]), int(row["month"])): {
             "total_count": int(row["total_count"] or 0),
             "total_amount": Decimal(str(row["total_amount"] or 0)),
+            "status": row.get("status"),
+            "notes": row.get("notes"),
         }
         for row in rows
     }
@@ -246,10 +248,12 @@ def upsert_monthly_metrics(
             month,
             total_amount,
             total_count,
+            status,
+            notes,
             created_at,
             updated_at
         )
-        VALUES (%s, %s, %s, %s, %s, %s, NOW(), NOW())
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
         """
     ).format(table=table)
     update_sql = sql.SQL(
@@ -257,6 +261,8 @@ def upsert_monthly_metrics(
         UPDATE {table}
         SET total_amount = %s,
             total_count = %s,
+            status = %s,
+            notes = %s,
             updated_at = NOW()
         WHERE plaza_identifier = %s
           AND exception_type_id = %s
@@ -271,6 +277,8 @@ def upsert_monthly_metrics(
             month = int(row["month"])
             new_count = int(row["total_count"] or 0)
             new_amount = Decimal(str(row["total_amount"] or 0))
+            status = row.get("status")
+            notes = row.get("notes")
             key = (year, month)
             current = existing.get(key)
 
@@ -289,6 +297,8 @@ def upsert_monthly_metrics(
                             month,
                             new_amount,
                             new_count,
+                            status,
+                            notes,
                         ),
                     )
                 stats["inserted"] += 1
@@ -307,6 +317,8 @@ def upsert_monthly_metrics(
                     (
                         new_amount,
                         new_count,
+                        status,
+                        notes,
                         plaza_identifier,
                         exception_type_id,
                         year,

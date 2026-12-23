@@ -214,6 +214,13 @@ def canonical_keys(domain: str) -> list[str]:
     return list(snap["order"].get(domain) or [])
 
 
+def tc_class_index_map() -> dict[str, list[str]]:
+    """Return the editable TC-class buckets used by E04/E05/E06/E15."""
+    snap = load_snapshot()
+    aliases = snap["alias_lists"].get("tc_index") or {}
+    return {str(key): list(values or []) for key, values in aliases.items()}
+
+
 def _match_minimum(settings: dict, source: str | None, fallback):
     overrides = settings.get("overrides_by_source") or {}
     if source and isinstance(overrides, dict) and source in overrides:

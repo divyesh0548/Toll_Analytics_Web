@@ -795,8 +795,15 @@ def scrape_ihmcl_for_dataframe(
     - Runs the existing automation logic using temporary Excel files internally
     - Returns a DataFrame with the scraped IHMCL data (same structure as the usual output Excel)
     """
-    # Isolate concurrent E05 jobs so their scrape inputs/results cannot overlap.
-    tmp_dir = tempfile.mkdtemp(prefix="ihmcl_")
+    # Use unique per-session folders. Website jobs place these under their job
+    # workspace so completed lookups can be checkpointed while scraping runs.
+    checkpoint_root = str(os.getenv("E5_IHMCL_CHECKPOINT_DIR", "")).strip()
+    if checkpoint_root:
+        Path(checkpoint_root).expanduser().mkdir(parents=True, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(
+        prefix="ihmcl_",
+        dir=str(Path(checkpoint_root).expanduser()) if checkpoint_root else None,
+    )
     tmp_input_file = str(Path(tmp_dir) / "input.xlsx")
     tmp_output_file = str(Path(tmp_dir) / "output.xlsx")
 
@@ -876,18 +883,26 @@ def scrape_ihmcl_for_dataframe(
 
         return result_df
     finally:
-        # Best-effort cleanup of temporary files
-        for path in (tmp_input_file, tmp_output_file):
+        if checkpoint_root:
+            # Preserve output.xlsx after both success and failure for the
+            # Website worker's periodic shared-cache publisher.
             try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except Exception:
-                # If cleanup fails, it's non-fatal
+                if os.path.exists(tmp_input_file):
+                    os.remove(tmp_input_file)
+            except OSError:
                 pass
-        try:
-            os.rmdir(tmp_dir)
-        except Exception:
-            pass
+        else:
+            # Preserve the original standalone behavior outside Website jobs.
+            for path in (tmp_input_file, tmp_output_file):
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(tmp_dir)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

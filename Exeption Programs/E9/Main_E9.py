@@ -682,12 +682,10 @@ def main() -> int:
     # Empty after UNSETTLED filter — still mark Reader Read Time months as zeros.
     if unsettled.empty:
         print("UNSETTLED output is empty — skipping amount totals / S3 upload.")
-        if not Metrics_DB_Update:
-            print("Metrics_DB_Update=False — audit_exception_metrics not updated.")
-            return 0
         if not months_hint:
             print("No Reader Read Time months found before filter. DB not updated.")
             return 0
+        OUTPUT_FILE.unlink(missing_ok=True)
         zeros = zero_month_rows(
             months_hint,
             status=EMPTY_FILTER_STATUS,
@@ -715,9 +713,7 @@ def main() -> int:
             "No countable Amount — writing zero metrics for "
             f"{len(periods)} month(s)."
         )
-        if not Metrics_DB_Update:
-            print("Metrics_DB_Update=False — audit_exception_metrics not updated.")
-            return 0
+        OUTPUT_FILE.unlink(missing_ok=True)
         zeros = zero_month_rows(
             periods,
             status=NO_AMOUNT_STATUS,
@@ -731,13 +727,34 @@ def main() -> int:
         update_exception_metrics(zeros, plaza_id, dry_run=dry_run)
         return 0
 
+    output_periods = {
+        (int(row["year"]), int(row["month"])) for row in totals
+    }
+    no_output_periods = [period for period in months_hint if period not in output_periods]
+    no_output_rows = zero_month_rows(
+        no_output_periods,
+        status=EMPTY_FILTER_STATUS,
+        notes="No countable E09 output for this input month",
+    )
+    if no_output_rows:
+        print(
+            "E09 input month(s) with no output: "
+            + ", ".join(
+                f"{year}-{month:02d}" for year, month in no_output_periods
+            )
+        )
+
     if Metrics_DB_Update:
         print("-" * 60)
         print(
             f"Updating audit_exception_metrics (exception_type_id={EXCEPTION_TYPE_ID}) "
             f"for {len(totals)} month(s)…"
         )
-        update_exception_metrics(totals, plaza_id, dry_run=dry_run)
+        update_exception_metrics([*totals, *no_output_rows], plaza_id, dry_run=dry_run)
+    elif no_output_rows:
+        # No-output months are audit outcomes, so persist them even when normal
+        # metrics publishing is disabled for this run.
+        update_exception_metrics(no_output_rows, plaza_id, dry_run=dry_run)
     else:
         print("Metrics_DB_Update=False — audit_exception_metrics not updated.")
 

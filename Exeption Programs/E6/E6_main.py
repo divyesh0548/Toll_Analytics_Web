@@ -1710,6 +1710,41 @@ def main() -> int:
         )
     else:
         print("UPDATE_DB=False — audit_exception_metrics not updated.")
+    output_months = set(
+        month_periods_from_dataframe(
+            enriched,
+            [
+                str(columns_cfg.get("tag_read_datetime") or READ_DATETIME_COLUMN),
+                *list(columns_cfg.get("tag_read_datetime_aliases") or []),
+                READ_DATETIME_COLUMN,
+            ],
+        )
+    )
+    no_output_months = [period for period in input_months if period not in output_months]
+    if no_output_months:
+        no_output_rows = [
+            {
+                "year": year,
+                "month": month,
+                "total_count": 0,
+                "total_amount": 0,
+                "status": "no_output",
+                "notes": "No E06 output rows for this month in the input files",
+            }
+            for year, month in no_output_months
+        ]
+        print(
+            "E06 input month(s) with no output: "
+            + ", ".join(f"{year}-{month:02d}" for year, month in no_output_months)
+        )
+        # Keep no-output audit records even if ordinary E06 metric publishing is
+        # disabled. The program uses the shared audit_exception_metrics table.
+        update_db_from_rows(
+            no_output_rows,
+            plaza_identifier or resolve_plaza_identifier(),
+            exception_type_id=int(EXCEPTION_TYPE_ID),
+            dry_run=dry_run,
+        )
 
     if not UPLOAD_OUTPUT_TO_S3:
         print("UPLOAD_OUTPUT_TO_S3=False — output file not uploaded.")
