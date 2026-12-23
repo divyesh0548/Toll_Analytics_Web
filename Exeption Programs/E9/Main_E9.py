@@ -17,6 +17,7 @@ Run:
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -249,7 +250,16 @@ def read_etc_file(path: Path, config: dict) -> pd.DataFrame:
         )
     )
     if path.suffix.lower() == ".csv":
-        raw = pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
+        # ETC exports can contain occasional extra trailing fields. Read rows
+        # with the CSV parser directly so those rows do not make pandas reject
+        # the entire upload; the E9 calculation only uses the named columns.
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.reader(handle))
+        width = max((len(row) for row in rows), default=0)
+        raw = pd.DataFrame(
+            [row + [""] * (width - len(row)) for row in rows],
+            dtype=str,
+        )
     else:
         raw = pd.read_excel(path, sheet_name=0, header=None, dtype=str)
     if raw.empty:
