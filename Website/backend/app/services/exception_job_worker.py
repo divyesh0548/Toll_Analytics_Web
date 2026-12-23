@@ -2318,9 +2318,13 @@ def _process_claimed_job(job_id: int) -> None:
                 _release_job_resources(process_dir, child)
                 process_dir = None
                 child = None
-    except Exception as exc:  # noqa: BLE001
+    except Exception as job_error:  # noqa: BLE001
+        # Exception targets are cleared when their handler exits. Keep the
+        # original text in a normal local before any nested recovery handlers
+        # run, so a status-write failure cannot mask the program error.
+        failure_message = str(job_error)
         failed = True
-        if _is_database_connection_error(exc):
+        if _is_database_connection_error(job_error):
             # Do not issue another query/commit through a failed SQLAlchemy
             # transaction. The worker-thread wrapper reconnects and marks the
             # job interrupted after this finally block has released resources.
@@ -2344,7 +2348,7 @@ def _process_claimed_job(job_id: int) -> None:
                     "preserving failed status",
                     job_uuid,
                 )
-                _schedule_worker_failed_status_recovery(job_id, str(exc))
+                _schedule_worker_failed_status_recovery(job_id, failure_message)
                 return
             # Cancellation is best effort. If its state cannot be read for a
             # non-connection reason, preserve the actual processing exception
@@ -2360,7 +2364,7 @@ def _process_claimed_job(job_id: int) -> None:
             _apply_external_stop_status(job)
         else:
             job.status = "failed"
-            job.error_message = str(exc)
+            job.error_message = failure_message
             job.progress_message = "Failed."
             job.finished_at = _utc_now()
             job.update_total_runtime()
@@ -2376,7 +2380,7 @@ def _process_claimed_job(job_id: int) -> None:
                 job_uuid,
             )
             if terminal_status == "failed":
-                _schedule_worker_failed_status_recovery(job_id, str(exc))
+                _schedule_worker_failed_status_recovery(job_id, failure_message)
             else:
                 if _is_database_connection_error(status_exc):
                     _schedule_worker_db_failure_recovery(job_id, status_exc)
