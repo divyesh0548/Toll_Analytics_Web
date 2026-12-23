@@ -521,14 +521,42 @@ def month_periods_from_dataframe(
 
     values = frame[date_col].tolist()
     day_first = series_dayfirst(values, default=True)
-    periods: set[tuple[int, int]] = set()
-    skipped = 0
-    for value in values:
-        ts = parse_tag_read_datetime(value, day_first=day_first)
-        if ts is None:
-            skipped += 1
-            continue
-        periods.add((int(ts.year), int(ts.month)))
+    # Parsing one scalar at a time is particularly slow for merged ETC files
+    # with hundreds of thousands of rows. Parse each distinct value in a batch,
+    # then map the parsed timestamps back to their rows.
+    raw_dates = pd.Series(values, dtype=object)
+    unique_dates = raw_dates.drop_duplicates()
+    try:
+        parsed_unique = pd.to_datetime(
+            unique_dates,
+            format="mixed",
+            dayfirst=day_first,
+            errors="coerce",
+        )
+        needs_fallback = parsed_unique.isna()
+        if needs_fallback.any():
+            parsed_unique.loc[needs_fallback] = unique_dates.loc[
+                needs_fallback
+            ].map(
+                lambda value: parse_tag_read_datetime(
+                    value, day_first=day_first
+                )
+            )
+    except TypeError:
+        # pandas before 2.0 does not support format="mixed".
+        parsed_unique = unique_dates.map(
+            lambda value: parse_tag_read_datetime(value, day_first=day_first)
+        )
+    parsed_by_value = dict(zip(unique_dates.tolist(), parsed_unique.tolist()))
+    parsed = raw_dates.map(parsed_by_value)
+    valid = parsed.notna()
+    periods = set(
+        zip(
+            parsed.loc[valid].dt.year.astype(int),
+            parsed.loc[valid].dt.month.astype(int),
+        )
+    )
+    skipped = int((~valid).sum())
     print(
         f"Input months from {date_col!r}: {len(periods)} unique "
         f"(skipped unreadable: {skipped})"

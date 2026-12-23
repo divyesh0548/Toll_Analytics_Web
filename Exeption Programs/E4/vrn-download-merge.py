@@ -410,14 +410,19 @@ def read_best_workbook_sheet(
     if not keyword_keys:
         raise ValueError("header_keywords is empty in vrn_merge_config.json")
 
-    best: tuple[int, int, int, pd.DataFrame, str] | None = None
+    best: tuple[int, int, int, str, int] | None = None
+    best_preview: pd.DataFrame | None = None
     best_score_seen = -1
     with pd.ExcelFile(path) as workbook:
         for sheet_index, sheet_name in enumerate(workbook.sheet_names):
+            # Header selection only needs the configured top-row scan window.
+            # Reading every complete sheet here made large workbooks get parsed
+            # repeatedly before the selected sheet was parsed again below.
             raw = workbook.parse(
                 sheet_name=sheet_name,
                 header=None,
                 dtype=str,
+                nrows=scan_rows,
             )
             header_idx, score = _best_header_candidate(
                 raw, keyword_keys, scan_rows
@@ -425,18 +430,33 @@ def read_best_workbook_sheet(
             best_score_seen = max(best_score_seen, score)
             if header_idx is None or score < int(min_matches):
                 continue
-            candidate = (score, len(raw), -sheet_index, raw, sheet_name)
+            worksheet = workbook.book[sheet_name]
+            row_count = int(getattr(worksheet, "max_row", 0) or 0)
+            candidate = (score, row_count, -sheet_index, sheet_name, header_idx)
             if best is None or candidate[:3] > best[:3]:
                 best = candidate
+                best_preview = raw
+        if best is not None:
+            assert best_preview is not None
+            header_values = best_preview.iloc[best[4]].tolist()
+            usecols = [
+                column_idx
+                for column_idx, value in enumerate(header_values)
+                if _normalize_header_key(value) in keyword_keys
+            ]
+            raw = workbook.parse(
+                sheet_name=best[3],
+                header=None,
+                dtype=str,
+                usecols=usecols,
+            )
 
     if best is None:
         raise ValueError(
             f"Header row not detected in any worksheet (need >= {min_matches} "
             f"keyword matches; best score={best_score_seen})."
         )
-    score, _row_count, _sheet_order, raw, sheet_name = best
-    header_idx, _ = _best_header_candidate(raw, keyword_keys, scan_rows)
-    assert header_idx is not None
+    score, _row_count, _sheet_order, sheet_name, header_idx = best
     print(
         f"  Selected worksheet {sheet_name!r} "
         f"(header row {header_idx + 1}, score={score})"
