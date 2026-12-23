@@ -71,6 +71,7 @@ DATE_ALIASES = [
     "Date & Time",
     "Tag Read Date Time",
     "Settlement Date",
+    "Transaction Date"
 ]
 IMPACT_ALIASES = ["Impact", "Exception Value", "potential_exception_value"]
 

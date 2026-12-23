@@ -91,7 +91,7 @@ TOTAL_TRANSACTION_COLUMN = "total_transaction"
 # Standard stored form is always L01…L{MAX_SUPPORTED_LANES}.
 # Aliases such as L1 / L2 are accepted and normalized to L01 / L02.
 # Any other lane value must stop ETL (no heuristic fallback).
-MAX_SUPPORTED_LANES = 12
+MAX_SUPPORTED_LANES = 16
 
 
 def _lane_aliases(lane_number: int) -> list[str]:

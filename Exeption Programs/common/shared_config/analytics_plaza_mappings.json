@@ -40,7 +40,11 @@
       "L09": {"db_column": "l09", "aliases": ["L09", "L9", "LANE 9", "LANE 09", "LN009"]},
       "L10": {"db_column": "l10", "aliases": ["L10", "LANE 10", "LN010"]},
       "L11": {"db_column": "l11", "aliases": ["L11", "LANE 11"]},
-      "L12": {"db_column": "l12", "aliases": ["L12", "LANE 12"]}
+      "L12": {"db_column": "l12", "aliases": ["L12", "LANE 12"]},
+      "L13": {"db_column": "l13", "aliases": ["L13", "L013", "LANE 13", "LANE 013", "LN013"]},
+      "L14": {"db_column": "l14", "aliases": ["L14", "L014", "LANE 14", "LANE 014", "LN014"]},
+      "L15": {"db_column": "l15", "aliases": ["L15", "L015", "LANE 15", "LANE 015", "LN015"]},
+      "L16": {"db_column": "l16", "aliases": ["L16", "L016", "LANE 16", "LANE 016", "LN016"]}
     }
   }
 }

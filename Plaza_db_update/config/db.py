@@ -225,6 +225,29 @@ def ensure_gap_distribution_per_lane_table(conn, table_name: str) -> None:
         _create_table(conn, table_name, column_defs)
     else:
         print(f"Table '{table_name}' already exists.")
+    # Lane mappings can grow in the database (for example, a plaza with L13–L16).
+    # Add the corresponding wide gap columns to existing tables before ETL writes.
+    existing = fetch_existing_columns(conn, table_name)
+    with conn.cursor() as cursor:
+        for column_name in LANE_COLUMNS.values():
+            if column_name not in existing:
+                cursor.execute(
+                    sql.SQL("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} DOUBLE PRECISION").format(
+                        table=sql.Identifier(table_name),
+                        column=sql.Identifier(column_name),
+                    )
+                )
+        for column_name in LANE_LT2_COLUMNS.values():
+            if column_name not in existing:
+                cursor.execute(
+                    sql.SQL(
+                        "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} INTEGER NOT NULL DEFAULT 0"
+                    ).format(
+                        table=sql.Identifier(table_name),
+                        column=sql.Identifier(column_name),
+                    )
+                )
+    conn.commit()
     ensure_unique_constraint(
         conn,
         table_name,
