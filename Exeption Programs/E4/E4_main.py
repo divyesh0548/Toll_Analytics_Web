@@ -117,7 +117,15 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         config = json.load(fh)
     from common.mapping_store import overlay_shared_config
 
-    return overlay_shared_config(config, header_source="pass")
+    config = overlay_shared_config(config, header_source="pass")
+    # Kelapur's ETC export labels the car/jeep class as "NC" (non-commercial).
+    # Keep this plaza export alias available even when the shared map is loaded
+    # from the database and does not contain it yet.
+    class_map = config.setdefault("tc_class_index_map", {})
+    class_one = class_map.setdefault("1", [])
+    if "NC" not in class_one:
+        class_one.append("NC")
+    return config
 
 
 def list_pass_files(folder: Path, extensions: list[str]) -> list[Path]:
