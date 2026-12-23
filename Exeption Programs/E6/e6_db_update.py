@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -34,6 +35,20 @@ from psycopg2.extras import RealDictCursor
 # ISO year-first must win so 2026-08-01 is Aug, not dayfirst Jan.
 _ISO_DATETIME_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)?"
+)
+_DATE_FORMATS = (
+    "%d-%m-%Y %H:%M:%S",
+    "%d-%m-%Y %H:%M",
+    "%d-%m-%Y",
+    "%d/%m/%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%Y",
+    "%m/%d/%Y %H:%M:%S",
+    "%m/%d/%Y %H:%M",
+    "%m/%d/%Y",
+    "%d-%b-%Y %H:%M:%S",
+    "%d-%b-%Y %H:%M",
+    "%d-%b-%Y",
 )
 
 # ---------------------------------------------------------------------------
@@ -197,12 +212,30 @@ def parse_tag_read_datetime(value, *, day_first: bool = True) -> pd.Timestamp | 
     text = str(value).strip().lstrip("\t")
     if not text or text.casefold() in {"nan", "none", "nat", ""}:
         return None
+    # Avoid pandas' format-guessing regex on each distinct value. ETC files can
+    # contain hundreds of thousands of unique timestamps, and guessing each
+    # one independently is both slow and vulnerable to very long cell values.
+    if len(text) > 64:
+        return None
+    ts = None
     if _ISO_DATETIME_RE.match(text):
         ts = pd.to_datetime(text, dayfirst=False, errors="coerce")
     else:
-        ts = pd.to_datetime(text, dayfirst=day_first, errors="coerce")
-        if pd.isna(ts):
-            ts = pd.to_datetime(text, dayfirst=not day_first, errors="coerce")
+        formats = list(_DATE_FORMATS)
+        if not day_first:
+            formats = [
+                fmt.replace("%d", "__DAY__").replace("%m", "%d").replace("__DAY__", "%m")
+                for fmt in formats
+            ]
+        for date_format in formats:
+            try:
+                ts = pd.Timestamp(datetime.strptime(text, date_format))
+                break
+            except ValueError:
+                continue
+        if ts is None:
+            # Last resort only for short, uncommon textual formats.
+            ts = pd.to_datetime(text, dayfirst=day_first, errors="coerce")
     if pd.isna(ts):
         return None
     return pd.Timestamp(ts)

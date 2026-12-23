@@ -400,6 +400,7 @@ def read_best_workbook_sheet(
     keywords: list[str],
     scan_rows: int,
     min_matches: int,
+    required_columns: list[str] | None = None,
 ) -> tuple[pd.DataFrame, int, str]:
     """Select the workbook sheet whose top rows best match the VRN header."""
     keyword_keys = {
@@ -439,11 +440,22 @@ def read_best_workbook_sheet(
         if best is not None:
             assert best_preview is not None
             header_values = best_preview.iloc[best[4]].tolist()
+            wanted_keys = {
+                _normalize_header_key(value)
+                for value in (required_columns or keywords)
+                if str(value).strip()
+            }
             usecols = [
                 column_idx
                 for column_idx, value in enumerate(header_values)
-                if _normalize_header_key(value) in keyword_keys
+                if _normalize_header_key(value) in wanted_keys
             ]
+            if not usecols:
+                usecols = [
+                    column_idx
+                    for column_idx, value in enumerate(header_values)
+                    if _normalize_header_key(value) in keyword_keys
+                ]
             raw = workbook.parse(
                 sheet_name=best[3],
                 header=None,
@@ -618,6 +630,11 @@ def extract_merge_frame(
             keywords=keywords,
             scan_rows=scan_rows,
             min_matches=min_matches,
+            required_columns=[
+                str(alias)
+                for aliases in merge_columns.values()
+                for alias in (aliases if isinstance(aliases, list) else [aliases])
+            ],
         )
         print(f"  Workbook sheet selected: {sheet_name}")
     else:
