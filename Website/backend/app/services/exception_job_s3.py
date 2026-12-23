@@ -833,6 +833,7 @@ def download_to_path(s3_key: str, local_path: Path) -> Path:
     destination = local_path
     max_attempts = 5
     for attempt in range(1, max_attempts + 1):
+        error: Exception | None = None
         try:
             return _download_bytes_to_file(s3_key, destination)
         except PermissionError:
@@ -845,18 +846,23 @@ def download_to_path(s3_key: str, local_path: Path) -> Path:
             code = str((exc.response or {}).get("Error", {}).get("Code", ""))
             if code in {"404", "NoSuchKey", "NotFound"}:
                 raise FileNotFoundError(f"S3 object not found: {s3_key!r}") from exc
+            error = exc
             retryable = _is_retryable_download_error(exc)
         except Exception as exc:  # network stream errors can vary by urllib3 version
+            error = exc
             retryable = _is_retryable_download_error(exc)
 
+        # Exception targets are cleared when their except block exits. Keep a
+        # separate reference for retry logging and the final re-raise.
+        assert error is not None
         if not retryable or attempt == max_attempts:
             logger.error(
                 "S3 download failed for %s after %s attempt(s)",
                 s3_key,
                 attempt,
-                exc_info=(type(exc), exc, exc.__traceback__),
+                exc_info=(type(error), error, error.__traceback__),
             )
-            raise
+            raise error.with_traceback(error.__traceback__)
 
         # Remove a partial transfer before restarting from byte zero.
         try:
@@ -869,8 +875,8 @@ def download_to_path(s3_key: str, local_path: Path) -> Path:
             attempt,
             max_attempts,
             s3_key,
-            type(exc).__name__,
-            exc,
+            type(error).__name__,
+            error,
             delay,
         )
         time.sleep(delay)
