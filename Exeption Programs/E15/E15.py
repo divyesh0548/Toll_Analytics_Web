@@ -66,7 +66,7 @@ WEIGHT_RANGE_INDEXES = _VEHICLE_CLASS_MOD.WEIGHT_RANGE_INDEXES
 # --- Runtime inputs / flags (Website overrides via E15_* env) ---
 FROM_PLAZA_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\from plaza"
 TO_PLAZA_ENTITY_NAME = "faridpur"  # used for rate lookup + merged VRN filename
-RATES_FILE = "C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\Faridpur_April_rate.xlsx"
+RATES_FILE = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\Faridpur_April_rate.xlsx"
 OUTPUT_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\output"
 FALLBACK_FROM_PLAZA_FOLDER = BASE_DIR / "from_plaza_input"
 FALLBACK_OUTPUT_FOLDER = BASE_DIR / "output"
@@ -657,12 +657,15 @@ def load_to_plaza_vrn_from_folder(entity_name: str, config: dict) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     merged_name = f"{vrn_mod.safe_part(entity_name)}_local_merged_vrn.csv"
 
+    # The shared E4 VRN module has no entity-level date_order_for() helper.
+    # It infers date order from each input file inside merge_vrn_files(); an
+    # empty override lets that per-file inference run, with day-first fallback
+    # for ambiguous values.
     date_order = ""
-    try:
-        date_order = vrn_mod.date_order_for(entity_name, vrn_mod.load_config())
-        print(f"VRN date order for {entity_name}: {date_order}")
-    except RuntimeError as exc:
-        print(f"{exc} Date & Time values are kept as read.")
+    print(
+        "VRN date order will be detected from each input file "
+        "(ambiguous dates default to day-first)."
+    )
 
     print(f"Local VRN folder: {folder}")
     print(f"Found {len(paths)} VRN file(s)")
