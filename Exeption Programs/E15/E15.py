@@ -830,13 +830,43 @@ def process_and_merge(
         ),
     )
 
-    merged = from_df.merge(
-        to_subset,
-        on=["Veh Reg No.", "SIDE"],
-        how="left",
-        suffixes=("", "_TO"),
-    )
+    # A normal merge on vehicle + side creates every possible pair before
+    # checking the time window. Repeated vehicles can expand this into tens of
+    # millions of rows. Use a nearest-time as-of join instead, retaining one
+    # candidate per From-plaza row.
+    from_df = from_df.reset_index(drop=True)
+    from_df["_E15_FROM_ORDER"] = np.arange(len(from_df), dtype=np.int64)
+    to_subset = to_subset.reset_index(drop=True)
+    to_subset["_E15_TO_ORDER"] = np.arange(len(to_subset), dtype=np.int64)
 
+    def nearest_by_vehicle_side(left: pd.DataFrame, right: pd.DataFrame) -> pd.DataFrame:
+        left_sorted = left.sort_values(
+            ["DATE_TIME_FROM", "Veh Reg No.", "SIDE"], kind="mergesort"
+        )
+        right_sorted = right.sort_values(
+            ["DATE_TIME_TO", "Veh Reg No.", "SIDE", "_E15_TO_ORDER"],
+            kind="mergesort",
+        )
+        # For identical To-plaza timestamps, preserve the first source row as
+        # the candidate, matching the old input-order tie preference.
+        right_sorted = right_sorted.drop_duplicates(
+            subset=["Veh Reg No.", "SIDE", "DATE_TIME_TO"], keep="first"
+        )
+        joined = pd.merge_asof(
+            left_sorted,
+            right_sorted.drop(columns=["_E15_TO_ORDER"]),
+            left_on="DATE_TIME_FROM",
+            right_on="DATE_TIME_TO",
+            by=["Veh Reg No.", "SIDE"],
+            direction="nearest",
+            allow_exact_matches=True,
+        )
+        return joined.sort_values("_E15_FROM_ORDER", kind="mergesort").drop(
+            columns=["_E15_FROM_ORDER"], errors="ignore"
+        )
+
+    # Persist the nearest candidate before the existing MATCH / EXEMPT filters.
+    merged = nearest_by_vehicle_side(from_df, to_subset)
     merged["TIME_DIFF_HOURS"] = (
         (merged["DATE_TIME_FROM"] - merged["DATE_TIME_TO"]).abs()
         / pd.Timedelta(hours=1)
@@ -845,7 +875,6 @@ def process_and_merge(
         lambda x: "Yes" if (pd.notna(x) and x <= match_max_hours) else "No"
     )
 
-    # Persist Yes+No before MATCH / EXEMPT filters
     if pre_match_output_path:
         pre_path = Path(pre_match_output_path)
         pre_path.parent.mkdir(parents=True, exist_ok=True)
@@ -854,12 +883,28 @@ def process_and_merge(
             if "MATCH" in merged.columns
             else {}
         )
-        merged.to_excel(pre_path, index=False)
+        merged.to_csv(pre_path, index=False, encoding="utf-8-sig")
         print(
-            f"Saved pre-MATCH filter file ({len(merged)} rows, "
+            f"Saved pre-MATCH nearest-candidate CSV ({len(merged)} rows, "
             f"Yes={int(match_counts.get('YES', 0))}, "
             f"No={int(match_counts.get('NO', 0))}): {pre_path}"
         )
+
+    # The prior all-pairs join filtered EXEMPT payment rows and then retained
+    # the nearest remaining match. Excluding EXEMPT candidates before the
+    # nearest-time lookup gives that same final business result without
+    # materializing the candidate cross-product.
+    non_exempt_to = to_subset[
+        to_subset["PAYMENT METHOD"].astype(str).str.strip().str.upper() != "EXEMPT"
+    ].copy()
+    merged = nearest_by_vehicle_side(from_df, non_exempt_to)
+    merged["TIME_DIFF_HOURS"] = (
+        (merged["DATE_TIME_FROM"] - merged["DATE_TIME_TO"]).abs()
+        / pd.Timedelta(hours=1)
+    )
+    merged["MATCH"] = merged["TIME_DIFF_HOURS"].apply(
+        lambda x: "Yes" if (pd.notna(x) and x <= match_max_hours) else "No"
+    )
 
     if "MATCH" in merged.columns:
         match_clean = merged["MATCH"].astype(str).str.strip().str.upper()
@@ -1343,13 +1388,13 @@ def main() -> int:
                 month_label = f"{my[0]} {my[1]}"
                 ind_filename = f"{individual_prefix}_{my[0]}_{my[1]}.xlsx"
                 pre_match_filename = (
-                    f"{pre_match_prefix}_{my[0]}_{my[1]}.xlsx"
+                    f"{pre_match_prefix}_{my[0]}_{my[1]}.csv"
                 )
             else:
                 month_label = Path(name).stem
                 ind_filename = f"{individual_prefix}_{Path(name).stem}.xlsx"
                 pre_match_filename = (
-                    f"{pre_match_prefix}_{Path(name).stem}.xlsx"
+                    f"{pre_match_prefix}_{Path(name).stem}.csv"
                 )
 
             pre_match_path = os.path.join(output_dir, pre_match_filename)
