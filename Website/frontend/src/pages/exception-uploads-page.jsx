@@ -926,7 +926,7 @@ export function ExceptionUploadsPage() {
       )
       setActiveJob(data.job)
       setExemptFinalFileId(String(id))
-      setNotice('Full Exempt final attached as From-plaza. Upload To-plaza VRN, then Start.')
+      setNotice('Full Exempt final attached. Existing From-plaza files were kept.')
     } catch (err) {
       setError(err.message || 'Could not attach exempt final file')
     } finally {
@@ -1526,13 +1526,17 @@ export function ExceptionUploadsPage() {
                             </div>
                           ) : null}
 
-                          {canEdit && !hasExemptFinalReady ? (
+                          {canEdit ? (
                             <div className="grid gap-3 sm:grid-cols-2">
                               <div className="space-y-3 rounded-sm border border-border bg-secondary/20 p-3">
                                 <div>
-                                  <p className="text-body font-medium">A. From Full Exempt</p>
+                                  <p className="text-body font-medium">
+                                    {hasExemptFinalReady
+                                      ? 'A. Add another Full Exempt month'
+                                      : 'A. From Full Exempt'}
+                                  </p>
                                   <p className="text-small text-muted-foreground">
-                                    Most recent finals for this plaza. Choose one, then Attach.
+                                    Choose a final for this plaza, then Attach. Existing attachments are kept.
                                   </p>
                                 </div>
                                 {exemptFinalOptions.length === 0 ? (

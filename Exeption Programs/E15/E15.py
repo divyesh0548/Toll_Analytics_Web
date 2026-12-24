@@ -65,8 +65,8 @@ WEIGHT_RANGE_INDEXES = _VEHICLE_CLASS_MOD.WEIGHT_RANGE_INDEXES
 
 # --- Runtime inputs / flags (Website overrides via E15_* env) ---
 FROM_PLAZA_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\from plaza"
-TO_PLAZA_ENTITY_NAME = "mohtara"  # used for rate lookup + merged VRN filename
-RATES_FILE = ""
+TO_PLAZA_ENTITY_NAME = "faridpur"  # used for rate lookup + merged VRN filename
+RATES_FILE = "C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\Faridpur_April_rate.xlsx"
 OUTPUT_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\output"
 FALLBACK_FROM_PLAZA_FOLDER = BASE_DIR / "from_plaza_input"
 FALLBACK_OUTPUT_FOLDER = BASE_DIR / "output"
@@ -76,7 +76,7 @@ INDIVIDUAL_OUTPUT_PREFIX = "from_to"
 PRE_MATCH_OUTPUT_PREFIX = "from_to_pre_match"
 COMBINED_OUTPUT_FILENAME = "from_to_combined.xlsx"
 # plazas.plaza_identifier — required for metrics DB and S3 upload
-PLAZA_IDENTIFIER = "94ecdec1-550c-4b4c-a94d-1df3b5fb4ac6"
+PLAZA_IDENTIFIER = "71db8efb-ceca-4231-a35f-65a635de1126"
 EXCEPTION_TYPE_ID = 15
 # Date column on combined output used for S3 month/year label.
 DATE_TIME_COLUMN = "Date & Time"

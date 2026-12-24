@@ -984,30 +984,17 @@ def attach_exempt_final(job_uuid: str):
         if monthly is None:
             return jsonify({"error": "Exempt final file not found for this plaza."}), 404
 
-    # Keys that must never be deleted when replacing from_plaza attachments.
-    protected_keys = {
-        r.s3_key
-        for r in PlazaMonthlyExceptionInput.query.filter_by(
-            slot="full_exempt_final"
-        ).all()
-        if r.s3_key
-    }
-    protected_keys.update(
-        r.s3_key
-        for r in ExceptionJobFile.query.filter_by(slot="full_exempt_final").all()
-        if r.s3_key
-    )
-
-    existing = ExceptionJobFile.query.filter_by(
-        job_id=job.id, slot="from_plaza"
-    ).all()
-    for row in existing:
-        if row.s3_key and row.s3_key not in protected_keys:
-            try:
-                delete_object(row.s3_key)
-            except Exception:  # noqa: BLE001
-                pass
-        db.session.delete(row)
+    # E15 accepts multiple From-plaza workbooks. Keep earlier month
+    # attachments and make selecting the same system file idempotent.
+    existing_attachment = ExceptionJobFile.query.filter_by(
+        job_id=job.id,
+        slot="from_plaza",
+        s3_key=attach_key,
+    ).first()
+    if existing_attachment is not None:
+        return jsonify(
+            {"file": existing_attachment.to_dict(), "job": job.to_dict()}
+        ), 200
 
     from app.services.exception_pipeline_service import (
         build_full_exempt_final_display_name,
