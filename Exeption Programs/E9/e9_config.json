@@ -2,5 +2,5 @@
   "reader_read_time": "Reader Read Time",
   "settlement_type": "Settlement Type",
   "amount": "Amount",
-  "unsettled_value": "UNSETTLED"
+  "unsettled_value": "UNSETTLED, Failed, Black Listed"
 }

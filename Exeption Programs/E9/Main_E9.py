@@ -290,8 +290,29 @@ def read_etc_file(path: Path, config: dict) -> pd.DataFrame:
     )
 
 
-def is_unsettled(value, expected: str) -> bool:
-    return _header_key(value) == _header_key(expected)
+def unsettled_value_keys(expected) -> set[str]:
+    """Normalize one or more configured Settlement Type values.
+
+    A string may contain comma-separated alternatives, as in e9_config.json;
+    lists/tuples/sets are also accepted for future config editing.
+    """
+    if isinstance(expected, str):
+        values = expected.split(",")
+    elif isinstance(expected, (list, tuple, set)):
+        values = expected
+    else:
+        values = [expected]
+    return {
+        key
+        for value in values
+        if (key := _header_key(value))
+    }
+
+
+def is_unsettled(value, expected) -> bool:
+    """Return true when a Settlement Type matches any configured value."""
+    value_key = _header_key(value)
+    return bool(value_key) and value_key in unsettled_value_keys(expected)
 
 
 _MONTH_FIRST_FORMATS = (
@@ -669,7 +690,18 @@ def main() -> int:
     print(f"UPLOAD_OUTPUT_TO_S3 = {UPLOAD_OUTPUT_TO_S3}")
     print("=" * 60)
     config = load_config()
-    unsettled_value = column_name(config, "unsettled_value")
+    unsettled_value = config["unsettled_value"]
+    accepted_unsettled_values = unsettled_value_keys(unsettled_value)
+    if not accepted_unsettled_values:
+        raise RuntimeError("E09 unsettled_value must contain at least one value.")
+    print(
+        "Settlement Type values counted as unsettled: "
+        + ", ".join(str(value).strip() for value in (
+            unsettled_value.split(",")
+            if isinstance(unsettled_value, str)
+            else unsettled_value
+        ) if str(value).strip())
+    )
     frames = []
     for path in list_etc_files(Path(ETC_INPUT_FOLDER)):
         try:
@@ -683,7 +715,9 @@ def main() -> int:
     months_hint = months_from_reader_time(merged, config)
     type_name = column_name(config, "settlement_type")
     unsettled = merged.loc[
-        merged[type_name].map(lambda value: is_unsettled(value, unsettled_value))
+        merged[type_name].map(
+            lambda value: _header_key(value) in accepted_unsettled_values
+        )
     ].copy()
     print(f"UNSETTLED rows: {len(unsettled)} of {len(merged)}")
     if unsettled.empty and months_hint:
