@@ -70,6 +70,7 @@ MERGED_OUTPUT_FILE = BASE_DIR / "output" / "merged_pass_files.xlsx"
 # Optional override. Prefer resolving from PLAZA_IDENTIFIER via
 # common/plaza_entity_map.json (shared by all exception programs).
 ENTITY_NAME = ""
+RATES_FILE = ""
 # plazas.plaza_identifier — metrics/S3 + entity_name lookup. Website jobs pass this only.
 PLAZA_IDENTIFIER = "94ecdec1-550c-4b4c-a94d-1df3b5fb4ac6"
 EXCEPTION_TYPE_ID = 4
@@ -89,7 +90,7 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def _apply_runtime_env_overrides() -> None:
     """Apply E4_* env vars set by the Website worker (or CLI wrapper)."""
-    global PASS_INPUT_FOLDER, MERGED_OUTPUT_FILE, ENTITY_NAME, PLAZA_IDENTIFIER
+    global PASS_INPUT_FOLDER, MERGED_OUTPUT_FILE, ENTITY_NAME, PLAZA_IDENTIFIER, RATES_FILE
     global VRN_INPUT_FOLDER, ETC_INPUT_FOLDER
     global DB_DRY_RUN, Metrics_DB_Update, UPLOAD_OUTPUT_TO_S3
 
@@ -103,6 +104,8 @@ def _apply_runtime_env_overrides() -> None:
         MERGED_OUTPUT_FILE = Path(os.environ["E4_MERGED_OUTPUT_FILE"].strip())
     if os.environ.get("E4_ENTITY_NAME", "").strip():
         ENTITY_NAME = os.environ["E4_ENTITY_NAME"].strip()
+    if os.environ.get("E4_RATES_FILE", "").strip():
+        RATES_FILE = os.environ["E4_RATES_FILE"].strip()
     if os.environ.get("E4_PLAZA_IDENTIFIER", "").strip():
         PLAZA_IDENTIFIER = os.environ["E4_PLAZA_IDENTIFIER"].strip()
     DB_DRY_RUN = _env_flag("E4_DB_DRY_RUN", DB_DRY_RUN)
@@ -604,6 +607,8 @@ def resolve_entity_name() -> str:
     Order: ENTITY_NAME / E4_ENTITY_NAME → plaza_entity_map.json (via plaza) →
     legacy CLI entity → prompt. ETC and VRN are supplied as job inputs.
     """
+    if RATES_FILE:
+        return "uploaded rates workbook"
     name = str(ENTITY_NAME or "").strip()
     if name:
         return name
@@ -826,10 +831,10 @@ def parse_rate_cutover_date(config: dict) -> date:
 
 
 def select_plaza_rates_book(end_d: date, cutover: date) -> dict:
-    """End date on/before day before cutover → PLAZA_RATES; else Apr26 onwards."""
-    if end_d < cutover:
-        return PLAZA_RATES
-    return Plaza_Rates_Apr26_onwards
+    """Return the job's uploaded workbook rates; local maps are not a fallback."""
+    from common.uploaded_rates import load_uploaded_rate_book, require_uploaded_rates_file
+
+    return load_uploaded_rate_book(require_uploaded_rates_file(RATES_FILE, "E04"))
 
 
 def lookup_single_rate(
@@ -837,6 +842,11 @@ def lookup_single_rate(
     rates_book: dict,
     class_index: int,
 ) -> float:
+    if isinstance(rates_book.get("single"), dict):
+        single = rates_book["single"]
+        if class_index not in single:
+            raise RuntimeError(f"Uploaded rates workbook has no single rate for class index {class_index}")
+        return float(single[class_index])
     key = str(entity_name or "").strip()
     plaza = rates_book.get(key)
     if plaza is None:
@@ -1215,6 +1225,9 @@ def _write_empty_filter_metrics(
 
 def main() -> int:
     _apply_runtime_env_overrides()
+    from common.uploaded_rates import require_uploaded_rates_file
+
+    require_uploaded_rates_file(RATES_FILE, "E04")
     config = load_config()
     entity_name = resolve_entity_name()
     print(

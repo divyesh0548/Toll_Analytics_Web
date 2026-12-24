@@ -80,13 +80,13 @@ E04_PROGRAM = {
     "description": (
         "Upload Pass, ETC, and VRN files. Multiple files of each type are merged "
         "before processing. Updates E04 metrics and uploads merged output to S3. "
-        "The plaza's configured entity name is used for rate lookup."
+        "Upload a rates workbook using the same rate-sheet format as E05."
     ),
     "group_exception_codes": ["E04"],
     "group_exception_type_ids": [4],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "requires_entity_name": True,
+    "requires_entity_name": False,
     "updates_metrics": True,
     "input_slots": [
         {
@@ -109,6 +109,13 @@ E04_PROGRAM = {
             "required": True,
             "multiple": True,
             "accept": ".xlsx,.xls,.xlsm,.csv",
+        },
+        {
+            "key": "rates",
+            "label": "Rates workbook",
+            "required": True,
+            "multiple": False,
+            "accept": ".xlsx,.xls,.xlsm",
         },
     ],
 }
@@ -197,13 +204,13 @@ E06_PROGRAM = {
         "If omitted, Start asks: live Parivahan scrape, or download vehicles to "
         "scrape offline (job stops so you can attach permits later). "
         "Updates E06 metrics and uploads enriched output to S3. "
-        "Plaza only — exception entity name is stored on the plaza record."
+        "Upload a rates workbook using the same rate-sheet format as E05."
     ),
     "group_exception_codes": ["E06"],
     "group_exception_type_ids": [6],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "requires_entity_name": True,
+    "requires_entity_name": False,
     "updates_metrics": True,
     "may_live_scrape": True,
     "scrape_slot": "permit",
@@ -228,6 +235,13 @@ E06_PROGRAM = {
             "required": False,
             "multiple": True,
             "accept": ".xlsx,.xls,.xlsm,.csv",
+        },
+        {
+            "key": "rates",
+            "label": "Rates workbook",
+            "required": True,
+            "multiple": False,
+            "accept": ".xlsx,.xls,.xlsm",
         },
     ],
 }
@@ -288,14 +302,13 @@ E11_PROGRAM = {
     "description": (
         "Upload VRN files. Builds monthly AVC pivot by vehicle, stores the "
         "right-class percentage for E11 metrics, and uploads the AVC accuracy "
-        "workbook to S3. Plaza only — exception entity name is stored on the "
-        "plaza record."
+        "workbook to S3. Output uses the selected plaza name."
     ),
     "group_exception_codes": ["E11"],
     "group_exception_type_ids": [11],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "requires_entity_name": True,
+    "requires_entity_name": False,
     "updates_metrics": True,
     "input_slots": [
         {
@@ -315,13 +328,13 @@ E10_PROGRAM = {
         "Upload VRN and ETC for the same period. Attaches checkpost weight, "
         "computes overweight segments E10-A/B/C, updates metrics for E10 and "
         "segments, and uploads three segment CSVs to S3 (not one combined file). "
-        "Plaza only — exception entity name is stored on the plaza record."
+        "Upload a rates workbook using the same rate-sheet format as E05."
     ),
     "group_exception_codes": ["E10", "E10-A", "E10-B", "E10-C"],
     "group_exception_type_ids": [10],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "requires_entity_name": True,
+    "requires_entity_name": False,
     "updates_metrics": True,
     "input_slots": [
         {
@@ -338,6 +351,13 @@ E10_PROGRAM = {
             "multiple": True,
             "accept": ".xlsx,.xls,.xlsm,.csv",
         },
+        {
+            "key": "rates",
+            "label": "Rates workbook",
+            "required": True,
+            "multiple": False,
+            "accept": ".xlsx,.xls,.xlsm",
+        },
     ],
 }
 
@@ -348,14 +368,14 @@ E15_PROGRAM = {
         "Upload From-plaza exempt files and To-plaza VRN. Merges on vehicle + "
         "side, keeps MATCH=Yes and non-EXEMPT payment, applies To-plaza rates, "
         "updates E15 metrics, and uploads from_to_combined.xlsx to S3 "
-        "(month from Date & Time). Plaza only — exception entity name is stored on the plaza record. "
+        "(month from Date & Time). Upload a rates workbook using the same rate-sheet format as E05. "
         "From-plaza can reuse a Full Exempt *_final.xlsx already generated for this plaza."
     ),
     "group_exception_codes": ["E15"],
     "group_exception_type_ids": [15],
     "enabled": True,
     "requires_pipeline_plaza_key": False,
-    "requires_entity_name": True,
+    "requires_entity_name": False,
     "updates_metrics": True,
     # Reuse Full Exempt finals registered as plaza_monthly_exception_inputs
     # (slot=full_exempt_final) after Exempt Query — Full Process succeeds.
@@ -375,6 +395,13 @@ E15_PROGRAM = {
             "required": True,
             "multiple": True,
             "accept": ".xlsx,.xls,.xlsm,.csv",
+        },
+        {
+            "key": "rates",
+            "label": "Rates workbook",
+            "required": True,
+            "multiple": False,
+            "accept": ".xlsx,.xls,.xlsm",
         },
     ],
 }

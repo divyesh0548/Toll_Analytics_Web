@@ -65,6 +65,7 @@ from common.plaza_rates_loader import PLAZA_RATES, Plaza_Rates_Apr26_onwards  # 
 
 # --- Runtime inputs / flags (Website overrides via E6_* env) ---
 ENTITY_NAME = "mokha"
+RATES_FILE = ""
 # Local ETC Excel/CSV folder for the period. Required — ETC is not downloaded.
 ETC_INPUT_FOLDER = r"C:/Divyesh/Toll Analytics Dashboard/Exeption Programs/E6/etc_input"
 # Local VRN Excel/CSV folder for the same period. Required — VRN is not downloaded.
@@ -97,7 +98,7 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def apply_website_env_overrides() -> None:
     """Apply E6_* env from Website job runner."""
-    global ENTITY_NAME, ETC_INPUT_FOLDER, VRN_INPUT_FOLDER, PERMIT_FOLDER
+    global ENTITY_NAME, RATES_FILE, ETC_INPUT_FOLDER, VRN_INPUT_FOLDER, PERMIT_FOLDER
     global OUTPUT_DIR, ETC_OUTPUT_FILE
     global PLAZA_IDENTIFIER, UPDATE_DB, DB_DRY_RUN, UPLOAD_OUTPUT_TO_S3
 
@@ -114,6 +115,8 @@ def apply_website_env_overrides() -> None:
         PLAZA_IDENTIFIER = os.environ["E6_PLAZA_IDENTIFIER"].strip()
     if os.environ.get("E6_ENTITY_NAME", "").strip():
         ENTITY_NAME = os.environ["E6_ENTITY_NAME"].strip()
+    if os.environ.get("E6_RATES_FILE", "").strip():
+        RATES_FILE = os.environ["E6_RATES_FILE"].strip()
     elif PLAZA_IDENTIFIER and not str(ENTITY_NAME or "").strip():
         mapped = entity_name_from_plaza(PLAZA_IDENTIFIER)
         if mapped:
@@ -283,6 +286,8 @@ def resolve_column(df: pd.DataFrame, preferred: str, aliases: list[str]) -> str 
 
 
 def resolve_entity_name() -> str:
+    if RATES_FILE:
+        return "uploaded rates workbook"
     if len(sys.argv) >= 2 and str(sys.argv[1]).strip():
         return str(sys.argv[1]).strip()
     name = str(ENTITY_NAME or "").strip()
@@ -764,9 +769,10 @@ def parse_rate_cutover_date(config: dict) -> date:
 
 
 def select_plaza_rates_book(read_d: date, cutover: date) -> dict:
-    if read_d < cutover:
-        return PLAZA_RATES
-    return Plaza_Rates_Apr26_onwards
+    """Return the job's uploaded workbook rates; local maps are not a fallback."""
+    from common.uploaded_rates import load_uploaded_rate_book, require_uploaded_rates_file
+
+    return load_uploaded_rate_book(require_uploaded_rates_file(RATES_FILE, "E06"))
 
 
 def lookup_journey_rate(
@@ -775,6 +781,11 @@ def lookup_journey_rate(
     journey_key: str,
     class_index: int,
 ) -> float:
+    if isinstance(rates_book.get(journey_key), dict):
+        rates = rates_book[journey_key]
+        if class_index not in rates:
+            raise RuntimeError(f"Uploaded rates workbook has no {journey_key!r} rate for class index {class_index}")
+        return float(rates[class_index])
     key = str(entity_name or "").strip()
     plaza = rates_book.get(key) or rates_book.get(key.lower())
     if plaza is None:
@@ -1624,6 +1635,9 @@ def month_periods_from_read_datetime(
 
 def main() -> int:
     apply_website_env_overrides()
+    from common.uploaded_rates import require_uploaded_rates_file
+
+    require_uploaded_rates_file(RATES_FILE, "E06")
     print("=" * 60)
     print("E6 — local ETC + permit + VRN + single rates/Loss")
     print(f"ETC_INPUT_FOLDER = {ETC_INPUT_FOLDER!r}")

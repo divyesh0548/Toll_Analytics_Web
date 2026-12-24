@@ -2596,10 +2596,6 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     if plaza is None:
         raise RuntimeError(f"Plaza not found: {job.plaza_identifier}")
 
-    # E4 still needs the plaza entity name for its rates lookup; transaction
-    # files are supplied by the user and are no longer fetched from submissions.
-    entity_name = require_entity_name(job.plaza_identifier)
-
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"e4_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
@@ -2619,10 +2615,12 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     pass_dir = process_dir / "pass"
     etc_dir = process_dir / "etc"
     vrn_dir = process_dir / "vrn"
+    rates_dir = process_dir / "rates"
     output_dir = process_dir / "output"
     pass_dir.mkdir(parents=True, exist_ok=True)
     etc_dir.mkdir(parents=True, exist_ok=True)
     vrn_dir.mkdir(parents=True, exist_ok=True)
+    rates_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     input_dirs = {"pass": pass_dir, "etc": etc_dir, "vrn": vrn_dir}
@@ -2645,6 +2643,10 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             used_names.add(base_name.lower())
             download_to_path(row.s3_key, destination_dir / base_name)
 
+    rates_paths = _download_slot_files(job, "rates", rates_dir)
+    if len(rates_paths) != 1:
+        raise RuntimeError("E04 requires exactly one uploaded rates workbook.")
+
     job.progress_message = "Running E4 pipeline (pass → ETC/VRN → rates → metrics)…"
     db.session.commit()
 
@@ -2654,7 +2656,8 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
     output_file = output_dir / "merged_pass_files.xlsx"
     env = _build_e4_subprocess_env()
-    env["E4_ENTITY_NAME"] = entity_name
+    env["E4_ENTITY_NAME"] = str(plaza.plaza_name or "").strip().lower()
+    env["E4_RATES_FILE"] = str(rates_paths[0])
     env["E4_VRN_INPUT_FOLDER"] = str(vrn_dir)
     env["E4_ETC_INPUT_FOLDER"] = str(etc_dir)
     child = _popen_job(
@@ -2667,6 +2670,8 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             job.plaza_identifier,
             "--output-file",
             str(output_file),
+            "--rates-file",
+            str(rates_paths[0]),
             "--update-metrics",
             _publish_arg(),
             "--upload-output",
@@ -3131,11 +3136,10 @@ def _run_merge_all_columns_job(
 
 def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     scrape_mode = _pop_scrape_mode(job)
-    entity_name = require_entity_name(job.plaza_identifier)
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"e6_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
-    job.progress_message = f"Downloading E06 inputs (entity={entity_name})…"
+    job.progress_message = "Downloading E06 inputs…"
     db.session.commit()
 
     e6_root = e6_program_root()
@@ -3166,6 +3170,11 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     if not vrn_paths:
         raise RuntimeError("No VRN files on this E06 job.")
     permit_paths = _download_slot_files(job, "permit", permit_dir)
+    rates_dir = process_dir / "rates"
+    rates_dir.mkdir(parents=True, exist_ok=True)
+    rates_paths = _download_slot_files(job, "rates", rates_dir)
+    if len(rates_paths) != 1:
+        raise RuntimeError("E06 requires exactly one uploaded rates workbook.")
     cached_permit_files = _download_recent_permit_scrape_cache(permit_cache_dir)
     if cached_permit_files:
         logger.info(
@@ -3212,8 +3221,8 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         str(vrn_dir),
         "--plaza-identifier",
         job.plaza_identifier,
-        "--entity-name",
-        entity_name,
+        "--rates-file",
+        str(rates_paths[0]),
         "--output-file",
         str(output_file),
         "--permit-cache-dir",
@@ -3442,11 +3451,10 @@ def _run_e9_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
 
 def _run_e10_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
-    entity_name = require_entity_name(job.plaza_identifier)
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"e10_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
-    job.progress_message = f"Downloading E10 inputs (entity={entity_name})…"
+    job.progress_message = "Downloading E10 inputs…"
     db.session.commit()
 
     e10_root = e10_program_root()
@@ -3472,6 +3480,11 @@ def _run_e10_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     etc_paths = _download_slot_files(job, "etc", etc_dir)
     if not etc_paths:
         raise RuntimeError("No ETC files on this E10 job.")
+    rates_dir = process_dir / "rates"
+    rates_dir.mkdir(parents=True, exist_ok=True)
+    rates_paths = _download_slot_files(job, "rates", rates_dir)
+    if len(rates_paths) != 1:
+        raise RuntimeError("E10 requires exactly one uploaded rates workbook.")
 
     job.progress_message = (
         "Running E10 (VRN+weight+ETC → E10-A/B/C metrics + segment S3)…"
@@ -3495,8 +3508,8 @@ def _run_e10_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             str(etc_dir),
             "--plaza-identifier",
             job.plaza_identifier,
-            "--entity-name",
-            entity_name,
+            "--rates-file",
+            str(rates_paths[0]),
             "--output-file",
             str(output_file),
             "--update-metrics",
@@ -3528,11 +3541,14 @@ def _run_e10_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
 
 def _run_e11_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
-    entity_name = require_entity_name(job.plaza_identifier)
+    plaza = Plaza.query.filter_by(plaza_identifier=job.plaza_identifier).first()
+    if plaza is None or not str(plaza.plaza_name or "").strip():
+        raise RuntimeError(f"Plaza name not found for {job.plaza_identifier}")
+    entity_name = str(plaza.plaza_name).strip().lower()
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"e11_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
-    job.progress_message = f"Downloading E11 VRN files (entity={entity_name})…"
+    job.progress_message = f"Downloading E11 VRN files for {entity_name}…"
     db.session.commit()
 
     e11_root = e11_program_root()
@@ -3645,11 +3661,10 @@ def _run_e11_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
 
 def _run_e15_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
-    entity_name = require_entity_name(job.plaza_identifier)
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"e15_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
-    job.progress_message = f"Downloading E15 inputs (entity={entity_name})…"
+    job.progress_message = "Downloading E15 inputs…"
     db.session.commit()
 
     e15_root = e15_program_root()
@@ -3675,6 +3690,11 @@ def _run_e15_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     vrn_paths = _download_slot_files(job, "vrn", vrn_dir)
     if not vrn_paths:
         raise RuntimeError("No To-plaza VRN files on this E15 job.")
+    rates_dir = process_dir / "rates"
+    rates_dir.mkdir(parents=True, exist_ok=True)
+    rates_paths = _download_slot_files(job, "rates", rates_dir)
+    if len(rates_paths) != 1:
+        raise RuntimeError("E15 requires exactly one uploaded rates workbook.")
 
     job.progress_message = (
         "Running E15 (From-To merge → rates → metrics → S3)…"
@@ -3697,8 +3717,8 @@ def _run_e15_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         str(vrn_dir),
         "--plaza-identifier",
         job.plaza_identifier,
-        "--entity-name",
-        entity_name,
+        "--rates-file",
+        str(rates_paths[0]),
         "--output-file",
         str(output_file),
         "--update-metrics",

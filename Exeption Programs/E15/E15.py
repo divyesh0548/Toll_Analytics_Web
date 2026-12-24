@@ -66,6 +66,7 @@ WEIGHT_RANGE_INDEXES = _VEHICLE_CLASS_MOD.WEIGHT_RANGE_INDEXES
 # --- Runtime inputs / flags (Website overrides via E15_* env) ---
 FROM_PLAZA_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\from plaza"
 TO_PLAZA_ENTITY_NAME = "mohtara"  # used for rate lookup + merged VRN filename
+RATES_FILE = ""
 OUTPUT_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E15\output"
 FALLBACK_FROM_PLAZA_FOLDER = BASE_DIR / "from_plaza_input"
 FALLBACK_OUTPUT_FOLDER = BASE_DIR / "output"
@@ -106,7 +107,7 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def apply_website_env_overrides() -> None:
     """Apply E15_* env from Website job runner."""
-    global FROM_PLAZA_FOLDER, VRN_INPUT_FOLDER, TO_PLAZA_ENTITY_NAME
+    global FROM_PLAZA_FOLDER, VRN_INPUT_FOLDER, TO_PLAZA_ENTITY_NAME, RATES_FILE
     global OUTPUT_FOLDER, PLAZA_IDENTIFIER, COMBINED_OUTPUT_FILENAME
     global UPDATE_DB, DB_DRY_RUN, UPLOAD_OUTPUT_TO_S3
     global PERIOD_YEAR, PERIOD_MONTH
@@ -117,6 +118,8 @@ def apply_website_env_overrides() -> None:
         VRN_INPUT_FOLDER = os.environ["E15_VRN_INPUT_FOLDER"].strip()
     if os.environ.get("E15_ENTITY_NAME", "").strip():
         TO_PLAZA_ENTITY_NAME = os.environ["E15_ENTITY_NAME"].strip()
+    if os.environ.get("E15_RATES_FILE", "").strip():
+        RATES_FILE = os.environ["E15_RATES_FILE"].strip()
     if os.environ.get("E15_OUTPUT_FOLDER", "").strip():
         OUTPUT_FOLDER = os.environ["E15_OUTPUT_FOLDER"].strip()
     if os.environ.get("E15_OUTPUT_FILE", "").strip():
@@ -166,6 +169,8 @@ def _norm_header_token(value) -> str:
 
 
 def resolve_entity_name() -> str:
+    if RATES_FILE:
+        return "uploaded rates workbook"
     if len(sys.argv) >= 2 and str(sys.argv[1]).strip():
         return str(sys.argv[1]).strip()
     name = str(TO_PLAZA_ENTITY_NAME or "").strip()
@@ -970,13 +975,10 @@ def parse_rate_cutover_date(config: dict) -> date:
 
 
 def select_plaza_rates_book(read_d: date, cutover: date) -> dict:
-    """
-    On/before day before cutover → PLAZA_RATES.
-    On/after cutover (default 2026-05-01 = after April 2026) → Plaza_Rates_Apr26_onwards.
-    """
-    if read_d < cutover:
-        return PLAZA_RATES
-    return Plaza_Rates_Apr26_onwards
+    """Return the job's uploaded workbook rates; local maps are not a fallback."""
+    from common.uploaded_rates import load_uploaded_rate_book, require_uploaded_rates_file
+
+    return load_uploaded_rate_book(require_uploaded_rates_file(RATES_FILE, "E15"))
 
 
 def resolve_rate_date_series(df: pd.DataFrame, config: dict) -> tuple[pd.Series, str]:
@@ -1050,6 +1052,11 @@ def lookup_journey_rate(
     journey_key: str,
     class_index: int,
 ) -> float:
+    if isinstance(rates_book.get(journey_key), dict):
+        rates = rates_book[journey_key]
+        if class_index not in rates:
+            raise RuntimeError(f"Uploaded rates workbook has no {journey_key!r} rate for class index {class_index}")
+        return float(rates[class_index])
     key = str(entity_name or "").strip()
     plaza = rates_book.get(key) or rates_book.get(key.lower())
     if plaza is None:
@@ -1261,6 +1268,9 @@ def apply_applicable_rates(
 
 def main() -> int:
     apply_website_env_overrides()
+    from common.uploaded_rates import require_uploaded_rates_file
+
+    require_uploaded_rates_file(RATES_FILE, "E15")
     print("=" * 60)
     print("E15 — From-plaza exempt + local To-plaza VRN merge")
     print(f"UPDATE_DB = {UPDATE_DB}")

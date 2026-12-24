@@ -23,6 +23,7 @@ def main() -> int:
     parser.add_argument("--vrn-folder", required=True)
     parser.add_argument("--etc-folder", required=True)
     parser.add_argument("--plaza-identifier", required=True)
+    parser.add_argument("--rates-file", required=True)
     parser.add_argument("--entity-name", default="")
     parser.add_argument("--output-file", default="")
     parser.add_argument("--update-metrics", default="1")
@@ -44,6 +45,10 @@ def main() -> int:
     if not plaza_identifier:
         print("ERROR: plaza_identifier is required")
         return 1
+    rates_file = Path(args.rates_file).expanduser().resolve()
+    if not rates_file.is_file():
+        print(f"ERROR: rates workbook not found: {rates_file}")
+        return 1
 
     e10_dir = Path(__file__).resolve().parent
     if str(e10_dir) not in sys.path:
@@ -53,9 +58,7 @@ def main() -> int:
 
     entity_name = str(args.entity_name or "").strip()
     if not entity_name:
-        from common.plaza_entity_map import require_entity_name
-
-        entity_name = require_entity_name(plaza_identifier)
+        entity_name = "uploaded rates workbook"
 
     output_file = str(args.output_file or "").strip()
     if not output_file:
@@ -69,6 +72,7 @@ def main() -> int:
     os.environ["E10_OUTPUT_FILE"] = output_file
     os.environ["E10_PLAZA_IDENTIFIER"] = plaza_identifier
     os.environ["E10_ENTITY_NAME"] = entity_name
+    os.environ["E10_RATES_FILE"] = str(rates_file)
     os.environ["E10_METRICS_DB_UPDATE"] = (
         "1"
         if str(args.update_metrics).strip().lower() in {"1", "true", "yes", "on"}

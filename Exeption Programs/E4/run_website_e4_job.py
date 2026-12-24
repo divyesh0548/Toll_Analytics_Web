@@ -23,6 +23,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run E4 for a Website job")
     parser.add_argument("--pass-folder", required=True)
     parser.add_argument("--plaza-identifier", required=True)
+    parser.add_argument("--rates-file", required=True)
     parser.add_argument(
         "--output-file",
         default="",
@@ -42,6 +43,10 @@ def main() -> int:
     if not plaza_identifier:
         print("ERROR: plaza_identifier is required")
         return 1
+    rates_file = Path(args.rates_file).expanduser().resolve()
+    if not rates_file.is_file():
+        print(f"ERROR: rates workbook not found: {rates_file}")
+        return 1
 
     output_file = str(args.output_file or "").strip()
     if not output_file:
@@ -53,6 +58,7 @@ def main() -> int:
     os.environ["E4_PASS_INPUT_FOLDER"] = str(pass_folder)
     os.environ["E4_MERGED_OUTPUT_FILE"] = output_file
     os.environ["E4_PLAZA_IDENTIFIER"] = plaza_identifier
+    os.environ["E4_RATES_FILE"] = str(rates_file)
     os.environ["E4_METRICS_DB_UPDATE"] = (
         "1"
         if str(args.update_metrics).strip().lower() in {"1", "true", "yes", "on"}

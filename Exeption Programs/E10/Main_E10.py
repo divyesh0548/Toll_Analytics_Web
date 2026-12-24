@@ -74,6 +74,7 @@ WEIGHT_RANGE_INDEXES = _VEHICLE_CLASS_MOD.WEIGHT_RANGE_INDEXES
 
 # --- Runtime inputs / flags (Website overrides via E10_* env) ---
 ENTITY_NAME = "bassi"
+RATES_FILE = ""
 # Plaza UUID in the analytics DB. Required for metrics DB and S3 upload.
 PLAZA_IDENTIFIER = "94ecdec1-550c-4b4c-a94d-1df3b5fb4ac6"
 # Date column on the merged output used for S3 month/year label.
@@ -106,7 +107,7 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def apply_website_env_overrides() -> None:
     """Apply E10_* env from Website job runner."""
-    global ENTITY_NAME, PLAZA_IDENTIFIER, VRN_INPUT_FOLDER, ETC_INPUT_FOLDER
+    global ENTITY_NAME, RATES_FILE, PLAZA_IDENTIFIER, VRN_INPUT_FOLDER, ETC_INPUT_FOLDER
     global OUTPUT_DIR, VRN_OUTPUT_FILE, ETC_OUTPUT_FILE, MERGED_VRN_ETC_OUTPUT_FILE
     global Metrics_DB_Update, DB_DRY_RUN, UPLOAD_OUTPUT_TO_S3
 
@@ -123,6 +124,8 @@ def apply_website_env_overrides() -> None:
         PLAZA_IDENTIFIER = os.environ["E10_PLAZA_IDENTIFIER"].strip()
     if os.environ.get("E10_ENTITY_NAME", "").strip():
         ENTITY_NAME = os.environ["E10_ENTITY_NAME"].strip()
+    if os.environ.get("E10_RATES_FILE", "").strip():
+        RATES_FILE = os.environ["E10_RATES_FILE"].strip()
     if "E10_METRICS_DB_UPDATE" in os.environ:
         Metrics_DB_Update = _env_flag("E10_METRICS_DB_UPDATE", Metrics_DB_Update)
     if "E10_UPLOAD_OUTPUT_TO_S3" in os.environ:
@@ -263,6 +266,8 @@ def resolve_column(headers: list[str], aliases: list[str]) -> str | None:
 
 
 def resolve_entity_name() -> str:
+    if RATES_FILE:
+        return "uploaded rates workbook"
     entity = ENTITY_NAME
     if len(sys.argv) >= 2 and str(sys.argv[1]).strip():
         entity = str(sys.argv[1]).strip()
@@ -1397,9 +1402,10 @@ def parse_rate_cutover_date(config: dict) -> date:
 
 
 def select_plaza_rates_book(read_d: date, cutover: date) -> dict:
-    if read_d < cutover:
-        return PLAZA_RATES
-    return Plaza_Rates_Apr26_onwards
+    """Return the job's uploaded workbook rates; local maps are not a fallback."""
+    from common.uploaded_rates import load_uploaded_rate_book, require_uploaded_rates_file
+
+    return load_uploaded_rate_book(require_uploaded_rates_file(RATES_FILE, "E10"))
 
 
 def lookup_single_rate(
@@ -1407,6 +1413,11 @@ def lookup_single_rate(
     rates_book: dict,
     class_index: int,
 ) -> float:
+    if isinstance(rates_book.get("single"), dict):
+        single = rates_book["single"]
+        if class_index not in single:
+            raise RuntimeError(f"Uploaded rates workbook has no single rate for class index {class_index}")
+        return float(single[class_index])
     key = str(entity_name or "").strip()
     plaza = rates_book.get(key) or rates_book.get(key.lower())
     if plaza is None:
@@ -1792,6 +1803,9 @@ def month_periods_from_read_datetime(
 
 def main() -> int:
     apply_website_env_overrides()
+    from common.uploaded_rates import require_uploaded_rates_file
+
+    require_uploaded_rates_file(RATES_FILE, "E10")
     print("=" * 60)
     print("E10 — Local VRN + Weight + ETC + Overweight + Applicable Rate")
     print(f"Metrics_DB_Update = {Metrics_DB_Update}")
