@@ -510,6 +510,7 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
 def month_periods_from_dataframe(
     frame: pd.DataFrame,
     date_aliases: list[str],
+    source_column: str | None = None,
 ) -> list[tuple[int, int]]:
     """Return the input data's unique (year, month) values from its read date."""
     date_col = resolve_column(frame, "", date_aliases)
@@ -525,48 +526,71 @@ def month_periods_from_dataframe(
     programs = Path(__file__).resolve().parents[1]
     if str(programs) not in sys.path:
         sys.path.insert(0, str(programs))
-    from common.date_order import series_dayfirst
+    from common.date_order import series_dayfirst, value_dayfirst
 
-    values = frame[date_col].tolist()
-    day_first = series_dayfirst(values, default=True)
-    # Parsing one scalar at a time is particularly slow for merged ETC files
-    # with hundreds of thousands of rows. Parse each distinct value in a batch,
-    # then map the parsed timestamps back to their rows.
-    raw_dates = pd.Series(values, dtype=object)
-    unique_dates = raw_dates.drop_duplicates()
-    try:
-        parsed_unique = pd.to_datetime(
-            unique_dates,
-            format="mixed",
-            dayfirst=day_first,
-            errors="coerce",
+    source_groups = (
+        frame.groupby(source_column, dropna=False, sort=False)
+        if source_column and source_column in frame.columns
+        else [("merged ETC input", frame)]
+    )
+    periods: set[tuple[int, int]] = set()
+    skipped = 0
+    for source_name, source_frame in source_groups:
+        source_periods: set[tuple[int, int]] = set()
+        values = source_frame[date_col].tolist()
+        day_first = series_dayfirst(values, default=True)
+        # Infer ambiguous numeric dates within each original file. An
+        # impossible month (13–31) overrides that convention row by row.
+        raw_dates = pd.Series(values, dtype=object)
+        unique_dates = raw_dates.drop_duplicates()
+        parsed_unique = pd.Series(
+            pd.NaT, index=unique_dates.index, dtype="datetime64[ns]"
         )
-        needs_fallback = parsed_unique.isna()
-        if needs_fallback.any():
-            parsed_unique.loc[needs_fallback] = unique_dates.loc[
-                needs_fallback
-            ].map(
-                lambda value: parse_tag_read_datetime(
-                    value, day_first=day_first
+        date_orders = unique_dates.map(
+            lambda value: value_dayfirst(value, default=day_first)
+        )
+        for order in (True, False):
+            order_mask = date_orders.eq(order)
+            if not order_mask.any():
+                continue
+            selected = unique_dates.loc[order_mask]
+            try:
+                parsed = pd.to_datetime(
+                    selected,
+                    format="mixed",
+                    dayfirst=order,
+                    errors="coerce",
+                )
+            except TypeError:
+                # pandas before 2.0 does not support format="mixed".
+                parsed = selected.map(
+                    lambda value: parse_tag_read_datetime(value, day_first=order)
+                )
+            needs_fallback = parsed.isna()
+            if needs_fallback.any():
+                parsed.loc[needs_fallback] = selected.loc[needs_fallback].map(
+                    lambda value: parse_tag_read_datetime(value, day_first=order)
+                )
+            parsed_unique.loc[order_mask] = parsed
+        parsed_by_value = dict(zip(unique_dates.tolist(), parsed_unique.tolist()))
+        parsed = pd.to_datetime(raw_dates.map(parsed_by_value), errors="coerce")
+        valid = parsed.notna()
+        source_periods.update(
+            zip(
+                parsed.loc[valid].dt.year.astype(int),
+                parsed.loc[valid].dt.month.astype(int),
+            )
+        )
+        periods.update(source_periods)
+        skipped += int((~valid).sum())
+        if source_column and source_column in frame.columns:
+            print(
+                f"ETC input months from {source_name!r}: "
+                + ", ".join(
+                    f"{year}-{month:02d}"
+                    for year, month in sorted(source_periods)
                 )
             )
-    except TypeError:
-        # pandas before 2.0 does not support format="mixed".
-        parsed_unique = unique_dates.map(
-            lambda value: parse_tag_read_datetime(value, day_first=day_first)
-        )
-    parsed_by_value = dict(zip(unique_dates.tolist(), parsed_unique.tolist()))
-    # Mapping a mixture of Python datetime values and NaT can leave pandas with
-    # object dtype, which has no .dt accessor. Normalize explicitly before use.
-    parsed = pd.to_datetime(raw_dates.map(parsed_by_value), errors="coerce")
-    valid = parsed.notna()
-    periods = set(
-        zip(
-            parsed.loc[valid].dt.year.astype(int),
-            parsed.loc[valid].dt.month.astype(int),
-        )
-    )
-    skipped = int((~valid).sum())
     print(
         f"Input months from {date_col!r}: {len(periods)} unique "
         f"(skipped unreadable: {skipped})"
@@ -593,7 +617,12 @@ def load_etc_from_folder(
     print(f"Found {len(paths)} ETC file(s)")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     merged_name = f"{etc_mod.safe_part(entity_name)}_local_merged_etc.csv"
-    merged_path = etc_mod.merge_etc_files(paths, etc_cfg, OUTPUT_DIR / merged_name)
+    merged_path = etc_mod.merge_etc_files(
+        paths,
+        etc_cfg,
+        OUTPUT_DIR / merged_name,
+        source_column="__month_source_file",
+    )
     df = pd.read_csv(merged_path, dtype=str, keep_default_na=False)
     print(f"ETC merge columns: {list((etc_cfg.get('merge_columns') or {}).keys())}")
     print(f"Merged ETC rows: {len(df)} | columns: {list(df.columns)}")
@@ -608,7 +637,12 @@ def load_etc_from_folder(
         *list(columns_cfg.get("tag_read_datetime_aliases") or []),
         READ_DATETIME_COLUMN,
     ]
-    input_months = month_periods_from_dataframe(df, input_date_aliases)
+    input_months = month_periods_from_dataframe(
+        df,
+        input_date_aliases,
+        source_column="__month_source_file",
+    )
+    df.drop(columns=["__month_source_file"], errors="ignore", inplace=True)
     df = filter_etc_by_vehicle_class(df, config)
     df = filter_etc_by_reason(df, config)
     # Persist filtered merge so downstream checks match the pipeline input.

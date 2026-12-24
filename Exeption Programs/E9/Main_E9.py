@@ -357,11 +357,16 @@ def months_from_reader_time(df: pd.DataFrame, config: dict) -> list[tuple[int, i
     programs = Path(__file__).resolve().parents[1]
     if str(programs) not in sys.path:
         sys.path.insert(0, str(programs))
-    from common.date_order import infer_day_first
+    from common.date_order import infer_day_first, value_dayfirst
 
-    day_first = infer_day_first(df[time_name].tolist())
-    for raw in df[time_name].tolist():
-        when = parse_datetime(raw, day_first=day_first)
+    values = df[time_name].tolist()
+    inferred_day_first = infer_day_first(values)
+    file_day_first = True if inferred_day_first is None else inferred_day_first
+    for raw in values:
+        when = parse_datetime(
+            raw,
+            day_first=value_dayfirst(raw, default=file_day_first),
+        )
         if when is None:
             continue
         pairs.add((int(when.year), int(when.month)))
@@ -413,18 +418,23 @@ def monthly_totals(unsettled: pd.DataFrame, config: dict) -> list[dict]:
     programs = Path(__file__).resolve().parents[1]
     if str(programs) not in sys.path:
         sys.path.insert(0, str(programs))
-    from common.date_order import infer_day_first
+    from common.date_order import infer_day_first, value_dayfirst
 
-    day_first = infer_day_first(unsettled[time_name].tolist())
+    values = unsettled[time_name].tolist()
+    inferred_day_first = infer_day_first(values)
+    file_day_first = True if inferred_day_first is None else inferred_day_first
     for time_raw, amount_raw in zip(
-        unsettled[time_name].tolist(),
+        values,
         unsettled[amount_name].tolist(),
     ):
         amount = parse_amount(amount_raw)
         if amount is None:
             skipped_amount += 1
             continue
-        when = parse_datetime(time_raw, day_first=day_first)
+        when = parse_datetime(
+            time_raw,
+            day_first=value_dayfirst(time_raw, default=file_day_first),
+        )
         if when is None:
             skipped_date += 1
             continue

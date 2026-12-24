@@ -499,6 +499,7 @@ def merge_etc_files(
     output_path: Path,
     *,
     strict: bool = False,
+    source_column: str | None = None,
 ) -> Path:
     keywords = config.get("header_keywords") or []
     scan_rows = int(config.get("header_scan_rows") or 25)
@@ -515,15 +516,16 @@ def merge_etc_files(
 
     for path in paths:
         try:
-            frames.append(
-                extract_merge_frame(
-                    path,
-                    keywords=keywords,
-                    scan_rows=scan_rows,
-                    min_matches=min_matches,
-                    merge_columns=merge_columns,
-                )
+            frame = extract_merge_frame(
+                path,
+                keywords=keywords,
+                scan_rows=scan_rows,
+                min_matches=min_matches,
+                merge_columns=merge_columns,
             )
+            if source_column:
+                frame[source_column] = path.name
+            frames.append(frame)
         except Exception as exc:  # noqa: BLE001
             msg = f"{path}: {exc}"
             print(f"  ERROR {msg}")

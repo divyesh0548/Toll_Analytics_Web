@@ -951,8 +951,13 @@ def resolve_plaza_id(config: dict) -> str:
 
 
 def input_month_periods(frame: pd.DataFrame, date_col: str | None) -> list[tuple[int, int]]:
-    """Find month periods in E05 input data, including the original lifecycle file."""
-    candidates: list[pd.DataFrame] = []
+    """Find all input months, detecting day/month order separately per file.
+
+    Unambiguous numeric dates override the file-level guess row by row: a first
+    component above 12 is a day, while a second component above 12 is a month.
+    This also tolerates files in the same job using different date conventions.
+    """
+    candidates: list[tuple[pd.DataFrame, str]] = []
     if E5_DATE_SOURCE_FILE:
         source_path = Path(E5_DATE_SOURCE_FILE)
         source_paths = (
@@ -966,35 +971,65 @@ def input_month_periods(frame: pd.DataFrame, date_col: str | None) -> list[tuple
         )
         for path in source_paths:
             try:
-                candidates.append(load_input(path))
+                candidates.append((load_input(path), path.name))
                 print(f"Using original lifecycle input for E05 month coverage: {path.name}")
             except Exception as exc:  # noqa: BLE001
                 print(f"Could not read E05 lifecycle date source {path}: {exc}")
-    candidates.append(frame)
+    candidates.append((frame, "processed E05 input"))
 
     programs = Path(__file__).resolve().parents[1]
     if str(programs) not in sys.path:
         sys.path.insert(0, str(programs))
-    from common.date_order import series_dayfirst
+    from common.date_order import infer_day_first
 
-    for candidate in candidates:
+    numeric_date = re.compile(
+        r"^\s*(\d{1,2})([/.-])(\d{1,2})\2(\d{2,4})(?:[ T].*)?\s*$"
+    )
+    iso_date = re.compile(r"^\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T].*)?\s*$")
+    all_periods: set[tuple[int, int]] = set()
+    for candidate, source_name in candidates:
         try:
             resolved = resolve_column(candidate, DATE_COLUMN_ALIASES[0], DATE_COLUMN_ALIASES)
         except KeyError:
             continue
         values = candidate[resolved].tolist()
-        day_first = series_dayfirst(values, default=True)
+        inferred_day_first = infer_day_first(values)
+        file_day_first = True if inferred_day_first is None else inferred_day_first
         periods: set[tuple[int, int]] = set()
         for value in values:
-            parsed = pd.to_datetime(value, errors="coerce", dayfirst=day_first)
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                continue
+            if isinstance(value, (pd.Timestamp, datetime, date)):
+                parsed = pd.to_datetime(value, errors="coerce")
+            else:
+                text = str(value).strip()
+                if not text or text.casefold() in {"nan", "none", "nat", "null"}:
+                    continue
+                if iso_date.match(text):
+                    parsed = pd.to_datetime(text, errors="coerce", dayfirst=False)
+                else:
+                    row_day_first = file_day_first
+                    match = numeric_date.match(text)
+                    if match:
+                        first = int(match.group(1))
+                        second = int(match.group(3))
+                        if first > 12 and second <= 12:
+                            row_day_first = True
+                        elif second > 12 and first <= 12:
+                            row_day_first = False
+                    parsed = pd.to_datetime(
+                        text, errors="coerce", dayfirst=row_day_first
+                    )
             if pd.notna(parsed):
                 periods.add((int(parsed.year), int(parsed.month)))
         if periods:
             print(
-                f"E05 input months from {resolved!r}: "
+                f"E05 input months from {source_name} / {resolved!r}: "
                 + ", ".join(f"{year}-{month:02d}" for year, month in sorted(periods))
             )
-            return sorted(periods)
+            all_periods.update(periods)
+    if all_periods:
+        return sorted(all_periods)
     print("No parseable E05 input date months were found.")
     return []
 

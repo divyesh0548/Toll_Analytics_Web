@@ -54,3 +54,24 @@ def series_dayfirst(values, *, default: bool = True) -> bool:
     if inferred is None:
         return default
     return inferred
+
+
+def value_dayfirst(value, *, default: bool = True) -> bool:
+    """Resolve a numeric date's order when one component cannot be a month.
+
+    For ``13/08/2026`` the first component must be the day; for
+    ``08/13/2026`` the second component must be the day. Ambiguous dates use
+    the caller's file-level convention.
+    """
+    if value is None:
+        return default
+    match = _NUMERIC_DATE.search(str(value).strip())
+    if not match:
+        return default
+    first = int(match.group(1))
+    second = int(match.group(3))
+    if first > 12 and second <= 12:
+        return True
+    if second > 12 and first <= 12:
+        return False
+    return default
