@@ -552,6 +552,7 @@ def create_pipeline_batch():
             month=month,
             input_set_uuid=input_set_uuid,
             program_codes=[str(c).strip() for c in codes if str(c).strip()],
+            e15_match_max_hours=body.get("e15_match_max_hours"),
             display_name=display_name or None,
             pipeline_plaza_key=pipeline_plaza_key,
             continue_on_failure=continue_on_failure,

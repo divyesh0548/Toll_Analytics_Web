@@ -305,6 +305,7 @@ class ExceptionPipelineBatchStep(db.Model):
         index=True,
     )
     program_code = db.Column(db.String(64), nullable=False)
+    e15_match_max_hours = db.Column(db.Float, nullable=True)
     sort_order = db.Column(db.Integer, nullable=False, default=0)
     status = db.Column(db.String(32), nullable=False, default="pending", index=True)
     child_job_uuid = db.Column(db.String(36), nullable=True)
@@ -351,6 +352,7 @@ class ExceptionPipelineBatchStep(db.Model):
         return {
             "program_code": self.program_code,
             "sort_order": self.sort_order,
+            "e15_match_max_hours": self.e15_match_max_hours,
             "status": status,
             "child_job_uuid": self.child_job_uuid,
             "error_message": error_message,

@@ -356,11 +356,15 @@ def build_plaza_audit_exceptions(
                 "status": None,
                 "notes": None,
                 "has_metric": False,
+                "report_signatures": set(),
             }
         )
         for metric in metrics:
             bucket = totals[metric.exception_type_id]
             bucket["has_metric"] = True
+            bucket["report_signatures"].add(
+                (str(metric.status or "").strip(), str(metric.notes or "").strip())
+            )
             if metric.percentage is not None:
                 bucket["percentage_values"].append(float(metric.percentage))
                 continue
@@ -376,12 +380,29 @@ def build_plaza_audit_exceptions(
         by_type_id = {}
         for type_id, bucket in totals.items():
             percentages = bucket.pop("percentage_values")
+            report_signatures = bucket.pop("report_signatures")
             if percentages:
                 bucket["percentage"] = round(sum(percentages) / len(percentages), 2)
                 bucket["total_amount"] = None
                 bucket["total_count"] = None
+                bucket["report_consistent"] = False
             else:
                 bucket["percentage"] = None
+                signature = (
+                    next(iter(report_signatures))
+                    if len(report_signatures) == 1
+                    else None
+                )
+                status, notes = signature or ("", "")
+                bucket["report_consistent"] = bool(
+                    status and notes and int(bucket["total_count"] or 0) == 0
+                )
+                if bucket["report_consistent"]:
+                    bucket["status"] = status
+                    bucket["notes"] = notes
+                else:
+                    bucket["status"] = None
+                    bucket["notes"] = None
             by_type_id[type_id] = bucket
     else:
         metrics = Metric.query.filter_by(
@@ -442,6 +463,7 @@ def build_plaza_audit_exceptions(
                     "status": child_metric.get("status"),
                     "notes": child_metric.get("notes"),
                     "has_metric": bool(child_metric.get("has_metric")),
+                    "report_consistent": bool(child_metric.get("report_consistent")),
                     "output_files": list(
                         output_files_by_type.get(int(child.id), [])
                     ),
@@ -452,16 +474,38 @@ def build_plaza_audit_exceptions(
             total_count = sum(row["total_count"] or 0 for row in segments)
             percentage = None
             has_metric = any(row.get("has_metric") for row in segments)
+            consistent_segments = [
+                row for row in segments if row.get("report_consistent")
+            ]
+            report_consistent = (
+                bool(consistent_segments) and len(consistent_segments) == len(segments)
+            )
+            if report_consistent:
+                signatures = {
+                    (row.get("status"), row.get("notes")) for row in consistent_segments
+                }
+                report_consistent = len(signatures) == 1
+            if report_consistent:
+                status, notes = next(iter(signatures))
+            else:
+                status = metric.get("status")
+                notes = metric.get("notes")
         elif metric.get("percentage") is not None:
             total_amount = None
             total_count = None
             percentage = float(metric["percentage"])
             has_metric = bool(metric.get("has_metric"))
+            report_consistent = bool(metric.get("report_consistent"))
+            status = metric.get("status")
+            notes = metric.get("notes")
         else:
             total_amount = float(metric["total_amount"] or 0)
             total_count = int(metric["total_count"] or 0)
             percentage = None
             has_metric = bool(metric.get("has_metric"))
+            report_consistent = bool(metric.get("report_consistent"))
+            status = metric.get("status")
+            notes = metric.get("notes")
         exceptions.append(
             {
                 "code": exc_type.code,
@@ -471,9 +515,10 @@ def build_plaza_audit_exceptions(
                 "total_count": total_count,
                 "percentage": percentage,
                 "severity": metric.get("severity"),
-                "status": metric.get("status"),
-                "notes": metric.get("notes"),
+                "status": status,
+                "notes": notes,
                 "has_metric": has_metric,
+                "report_consistent": report_consistent,
                 "output_files": list(
                     output_files_by_type.get(int(exc_type.id), [])
                 ),

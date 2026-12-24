@@ -1,3 +1,4 @@
+import { E15MatchHoursInput } from '../components/e15-match-hours-input'
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowLeft, Loader2 } from 'lucide-react'
@@ -70,6 +71,7 @@ export function ExceptionPipelinePage() {
   const [selectedCodes, setSelectedCodes] = useState([])
   const [runAnalytics, setRunAnalytics] = useState(true)
   const [runDisplayName, setRunDisplayName] = useState('')
+  const [e15Hours, setE15Hours] = useState('')
   const [pendingBySlot, setPendingBySlot] = useState({})
   const [pendingRemoveIds, setPendingRemoveIds] = useState(() => new Set())
   const [runs, setRuns] = useState([])
@@ -190,6 +192,8 @@ export function ExceptionPipelinePage() {
           const retained = previous.filter((code) => available.includes(code))
           return retained.length ? retained : available
         })
+        const previousE15 = restored?.steps?.find((step) => step.program_code === E15_CODE)
+        setE15Hours(previousE15?.e15_match_max_hours?.toString() ?? '')
         if (restored) {
           setRunDisplayName(restored.display_name || '')
           setRunAnalytics(Boolean(restored.analytics_job_uuid || restored.analytics))
@@ -661,6 +665,7 @@ export function ExceptionPipelinePage() {
         input_set_uuid: selectedRangeUuid,
         display_name: runDisplayName.trim(),
         program_codes: codes,
+        ...(codes.includes(E15_CODE) ? { e15_match_max_hours: e15Hours } : {}),
         continue_on_failure: true,
         run_analytics: shouldRunAnalytics,
       })
@@ -1354,6 +1359,13 @@ export function ExceptionPipelinePage() {
                 <p className="rounded-sm border border-destructive/40 bg-destructive/10 px-3 py-2 text-body">
                   {referenceBlockMessage}
                 </p>
+              ) : null}
+              {selectedCodes.includes(E15_CODE) ? (
+                <E15MatchHoursInput
+                  value={e15Hours}
+                  onChange={setE15Hours}
+                  disabled={busy || selectedRunActive || selectedRunInterrupted}
+                />
               ) : null}
               <label className="block max-w-xl space-y-1">
                 <span className="block text-small text-muted-foreground">Run name</span>

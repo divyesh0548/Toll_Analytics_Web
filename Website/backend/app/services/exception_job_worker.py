@@ -3724,6 +3724,7 @@ def _run_e15_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
     output_file = output_dir / "from_to_combined.xlsx"
     env = _build_e4_subprocess_env()
+    env["E15_MATCH_MAX_HOURS"] = str(job.e15_match_max_hours if job.e15_match_max_hours is not None else 2)
 
     cmd = [
         sys.executable,

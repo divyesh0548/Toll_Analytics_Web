@@ -1,3 +1,4 @@
+import { E15MatchHoursInput } from '../components/e15-match-hours-input'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
@@ -195,6 +196,7 @@ export function ExceptionUploadsPage() {
 
   const [plazaIdentifier, setPlazaIdentifier] = useState('')
   const [jobDisplayNameInput, setJobDisplayNameInput] = useState('')
+  const [e15Hours, setE15Hours] = useState('')
   const [mergeFileType, setMergeFileType] = useState('vrn')
   const [activeJob, setActiveJobState] = useState(null)
   const activeJobUuidRef = useRef(null)
@@ -561,6 +563,7 @@ export function ExceptionUploadsPage() {
     try {
       const data = await createExceptionJob({
         program_code: process.code,
+        ...(process.code === 'e15' ? { e15_match_max_hours: e15Hours } : {}),
         plaza_identifier: plazaIdentifier,
         display_name: jobDisplayNameInput.trim(),
         ...(process.requires_pipeline_plaza_key ||
@@ -576,6 +579,7 @@ export function ExceptionUploadsPage() {
       setExemptFinalFileId('')
       setSelectedReferenceIds({ rates: '', approved_exemption: '' })
       setAttachedReferenceIds({ rates: '', approved_exemption: '' })
+      setE15Hours('')
       setNotice('Job created. Choose files for each slot, click Upload files, then Start.')
       const jobData = await listExceptionJobs(
         undefined,
@@ -1276,6 +1280,9 @@ export function ExceptionUploadsPage() {
                         The job UUID stays unchanged; this name is for identification.
                       </p>
                     </div>
+                    {programCode === 'e15' ? (
+                      <E15MatchHoursInput value={e15Hours} onChange={setE15Hours} disabled={busy} />
+                    ) : null}
                     {isAllColumnsMerge ? (
                       <div className="space-y-2 sm:col-span-2">
                         <Label htmlFor="merge-file-type">File type to merge</Label>
@@ -1335,6 +1342,9 @@ export function ExceptionUploadsPage() {
                     <code className="text-small text-muted-foreground">
                       {activeJob.job_uuid.slice(0, 8)}…
                     </code>
+                    {activeJob.program_code === 'e15' ? (
+                      <span>Maximum time difference: {activeJob.e15_match_max_hours ?? 2} hours</span>
+                    ) : null}
                     {formatRuntimeHoursMinutes(activeJob.total_runtime_seconds) ? (
                       <span className="text-small text-muted-foreground">
                         Runtime: {formatRuntimeHoursMinutes(activeJob.total_runtime_seconds)}

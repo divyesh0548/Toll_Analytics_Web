@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.extensions import db
-from app.models.exception_job import ExceptionJob, ExceptionJobFile
+from app.models.exception_job import ExceptionJob, ExceptionJobFile, parse_e15_match_hours
 from app.models.exception_pipeline import (
     ExceptionPipelineBatch,
     ExceptionPipelineBatchStep,
@@ -308,6 +308,7 @@ def create_batch(
     month: int | None = None,
     input_set_uuid: str | None = None,
     program_codes: list[str],
+    e15_match_max_hours: float | str | None = None,
     display_name: str | None = None,
     pipeline_plaza_key: str | None = None,
     continue_on_failure: bool = True,
@@ -344,6 +345,7 @@ def create_batch(
     }
 
     selected_codes = {str(code).strip() for code in program_codes}
+    match_hours = parse_e15_match_hours(e15_match_max_hours) if "e15" in selected_codes else None
     selected: list[dict] = []
     for code in program_codes:
         program = get_pipeline_program(code)
@@ -444,6 +446,7 @@ def create_batch(
             ExceptionPipelineBatchStep(
                 batch_id=batch.id,
                 program_code=program["code"],
+                e15_match_max_hours=match_hours if program["code"] == "e15" else None,
                 sort_order=order,
                 status="pending",
             )
@@ -700,6 +703,7 @@ def _queue_pipeline_step_job(
     job = ExceptionJob(
         job_uuid=str(uuid.uuid4()),
         program_code=step.program_code,
+        e15_match_max_hours=step.e15_match_max_hours,
         display_name=(
             f"{batch.display_name} · {program.get('label') or step.program_code}"
             if batch.display_name

@@ -694,7 +694,11 @@ def process_and_merge(
     config = config or load_config()
     to_aliases = config.get("to_plaza_column_aliases") or {}
     from_aliases = config.get("from_plaza_column_aliases") or {}
-    match_max_hours = float(config.get("match_max_hours") or 2)
+    hours_override = os.environ.get("E15_MATCH_MAX_HOURS", "").strip()
+    configured_hours = config.get("match_max_hours")
+    match_max_hours = float(hours_override or (2 if configured_hours is None else configured_hours))
+    if not np.isfinite(match_max_hours) or match_max_hours < 0:
+        raise ValueError("E15 time difference must be a finite, non-negative number of hours.")
     min_vrn_len = int(config.get("min_vrn_length") or 6)
     custom_keep = str(
         config.get("from_plaza_custom_keep_value") or "exception"

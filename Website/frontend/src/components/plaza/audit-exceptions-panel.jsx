@@ -50,9 +50,9 @@ function formatSharePct(amount, periodRevenue) {
   return (a / t) * 100
 }
 
-/** Empty-result note when a metric row exists with zero transactions (month view). */
+/** Empty-result note when a metric row exists with zero transactions. */
 function emptyResultNote(line, { wholeYear }) {
-  if (wholeYear) return null
+  if (wholeYear && !line?.report_consistent) return null
   if (line?.percentage != null) return null
   if (Number(line?.total_count) !== 0) return null
 

@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import datetime, timezone
 
 from app.extensions import db
+
+
+def parse_e15_match_hours(value) -> float:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return 2.0
+    try:
+        hours = float(str(value).strip())
+    except ValueError:
+        raise ValueError("E15 time difference must be a non-negative number of hours.") from None
+    if not math.isfinite(hours) or hours < 0:
+        raise ValueError("E15 time difference must be a finite, non-negative number of hours.")
+    return hours
 
 
 def _utc_now() -> datetime:
@@ -47,6 +60,7 @@ class ExceptionJob(db.Model):
     )
     # Catalog key, e.g. full_exempt_e1_e2_e3_e13_e14
     program_code = db.Column(db.String(64), nullable=False, index=True)
+    e15_match_max_hours = db.Column(db.Float, nullable=True)
     display_name = db.Column(db.String(255), nullable=True)
     plaza_identifier = db.Column(
         db.String(36),
@@ -125,6 +139,7 @@ class ExceptionJob(db.Model):
             "display_name": self.display_name,
             "job_name": job_name,
             "program_code": self.program_code,
+            "e15_match_max_hours": self.e15_match_max_hours,
             "plaza_identifier": self.plaza_identifier,
             "pipeline_plaza_key": self.pipeline_plaza_key,
             "status": self.status,

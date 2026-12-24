@@ -13,7 +13,7 @@ from werkzeug.utils import secure_filename
 
 from app.extensions import db
 from app.models.audit_exception import AuditExceptionOutputFile
-from app.models.exception_job import ExceptionJob, ExceptionJobFile
+from app.models.exception_job import ExceptionJob, ExceptionJobFile, parse_e15_match_hours
 from app.models.exception_pipeline import (
     PipelineAuditExceptionOutputFile,
     PlazaMonthlyExceptionInput,
@@ -495,8 +495,14 @@ def create_job():
                 400,
             )
 
+    try:
+        match_hours = parse_e15_match_hours(data.get("e15_match_max_hours")) if program_code == "e15" else None
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     user = get_current_user()
     job = ExceptionJob(
+        e15_match_max_hours=match_hours,
         program_code=program_code,
         display_name=display_name or None,
         plaza_identifier=plaza_identifier,
