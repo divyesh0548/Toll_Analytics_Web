@@ -212,8 +212,9 @@ def column_name(config: dict, key: str) -> str:
 
 
 def column_aliases(config: dict, key: str) -> list[str]:
-    """Return DB-backed pass-date aliases, or the configured single header."""
+    """Return configured aliases with the canonical header as a fallback."""
     aliases_key = {
+        "npci_vehicle_class": "npci_vehicle_class_aliases",
         "start_effective_date": "start_effective_date_aliases",
         "end_effective_date": "end_effective_date_aliases",
     }.get(key)

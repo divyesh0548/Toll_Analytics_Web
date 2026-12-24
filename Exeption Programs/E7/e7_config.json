@@ -1,5 +1,9 @@
 {
   "npci_vehicle_class": "NPCI Vehicle Class",
+  "npci_vehicle_class_aliases": [
+    "Veh.Class Code",
+    "Vehicle Class Code"
+  ],
   "vehicle_class_value": "VC4",
   "start_effective_date": "Start Effective Date",
   "end_effective_date": "End Effective Date",
