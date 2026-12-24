@@ -2644,8 +2644,25 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
             download_to_path(row.s3_key, destination_dir / base_name)
 
     rates_paths = _download_slot_files(job, "rates", rates_dir)
+    # A saved multi-month range attaches each month's rate upload to this job.
+    # E04 consumes one rate book, so collapse repeated uploads of the exact
+    # same workbook while refusing genuinely different rate books.
+    unique_rates: dict[str, Path] = {}
+    for rates_path in rates_paths:
+        digest = hashlib.sha256(rates_path.read_bytes()).hexdigest()
+        unique_rates.setdefault(digest, rates_path)
+    rates_paths = list(unique_rates.values())
     if len(rates_paths) != 1:
-        raise RuntimeError("E04 requires exactly one uploaded rates workbook.")
+        names = [path.name for path in rates_paths]
+        if not names:
+            detail = "No rates workbook was attached to the E04 job."
+        else:
+            detail = (
+                "The selected month range contains different rates workbooks: "
+                + ", ".join(names)
+                + ". E04 accepts one workbook covering the full range."
+            )
+        raise RuntimeError(detail)
 
     job.progress_message = "Running E4 pipeline (pass → ETC/VRN → rates → metrics)…"
     db.session.commit()

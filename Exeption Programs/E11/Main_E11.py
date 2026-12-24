@@ -730,6 +730,24 @@ def export_month_sheet(pivot: pd.DataFrame, class_names: list[str]) -> pd.DataFr
     return frame[ordered]
 
 
+def sanitize_excel_text(frame: pd.DataFrame) -> pd.DataFrame:
+    """Remove control characters that openpyxl rejects from worksheet text."""
+    illegal_excel_chars = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
+    clean = frame.copy()
+    for column in clean.columns:
+        if clean[column].dtype == object or pd.api.types.is_string_dtype(clean[column]):
+            clean[column] = clean[column].map(
+                lambda value: illegal_excel_chars.sub("", value)
+                if isinstance(value, str)
+                else value
+            )
+    clean.columns = [
+        illegal_excel_chars.sub("", value) if isinstance(value, str) else value
+        for value in clean.columns
+    ]
+    return clean
+
+
 def write_avc_accuracy_workbook(
     path: Path,
     month_pivots: dict[str, pd.DataFrame],
@@ -749,14 +767,18 @@ def write_avc_accuracy_workbook(
                 sheet = f"{base[:28]}_{suffix}"
                 suffix += 1
             used_names.add(sheet.casefold())
-            export_month_sheet(month_pivots[month_key], class_names).to_excel(
+            sanitize_excel_text(
+                export_month_sheet(month_pivots[month_key], class_names)
+            ).to_excel(
                 writer, sheet_name=sheet, index=False
             )
         if summary_rows:
             summary_df = pd.DataFrame(summary_rows)[
                 ["year", "month", "rows", "vehicles", "right_count", "right_pct"]
             ]
-            summary_df.to_excel(writer, sheet_name="Summary", index=False)
+            sanitize_excel_text(summary_df).to_excel(
+                writer, sheet_name="Summary", index=False
+            )
     print(f"Wrote AVC accuracy workbook ({len(month_pivots)} month sheet(s)): {path}")
     return path
 

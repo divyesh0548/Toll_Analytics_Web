@@ -519,6 +519,9 @@ def month_periods_from_dataframe(
             f"Tried {date_aliases!r}; available columns: {list(frame.columns)}"
         )
 
+    if frame.empty:
+        return []
+
     programs = Path(__file__).resolve().parents[1]
     if str(programs) not in sys.path:
         sys.path.insert(0, str(programs))
@@ -553,7 +556,9 @@ def month_periods_from_dataframe(
             lambda value: parse_tag_read_datetime(value, day_first=day_first)
         )
     parsed_by_value = dict(zip(unique_dates.tolist(), parsed_unique.tolist()))
-    parsed = raw_dates.map(parsed_by_value)
+    # Mapping a mixture of Python datetime values and NaT can leave pandas with
+    # object dtype, which has no .dt accessor. Normalize explicitly before use.
+    parsed = pd.to_datetime(raw_dates.map(parsed_by_value), errors="coerce")
     valid = parsed.notna()
     periods = set(
         zip(
@@ -592,6 +597,11 @@ def load_etc_from_folder(
     df = pd.read_csv(merged_path, dtype=str, keep_default_na=False)
     print(f"ETC merge columns: {list((etc_cfg.get('merge_columns') or {}).keys())}")
     print(f"Merged ETC rows: {len(df)} | columns: {list(df.columns)}")
+    if df.empty:
+        raise RuntimeError(
+            "Local ETC merge produced no rows. Check the ETC input files and "
+            f"configured merge columns: {list((etc_cfg.get('merge_columns') or {}).keys())}"
+        )
     columns_cfg = config.get("columns") or {}
     input_date_aliases = [
         str(columns_cfg.get("tag_read_datetime") or READ_DATETIME_COLUMN),
