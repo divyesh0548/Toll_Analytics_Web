@@ -1476,9 +1476,12 @@ class _IhmclScrapeCacheCheckpointPublisher:
         app,
         *,
         interval_seconds: int = 300,
+        sessions_dir: Path | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir)
-        self.sessions_dir = self.cache_dir / "sessions"
+        self.sessions_dir = (
+            Path(sessions_dir) if sessions_dir else self.cache_dir / "sessions"
+        )
         self.job_uuid = str(job_uuid)
         self.app = app
         self.interval_seconds = max(60, int(interval_seconds))
@@ -2745,6 +2748,12 @@ def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | 
     lifecycle_paths = _download_slot_files(job, "lifecycle", input_dir)
     if not lifecycle_paths:
         raise RuntimeError("No lifecycle file on this Valid/Invalid job.")
+    logger.info(
+        "Valid/Invalid job %s downloaded %s lifecycle/ETC file(s): %s",
+        job.job_uuid,
+        len(lifecycle_paths),
+        [path.name for path in lifecycle_paths],
+    )
 
     job.progress_message = "Running Valid/Invalid Lookup (checkpostmaster + rates)…"
     db.session.commit()
@@ -2848,6 +2857,12 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     lifecycle_paths = _download_slot_files(job, "lifecycle", lifecycle_dir)
     if not lifecycle_paths:
         raise RuntimeError("No lifecycle / ETC file on this E05 job.")
+    logger.info(
+        "E05 job %s downloaded %s lifecycle/ETC file(s): %s",
+        job.job_uuid,
+        len(lifecycle_paths),
+        [path.name for path in lifecycle_paths],
+    )
 
     rates_paths = _download_slot_files(job, "rates", rates_dir)
     if not rates_paths:
@@ -2956,6 +2971,9 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         raise RuntimeError(f"E5 runner script missing: {e5_runner}")
 
     e5_env = _build_e4_subprocess_env()
+    # The backend worker already runs the timed IHMCL checkpoint publisher.
+    # Tell Main_E5 not to start a duplicate publisher in the child process.
+    e5_env["E5_CHECKPOINT_PUBLISHER_MANAGED"] = "1"
     e5_env["E5_PLAZA_NAME"] = str(
         job.plaza.plaza_name
         if job.plaza and job.plaza.plaza_name

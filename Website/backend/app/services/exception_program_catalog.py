@@ -146,9 +146,9 @@ E05_PROGRAM = {
     "input_slots": [
         {
             "key": "lifecycle",
-            "label": "Lifecycle / ETC file",
+            "label": "Lifecycle / ETC files",
             "required": True,
-            "multiple": False,
+            "multiple": True,
             "accept": ".xlsx,.xls,.xlsm,.csv",
         },
         {
@@ -188,9 +188,9 @@ VALID_INVALID_PROGRAM = {
     "input_slots": [
         {
             "key": "lifecycle",
-            "label": "Lifecycle / ETC file",
+            "label": "Lifecycle / ETC files",
             "required": True,
-            "multiple": False,
+            "multiple": True,
             "accept": ".xlsx,.xls,.xlsm,.csv",
         },
     ],

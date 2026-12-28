@@ -40,6 +40,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from decimal import Decimal
@@ -73,11 +74,11 @@ from common.plaza_rates_loader import PLAZA_RATES, Plaza_Rates_Apr26_onwards  # 
 # ---------------------------------------------------------------------------
 # Runtime inputs (Website overrides via E5_* / SCRAPE_* env)
 # ---------------------------------------------------------------------------
-INPUT_FILE = BASE_DIR / "invalid_table-aug-bassi.csv"  # change to your invalid Excel/CSV
-ENTITY_NAME = "bassi"  # plaza_rates key for single-journey rates
+INPUT_FILE = BASE_DIR / "invalid_table_dahalpara.csv"  # change to your invalid Excel/CSV
+ENTITY_NAME = "dahalpara"  # plaza_rates key for single-journey rates
 RATES_FILE = ""
 UPLOADED_RATE_BOOK: dict | None = None
-PLAZA_IDENTIFIER = "94ecdec1-550c-4b4c-a94d-1df3b5fb4ac6"
+PLAZA_IDENTIFIER = "d3ca460d-d685-41d6-b263-438bbbba19d8"
 PLAZA_NAME = ""
 EXCEPTION_TYPE_ID = 5
 UPDATE_DB = True  # False = write Excel only, skip audit_exception_metrics
@@ -95,6 +96,81 @@ SKIP_SCRAPE = False  # True = split sheets only, no IHMCL
 IHMCL_INPUT_FILE = ""
 E5_DATE_SOURCE_FILE = ""
 MATCHED_YES = {"yes", "y", "true", "1"}
+
+
+def _start_standalone_ihmcl_checkpoint_publisher(cache_dir: Path):
+    """Start the website's shared S3/DB checkpoint publisher for direct E05 runs.
+
+    Website-managed jobs already have a publisher in the backend worker. This
+    function is for direct Main_E5.py / run_website_e5_job.py invocations.
+    """
+    if os.getenv("E5_CHECKPOINT_PUBLISHER_MANAGED", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }:
+        return None
+
+    backend_root = BASE_DIR.parent.parent / "Website" / "backend"
+    env_file = backend_root / ".env"
+    if str(backend_root) not in sys.path:
+        sys.path.insert(0, str(backend_root))
+
+    from dotenv import load_dotenv
+
+    if env_file.is_file():
+        load_dotenv(env_file, override=False)
+
+    required = (
+        "AWS_REGION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_S3_BUCKET_NAME",
+    )
+    missing = [name for name in required if not os.getenv(name, "").strip()]
+    if missing:
+        raise RuntimeError(
+            "Standalone E05 IHMCL checkpointing needs these settings from "
+            f"{env_file}: {', '.join(missing)}"
+        )
+
+    from flask import Flask
+
+    from config import config_by_name
+    from app.extensions import db
+    from app.services.exception_job_worker import (
+        _IhmclScrapeCacheCheckpointPublisher,
+    )
+
+    app = Flask("e5_standalone_checkpoint_publisher")
+    config_name = os.getenv("FLASK_ENV", "production")
+    app.config.from_object(config_by_name.get(config_name, config_by_name["default"]))
+    db.init_app(app)
+
+    try:
+        interval_seconds = max(
+            60,
+            int(os.getenv("E5_IHMCL_S3_CHECKPOINT_INTERVAL_SECONDS", "300")),
+        )
+    except ValueError:
+        interval_seconds = 300
+
+    standalone_sessions_dir = (
+        cache_dir / "sessions" / f"standalone_{uuid.uuid4().hex[:12]}"
+    )
+    os.environ["E5_IHMCL_CHECKPOINT_DIR"] = str(standalone_sessions_dir.resolve())
+    publisher = _IhmclScrapeCacheCheckpointPublisher(
+        cache_dir,
+        str(uuid.uuid4()),
+        app,
+        interval_seconds=interval_seconds,
+        sessions_dir=standalone_sessions_dir,
+    )
+    publisher.start()
+    print(
+        "Standalone IHMCL checkpointing enabled: "
+        f"S3 + DB every {interval_seconds} seconds (credentials from {env_file})",
+        flush=True,
+    )
+    return publisher
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -1096,14 +1172,18 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ihmcl_path = Path(str(IHMCL_INPUT_FILE).strip()) if str(IHMCL_INPUT_FILE).strip() else None
-    cache_dir = Path(os.environ["E5_IHMCL_CACHE_DIR"]) if os.environ.get(
-        "E5_IHMCL_CACHE_DIR", ""
-    ).strip() else None
-    cached_scraped = (
-        load_ihmcl_cache(cache_dir)
-        if cache_dir is not None
-        else pd.DataFrame()
+    cache_dir_value = os.environ.get("E5_IHMCL_CACHE_DIR", "").strip()
+    cache_dir = (
+        Path(cache_dir_value).expanduser()
+        if cache_dir_value
+        else out_dir / "ihmcl_cache"
     )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["E5_IHMCL_CACHE_DIR"] = str(cache_dir.resolve())
+    os.environ["E5_IHMCL_CHECKPOINT_DIR"] = str(
+        (cache_dir / "sessions").resolve()
+    )
+    cached_scraped = load_ihmcl_cache(cache_dir)
     uploaded_scraped = pd.DataFrame()
     if ihmcl_path is not None:
         if not ihmcl_path.is_file():
@@ -1153,13 +1233,20 @@ def main() -> int:
             )
         if not missing_df.empty:
             scrape_cfg = load_scrape_config()
-            fresh_scraped = scrape_vehicles(missing_df, vehicle_col, scrape_cfg)
-            if fresh_scraped is None:
-                raise RuntimeError(
-                    "IHMCL scraping returned no result object. E05 stopped before "
-                    "writing output."
-                )
-            print(f"Newly scraped rows: {len(fresh_scraped):,}")
+            checkpoint_publisher = _start_standalone_ihmcl_checkpoint_publisher(
+                cache_dir
+            )
+            try:
+                fresh_scraped = scrape_vehicles(missing_df, vehicle_col, scrape_cfg)
+                if fresh_scraped is None:
+                    raise RuntimeError(
+                        "IHMCL scraping returned no result object. E05 stopped before "
+                        "writing output."
+                    )
+                print(f"Newly scraped rows: {len(fresh_scraped):,}")
+            finally:
+                if checkpoint_publisher is not None:
+                    checkpoint_publisher.stop_and_flush(force_partial=True)
 
         # Only new IHMCL rows are written as cache deltas. The worker stores
         # these in shared S3 and makes them available to future standalone and

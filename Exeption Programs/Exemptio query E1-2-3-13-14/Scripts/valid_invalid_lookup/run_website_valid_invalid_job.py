@@ -216,6 +216,10 @@ def main() -> int:
         f"rates_file={str(rates_file) if rates_file else 'server table'} "
         f"plaza_identifier={plaza_identifier}"
     )
+    print(
+        "Valid/Invalid Lookup lifecycle input files: "
+        + ", ".join(path.name for path in lifecycle_paths)
+    )
 
     import Valid_Invalid_Full_Process as vil  # noqa: WPS433
     lifecycle = _merge_lifecycle_inputs(lifecycle_paths, output_dir, vil)

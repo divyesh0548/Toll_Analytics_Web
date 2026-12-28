@@ -8,7 +8,9 @@ import { defineConfig, loadEnv } from 'vite'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig(({ mode }) => {
+  const frontendEnv = loadEnv(mode, __dirname, '')
   const backendEnv = loadEnv(mode, path.resolve(__dirname, '../backend'), '')
+  const apiProxyTarget = frontendEnv.VITE_API_PROXY_TARGET || 'http://127.0.0.1:5000'
   const ngrokHost = backendEnv.NGROK_URL
     ? new URL(backendEnv.NGROK_URL).host
     : null
@@ -29,7 +31,7 @@ export default defineConfig(({ mode }) => {
       allowedHosts: ['localhost', ...(ngrokHost ? [ngrokHost] : [])],
       proxy: {
         '/api': {
-          target: 'http://localhost:5000',
+          target: apiProxyTarget,
           changeOrigin: true,
         },
       },
