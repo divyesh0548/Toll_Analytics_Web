@@ -8,15 +8,160 @@ Does NOT update audit_exception_metrics.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
 
 
+def _nonempty(series):
+    return series.notna() & series.astype(str).str.strip().ne("")
+
+
+def _canonicalize_lifecycle_headers(frame, alias_groups, user_mapping, normalize):
+    """Coalesce aliases so files with different header spellings can be stacked."""
+    frame = frame.copy()
+    frame.columns = [str(column).strip() for column in frame.columns]
+
+    groups = {}
+    for canonical, aliases in alias_groups.items():
+        candidates = [canonical, *(aliases or [])]
+        selected = user_mapping.get(canonical)
+        if selected:
+            candidates.append(selected)
+        keys = {normalize(candidate) for candidate in candidates if normalize(candidate)}
+        sources = [column for column in frame.columns if normalize(column) in keys]
+        if not sources:
+            continue
+        groups[canonical] = sources
+
+    drop = set()
+    for canonical, sources in groups.items():
+        if canonical in sources:
+            primary = canonical
+        else:
+            primary = sources[0]
+        merged = frame[primary].copy()
+        for source in sources:
+            if source == primary:
+                continue
+            empty = ~_nonempty(merged)
+            if bool(empty.any()):
+                merged.loc[empty] = frame.loc[empty, source]
+            drop.add(source)
+        frame[canonical] = merged
+        if primary != canonical:
+            drop.add(primary)
+
+    if drop:
+        frame = frame.drop(columns=[column for column in drop if column in frame.columns])
+    return frame
+
+
+def _merge_lifecycle_inputs(lifecycle_paths, output_dir, vil):
+    if len(lifecycle_paths) == 1:
+        return lifecycle_paths[0]
+
+    unique_paths = []
+    seen_hashes = set()
+    for path in lifecycle_paths:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        fingerprint = digest.hexdigest()
+        if fingerprint in seen_hashes:
+            print(
+                f"Valid/Invalid Lookup: skipping duplicate lifecycle upload "
+                f"'{path.name}' (same file content)."
+            )
+            continue
+        seen_hashes.add(fingerprint)
+        unique_paths.append(path)
+
+    lifecycle_paths = unique_paths
+    if len(lifecycle_paths) == 1:
+        return lifecycle_paths[0]
+
+    alias_groups = dict(vil._effective_valid_invalid_header_mapping())
+    alias_groups["Reader Read Time"] = list(
+        dict.fromkeys(
+            [
+                "Reader Read Time",
+                "Date & Time",
+                "Date Time",
+                "Transaction Date Time",
+                "Transaction Date",
+                "Txn Date",
+                "Txn Date Time",
+                "DATETIME",
+                "Date",
+            ]
+        )
+    )
+    user_mapping = getattr(vil, "USER_HEADER_MAPPING", {}) or {}
+    normalized_frames = []
+    union_columns = []
+
+    for path in lifecycle_paths:
+        header_frame = vil.load_lifecycle_dataframe(path, nrows=0)
+        header_frame = _canonicalize_lifecycle_headers(
+            header_frame,
+            alias_groups,
+            user_mapping,
+            vil.normalize_header_match,
+        )
+        normalized_frames.append((path, header_frame.columns.tolist()))
+        for column in header_frame.columns:
+            if column not in union_columns:
+                union_columns.append(column)
+
+    merged_path = output_dir / "merged_lifecycle_inputs.csv"
+    merged_path.unlink(missing_ok=True)
+    total_rows = 0
+    for index, (path, _columns) in enumerate(normalized_frames):
+        frame = vil.load_lifecycle_dataframe(path)
+        frame = _canonicalize_lifecycle_headers(
+            frame,
+            alias_groups,
+            user_mapping,
+            vil.normalize_header_match,
+        )
+        row_count = len(frame)
+        total_rows += row_count
+        for column in union_columns:
+            if column not in frame.columns:
+                frame[column] = ""
+        frame.to_csv(
+            merged_path,
+            index=False,
+            columns=union_columns,
+            mode="w" if index == 0 else "a",
+            header=index == 0,
+            encoding="utf-8-sig" if index == 0 else "utf-8",
+        )
+        print(
+            f"Valid/Invalid Lookup: merged '{path.name}' "
+            f"({row_count:,} rows)."
+        )
+        del frame
+
+    print(
+        f"Valid/Invalid Lookup: combined {len(lifecycle_paths)} lifecycle files "
+        f"into '{merged_path.name}' ({total_rows:,} rows)."
+    )
+    return merged_path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Valid/Invalid Lookup for a Website job")
-    parser.add_argument("--lifecycle-file", required=True)
+    parser.add_argument(
+        "--lifecycle-file",
+        action="append",
+        required=True,
+        help="Lifecycle/ETC input file; may be supplied more than once.",
+    )
     parser.add_argument("--plaza-identifier", required=True)
     parser.add_argument("--entity-name", default="", help="Legacy plaza_rates key")
     parser.add_argument("--rates-file", default="", help="Uploaded plaza rates workbook")
@@ -24,9 +169,13 @@ def main() -> int:
     parser.add_argument("--upload-staging", default="1")
     args = parser.parse_args()
 
-    lifecycle = Path(args.lifecycle_file).expanduser().resolve()
-    if not lifecycle.is_file():
-        print(f"ERROR: lifecycle file not found: {lifecycle}")
+    lifecycle_paths = [Path(value).expanduser().resolve() for value in args.lifecycle_file]
+    missing_lifecycle = [path for path in lifecycle_paths if not path.is_file()]
+    if missing_lifecycle:
+        print(
+            "ERROR: lifecycle file(s) not found: "
+            + ", ".join(str(path) for path in missing_lifecycle)
+        )
         return 1
 
     plaza_identifier = str(args.plaza_identifier).strip()
@@ -42,7 +191,7 @@ def main() -> int:
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    os.environ["VALID_INVALID_LIFECYCLE_PATH"] = str(lifecycle)
+    os.environ["VALID_INVALID_LIFECYCLE_PATH"] = str(lifecycle_paths[0])
     os.environ["VALID_INVALID_OUTPUT_DIR"] = str(output_dir)
     if entity_name:
         os.environ["VALID_INVALID_PLAZA_NAME"] = entity_name
@@ -63,12 +212,16 @@ def main() -> int:
             sys.path.insert(0, str(path))
 
     print(
-        f"Starting Valid/Invalid Lookup lifecycle={lifecycle} "
+        f"Starting Valid/Invalid Lookup lifecycle_files={len(lifecycle_paths)} "
         f"rates_file={str(rates_file) if rates_file else 'server table'} "
         f"plaza_identifier={plaza_identifier}"
     )
 
     import Valid_Invalid_Full_Process as vil  # noqa: WPS433
+    lifecycle = _merge_lifecycle_inputs(lifecycle_paths, output_dir, vil)
+    vil.LIFECYCLE_INPUT_PATH = str(lifecycle)
+    os.environ["VALID_INVALID_LIFECYCLE_PATH"] = str(lifecycle)
+    print(f"Valid/Invalid Lookup input: {lifecycle}")
 
     try:
         vil.main()

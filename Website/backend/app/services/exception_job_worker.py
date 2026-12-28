@@ -2742,16 +2742,9 @@ def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | 
     input_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    files = (
-        ExceptionJobFile.query.filter_by(job_id=job.id, slot="lifecycle")
-        .order_by(ExceptionJobFile.id.asc())
-        .all()
-    )
-    if not files:
+    lifecycle_paths = _download_slot_files(job, "lifecycle", input_dir)
+    if not lifecycle_paths:
         raise RuntimeError("No lifecycle file on this Valid/Invalid job.")
-
-    dest = input_dir / shorten_local_filename(Path(files[0].original_file_name).name)
-    download_to_path(files[0].s3_key, dest)
 
     job.progress_message = "Running Valid/Invalid Lookup (checkpostmaster + rates)…"
     db.session.commit()
@@ -2769,12 +2762,11 @@ def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | 
     if find_batch_step_for_job(job.job_uuid) is None:
         # This output is a staging file, not a final audit exception output.
         env["SEPARATE_EXCEPTION_JOB"] = "1"
-    child = _popen_job(
+    command = [sys.executable, str(runner)]
+    for lifecycle_path in lifecycle_paths:
+        command.extend(["--lifecycle-file", str(lifecycle_path)])
+    command.extend(
         [
-            sys.executable,
-            str(runner),
-            "--lifecycle-file",
-            str(dest),
             "--plaza-identifier",
             job.plaza_identifier,
             "--entity-name",
@@ -2783,7 +2775,10 @@ def _run_valid_invalid_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | 
             str(output_dir),
             "--upload-staging",
             _publish_arg(),
-        ],
+        ]
+    )
+    child = _popen_job(
+        command,
         cwd=str(script_dir),
         env=env,
     )
@@ -2853,7 +2848,6 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     lifecycle_paths = _download_slot_files(job, "lifecycle", lifecycle_dir)
     if not lifecycle_paths:
         raise RuntimeError("No lifecycle / ETC file on this E05 job.")
-    lifecycle_dest = lifecycle_paths[0]
 
     rates_paths = _download_slot_files(job, "rates", rates_dir)
     if not rates_paths:
@@ -2894,12 +2888,11 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         if _job_output_upload_arg(job) == "0":
             vil_env["SEPARATE_EXCEPTION_JOB"] = "1"
 
-        vil_child = _popen_job(
+        vil_command = [sys.executable, str(vil_runner)]
+        for lifecycle_path in lifecycle_paths:
+            vil_command.extend(["--lifecycle-file", str(lifecycle_path)])
+        vil_command.extend(
             [
-                sys.executable,
-                str(vil_runner),
-                "--lifecycle-file",
-                str(lifecycle_dest),
                 "--plaza-identifier",
                 job.plaza_identifier,
                 "--rates-file",
@@ -2908,7 +2901,10 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
                 str(vil_output_dir),
                 "--upload-staging",
                 "0",
-            ],
+            ]
+        )
+        vil_child = _popen_job(
+            vil_command,
             cwd=str(script_dir),
             env=vil_env,
         )

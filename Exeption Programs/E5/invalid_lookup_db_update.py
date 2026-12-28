@@ -49,10 +49,10 @@ DB_UPDATE_ONLY = True
 
 OUTPUT_FILE = (
     r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5"
-    r"\E05_Kelapur_invalid_lookup_s3_20261223_204456_2026-Jan-May-Jun-Jul-Aug-Sep-Oct-Nov-Dec_20261223_204458_860219.xlsx"
+    r"\E05_Patgaon_invalid_lookup_s3_20261212_210940_2026-Jul_20261212_210942_901504.xlsx"
 )
 
-PLAZA_IDENTIFIER = "501d2c27-3630-4ddd-a375-03e61f0fd4d6"
+PLAZA_IDENTIFIER = "35d9dd27-fd20-4809-8842-781dfb9e8eb7"
 EXCEPTION_TYPE_ID = 5
 DRY_RUN = False
 # ---------------------------------------------------------------------------
