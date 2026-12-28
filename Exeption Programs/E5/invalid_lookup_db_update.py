@@ -1,11 +1,12 @@
 """
-E5 Invalid lookup — aggregate Impact by month into audit_exception_metrics.
+E5 Invalid lookup — aggregate positive Exception Value by month into audit_exception_metrics.
 
 Rules:
   - Sheet "Upto Lcv": all rows, group by Reader Read Time month/year,
-    total_count = row count, total_amount = sum(Impact)
+    total_count = positive Exception Value row count,
+    total_amount = sum(positive Exception Value)
   - Sheet "2-axel and above": only Matched = yes (case-insensitive),
-    same date/Impact aggregation
+    same date/Exception Value aggregation
   - Combine both sheets per year+month, then upsert exception_type_id = 5
   - Existing month is always overwritten with the new count and amount
 
@@ -20,6 +21,7 @@ Full pipeline:
 
 from __future__ import annotations
 
+import re
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -46,11 +48,11 @@ from e5_db_update import (  # noqa: E402
 DB_UPDATE_ONLY = True
 
 OUTPUT_FILE = (
-    r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5\output"
-    r"\Bassi IHMCL - Current output.xlsx"
+    r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E5"
+    r"\E05_Kelapur_invalid_lookup_s3_20261223_204456_2026-Jan-May-Jun-Jul-Aug-Sep-Oct-Nov-Dec_20261223_204458_860219.xlsx"
 )
 
-PLAZA_IDENTIFIER = "94ecdec1-550c-4b4c-a94d-1df3b5fb4ac6"
+PLAZA_IDENTIFIER = "501d2c27-3630-4ddd-a375-03e61f0fd4d6"
 EXCEPTION_TYPE_ID = 5
 DRY_RUN = False
 # ---------------------------------------------------------------------------
@@ -58,9 +60,10 @@ DRY_RUN = False
 SHEET_UPTO_LCV = "Upto Lcv"
 SHEET_TWO_AXLE = "2-axel and above"
 DATE_COL = "Reader Read Time"
-IMPACT_COL = "Impact"
+EXCEPTION_VALUE_COL = "Exception Value"
 MATCHED_COL = "Matched"
 MATCHED_YES = {"yes", "y", "true", "1"}
+_ISO_DATE_PREFIX = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:$|[ T])")
 
 DATE_ALIASES = [
     "Reader Read Time",
@@ -73,7 +76,6 @@ DATE_ALIASES = [
     "Settlement Date",
     "Transaction Date"
 ]
-IMPACT_ALIASES = ["Impact", "Exception Value", "potential_exception_value"]
 
 
 def _resolve_col(df: pd.DataFrame, preferred: str, aliases: list[str]) -> str:
@@ -99,6 +101,43 @@ def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _parse_date_values(values: pd.Series) -> pd.Series:
+    """Parse ISO dates as year-month-day; infer dd/mm versus mm/dd otherwise."""
+    from common.date_order import infer_day_first, value_dayfirst
+
+    texts = values.map(
+        lambda value: "" if value is None or pd.isna(value) else str(value).strip()
+    )
+    parsed = pd.Series(pd.NaT, index=values.index, dtype="datetime64[ns]")
+    valid_text = texts.ne("")
+    iso_mask = valid_text & texts.str.match(_ISO_DATE_PREFIX)
+    if bool(iso_mask.any()):
+        parsed.loc[iso_mask] = pd.to_datetime(
+            texts.loc[iso_mask], errors="coerce", dayfirst=False, format="mixed"
+        )
+
+    other_mask = valid_text & ~iso_mask
+    if bool(other_mask.any()):
+        other_values = texts.loc[other_mask]
+        inferred = infer_day_first(other_values.tolist())
+        default_day_first = True if inferred is None else inferred
+        day_first_by_row = other_values.map(
+            lambda value: value_dayfirst(value, default=default_day_first)
+        )
+        for day_first in (True, False):
+            order_mask = day_first_by_row.eq(day_first)
+            if not bool(order_mask.any()):
+                continue
+            row_indexes = other_values.index[order_mask]
+            parsed.loc[row_indexes] = pd.to_datetime(
+                other_values.loc[row_indexes],
+                errors="coerce",
+                dayfirst=day_first,
+                format="mixed",
+            )
+    return parsed
+
+
 def _aggregate_sheet(
     df: pd.DataFrame,
     *,
@@ -111,7 +150,7 @@ def _aggregate_sheet(
 
     work = _normalize_columns(df)
     date_col = _resolve_col(work, DATE_COL, DATE_ALIASES)
-    impact_col = _resolve_col(work, IMPACT_COL, IMPACT_ALIASES)
+    exception_value_col = _resolve_col(work, EXCEPTION_VALUE_COL, [])
 
     if matched_only:
         if MATCHED_COL not in work.columns:
@@ -129,17 +168,18 @@ def _aggregate_sheet(
     if work.empty:
         return []
 
-    programs = Path(__file__).resolve().parents[1]
-    if str(programs) not in sys.path:
-        sys.path.insert(0, str(programs))
-    from common.date_order import series_dayfirst
-
-    work["_ts"] = pd.to_datetime(
-        work[date_col],
-        errors="coerce",
-        dayfirst=series_dayfirst(work[date_col].tolist(), default=True),
+    work["_ts"] = _parse_date_values(work[date_col])
+    work["_exception_value"] = pd.to_numeric(
+        work[exception_value_col], errors="coerce"
     )
-    work["_impact"] = pd.to_numeric(work[impact_col], errors="coerce").fillna(0)
+    before_positive_filter = len(work)
+    work = work.loc[work["_exception_value"] > 0].copy()
+    print(
+        f"  [{sheet_label}] positive {EXCEPTION_VALUE_COL} rows: "
+        f"{len(work):,} of {before_positive_filter:,}"
+    )
+    if work.empty:
+        return []
     work = work.dropna(subset=["_ts"]).copy()
     if work.empty:
         print(f"  [{sheet_label}] no parseable {date_col!r} values")
@@ -150,7 +190,10 @@ def _aggregate_sheet(
 
     grouped = (
         work.groupby(["year", "month"], as_index=False)
-        .agg(total_count=("_impact", "size"), total_amount=("_impact", "sum"))
+        .agg(
+            total_count=("_exception_value", "size"),
+            total_amount=("_exception_value", "sum"),
+        )
         .sort_values(["year", "month"])
     )
 
@@ -226,7 +269,7 @@ def aggregate_invalid_lookup_workbook(
                     )
         source = str(path)
 
-    print(f"Aggregating Impact by month from: {source}")
+    print(f"Aggregating positive {EXCEPTION_VALUE_COL} by month from: {source}")
     upto_rows = _aggregate_sheet(
         sheets.get(SHEET_UPTO_LCV, pd.DataFrame()),
         sheet_label=SHEET_UPTO_LCV,
@@ -254,7 +297,7 @@ def update_db_from_invalid_lookup_file(
     exception_type_id: int = EXCEPTION_TYPE_ID,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Read Invalid-lookup Excel, aggregate Impact by month, upsert metrics."""
+    """Read Invalid-lookup Excel, aggregate positive Exception Value, upsert metrics."""
     plaza_identifier = str(plaza_identifier or "").strip()
     if not plaza_identifier:
         raise RuntimeError("plaza_identifier is required.")
@@ -289,7 +332,7 @@ def upsert_invalid_lookup_monthly(
     exception_type_id: int = EXCEPTION_TYPE_ID,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Upsert pre-aggregated monthly Impact rows into audit_exception_metrics."""
+    """Upsert monthly positive Exception Value totals into audit_exception_metrics."""
     load_env()
     conn_kw = connection_kwargs()
     print(f"Metrics DB: {conn_kw.get('database')}")
