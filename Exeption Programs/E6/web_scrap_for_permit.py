@@ -869,7 +869,14 @@ def _run_grid_scrape(df_input, remote_url, vehicle_column=None):
     if grid_error:
         print(f"  [SELENIUM GRID] falling back to local Chrome... ({grid_error})", flush=True)
         df_for_local = merged if merged is not None else df_input
-        return _scrape_chunk(df_for_local, None, vehicle_column=vehicle_column)
+        try:
+            return _scrape_chunk(df_for_local, None, vehicle_column=vehicle_column)
+        except Exception as local_error:  # noqa: BLE001
+            raise RuntimeError(
+                f"Selenium Grid scrape failed at {remote_url}: {grid_error}. "
+                "The local Chrome fallback also failed: "
+                f"{type(local_error).__name__}: {local_error}"
+            ) from local_error
 
     return merged
 
