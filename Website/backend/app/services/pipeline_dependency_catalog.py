@@ -176,11 +176,12 @@ PIPELINE_PROGRAMS: list[dict] = [
         "sort_order": 40,
         "requires_pipeline_plaza_key": False,
         "required_slots": ["etc", "vrn"],
-        "optional_slots": ["scraped"],
+        "optional_slots": ["rates", "scraped"],
         "slot_map": {
             "etc": "etc",
             "vrn": "vrn",
             "scraped": "permit",
+            "rates": "rates",
         },
         "produces_slots": [],
     },

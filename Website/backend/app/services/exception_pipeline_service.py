@@ -397,7 +397,7 @@ def create_batch(
             )
             if block:
                 raise ValueError(block)
-        if code == "e05" and "rates" not in present:
+        if code in {"e05", "e06"} and "rates" not in present:
             from app.services.plaza_reference_files import find_covering, month_bounds
 
             if input_set is not None:
@@ -411,8 +411,9 @@ def create_batch(
                 period_end,
             ) is None:
                 raise ValueError(
-                    "E05 needs a Rates workbook. Upload one in this saved month "
-                    "range, or add a plaza Rates file covering the entire range."
+                    f"{code.upper()} needs a Rates workbook. Upload one in this "
+                    "saved month range, or add a plaza Rates file covering the "
+                    "entire range."
                 )
         selected.append(program)
 
@@ -485,9 +486,9 @@ def _attach_monthly_files_to_job(
                 )
             )
 
-    # E05 accepts an explicitly uploaded range Rates workbook above. If there
-    # is none, attach the plaza Rates workbook that covers the full run period.
-    if program.get("code") == "e05":
+    # E05 and E06 accept an explicitly uploaded range Rates workbook above. If
+    # there is none, attach the plaza Rates workbook covering the full period.
+    if program.get("code") in {"e05", "e06"}:
         has_job_rates = ExceptionJobFile.query.filter_by(
             job_id=job.id,
             slot="rates",

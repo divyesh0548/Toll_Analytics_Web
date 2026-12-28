@@ -74,11 +74,11 @@ from common.plaza_rates_loader import PLAZA_RATES, Plaza_Rates_Apr26_onwards  # 
 # ---------------------------------------------------------------------------
 # Runtime inputs (Website overrides via E5_* / SCRAPE_* env)
 # ---------------------------------------------------------------------------
-INPUT_FILE = BASE_DIR / "invalid_table_dahalpara.csv"  # change to your invalid Excel/CSV
-ENTITY_NAME = "dahalpara"  # plaza_rates key for single-journey rates
-RATES_FILE = ""
+INPUT_FILE = BASE_DIR / "invalid_table_kognoli.csv"  # change to your invalid Excel/CSV
+ENTITY_NAME = "kognoli"  # plaza_rates key for single-journey rates
+RATES_FILE = "C:\\Divyesh\\Toll Analytics Dashboard\\Exeption Programs\\E5\\8.Kognoli_Rates_Q3.xlsx"
 UPLOADED_RATE_BOOK: dict | None = None
-PLAZA_IDENTIFIER = "d3ca460d-d685-41d6-b263-438bbbba19d8"
+PLAZA_IDENTIFIER = "c7c9fe65-c020-4c12-a7ce-0368654d5072"
 PLAZA_NAME = ""
 EXCEPTION_TYPE_ID = 5
 UPDATE_DB = True  # False = write Excel only, skip audit_exception_metrics
@@ -98,17 +98,8 @@ E5_DATE_SOURCE_FILE = ""
 MATCHED_YES = {"yes", "y", "true", "1"}
 
 
-def _start_standalone_ihmcl_checkpoint_publisher(cache_dir: Path):
-    """Start the website's shared S3/DB checkpoint publisher for direct E05 runs.
-
-    Website-managed jobs already have a publisher in the backend worker. This
-    function is for direct Main_E5.py / run_website_e5_job.py invocations.
-    """
-    if os.getenv("E5_CHECKPOINT_PUBLISHER_MANAGED", "").strip().lower() in {
-        "1", "true", "yes", "on"
-    }:
-        return None
-
+def _standalone_ihmcl_checkpoint_runtime():
+    """Build the backend cache/S3 runtime using Website/backend/.env."""
     backend_root = BASE_DIR.parent.parent / "Website" / "backend"
     env_file = backend_root / ".env"
     if str(backend_root) not in sys.path:
@@ -136,14 +127,38 @@ def _start_standalone_ihmcl_checkpoint_publisher(cache_dir: Path):
 
     from config import config_by_name
     from app.extensions import db
-    from app.services.exception_job_worker import (
-        _IhmclScrapeCacheCheckpointPublisher,
-    )
+    import app.services.exception_job_worker as worker
 
     app = Flask("e5_standalone_checkpoint_publisher")
     config_name = os.getenv("FLASK_ENV", "production")
     app.config.from_object(config_by_name.get(config_name, config_by_name["default"]))
     db.init_app(app)
+    return app, worker, env_file
+
+
+def _download_standalone_ihmcl_scrape_cache(cache_dir: Path, runtime) -> int:
+    """Stage recent shared S3 scrape cache files before computing missing VRNs."""
+    app, worker, _env_file = runtime
+    with app.app_context():
+        count = worker._download_recent_ihmcl_scrape_cache(cache_dir)
+    print(
+        f"Standalone E05 staged {count:,} recent IHMCL cache file(s) from S3.",
+        flush=True,
+    )
+    return count
+
+
+def _start_standalone_ihmcl_checkpoint_publisher(cache_dir: Path, runtime):
+    """Start timed S3/DB checkpoints for a direct E05 scrape.
+
+    Website-managed jobs already have a publisher in the backend worker.
+    """
+    if os.getenv("E5_CHECKPOINT_PUBLISHER_MANAGED", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }:
+        return None
+
+    app, worker, env_file = runtime
 
     try:
         interval_seconds = max(
@@ -157,7 +172,7 @@ def _start_standalone_ihmcl_checkpoint_publisher(cache_dir: Path):
         cache_dir / "sessions" / f"standalone_{uuid.uuid4().hex[:12]}"
     )
     os.environ["E5_IHMCL_CHECKPOINT_DIR"] = str(standalone_sessions_dir.resolve())
-    publisher = _IhmclScrapeCacheCheckpointPublisher(
+    publisher = worker._IhmclScrapeCacheCheckpointPublisher(
         cache_dir,
         str(uuid.uuid4()),
         app,
@@ -1183,6 +1198,12 @@ def main() -> int:
     os.environ["E5_IHMCL_CHECKPOINT_DIR"] = str(
         (cache_dir / "sessions").resolve()
     )
+    checkpoint_runtime = None
+    if os.getenv("E5_CHECKPOINT_PUBLISHER_MANAGED", "").strip().lower() not in {
+        "1", "true", "yes", "on"
+    }:
+        checkpoint_runtime = _standalone_ihmcl_checkpoint_runtime()
+        _download_standalone_ihmcl_scrape_cache(cache_dir, checkpoint_runtime)
     cached_scraped = load_ihmcl_cache(cache_dir)
     uploaded_scraped = pd.DataFrame()
     if ihmcl_path is not None:
@@ -1234,7 +1255,8 @@ def main() -> int:
         if not missing_df.empty:
             scrape_cfg = load_scrape_config()
             checkpoint_publisher = _start_standalone_ihmcl_checkpoint_publisher(
-                cache_dir
+                cache_dir,
+                checkpoint_runtime,
             )
             try:
                 fresh_scraped = scrape_vehicles(missing_df, vehicle_col, scrape_cfg)
