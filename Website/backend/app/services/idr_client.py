@@ -18,6 +18,8 @@ class IdrClientError(RuntimeError):
 
 _DOWNLOAD_RETRY_DELAYS = (1, 2)
 _RETRYABLE_DOWNLOAD_STATUSES = {429, 502, 503, 504}
+_API_PREFIX = "/api/integration/v1"
+_DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 
 
 def idr_configured() -> bool:
@@ -55,7 +57,11 @@ def _url(path: str) -> str:
             "IDR integration is not configured. Set IDR_BASE_URL and IDR_API_KEY.",
             status_code=503,
         )
-    return urljoin(base + "/", path.lstrip("/"))
+    # Accept either the host root or the API base itself in server config.
+    api_base = base.rstrip("/")
+    if not api_base.endswith(_API_PREFIX):
+        api_base += _API_PREFIX
+    return urljoin(api_base + "/", path.lstrip("/"))
 
 
 def _get_json(path: str, params: dict[str, Any] | None = None) -> dict:
@@ -103,20 +109,20 @@ def _error_message(response: requests.Response) -> str:
 
 
 def list_plazas() -> list[dict]:
-    payload = _get_json("/api/integration/v1/plazas")
+    payload = _get_json("plazas")
     rows = payload.get("plazas") or []
     return [row for row in rows if isinstance(row, dict)]
 
 
 def list_scopes() -> list[dict]:
-    payload = _get_json("/api/integration/v1/scopes")
+    payload = _get_json("scopes")
     rows = payload.get("scopes") or []
     return [row for row in rows if isinstance(row, dict)]
 
 
 def list_intervals(*, plaza_name: str, scope_name: str) -> list[dict]:
     payload = _get_json(
-        "/api/integration/v1/intervals",
+        "intervals",
         params={"plaza_name": plaza_name, "scope_name": scope_name},
     )
     rows = payload.get("intervals") or []
@@ -145,64 +151,72 @@ def list_documents(
         params["document_type"] = document_type
     if include_rejected:
         params["include_rejected"] = "true"
-    return _get_json("/api/integration/v1/documents", params=params)
+    return _get_json("documents", params=params)
 
 
-def download_document(document_id: int) -> tuple[bytes, str, str | None]:
+def _fresh_download_url(document_id: int) -> str:
+    payload = _get_json(f"documents/{int(document_id)}/download-url")
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    row = data.get("document") if isinstance(data.get("document"), dict) else data
+    url = str(row.get("download_url") or row.get("url") or "").strip()
+    if not url:
+        raise IdrClientError("IDR did not return a download URL for this document.")
+    return url
+
+
+def download_document_to_file(document_id: int, destination) -> tuple[str | None, int]:
+    """Stream one document from its short-lived S3 URL into a seekable file.
+
+    The IDR API key is used only to obtain a fresh URL. The S3 request has no
+    portal headers or credentials. URLs are intentionally never returned,
+    persisted, or included in errors/log messages.
     """
-    Return (body, file_name, content_type).
-    """
-    path = f"/api/integration/v1/documents/{int(document_id)}/download"
-    response: requests.Response
-    for attempt in range(len(_DOWNLOAD_RETRY_DELAYS) + 1):
+    for url_attempt in range(2):
+        download_url = _fresh_download_url(document_id)
+        response: requests.Response | None = None
+        retry_response = False
+        for attempt in range(len(_DOWNLOAD_RETRY_DELAYS) + 1):
+            try:
+                # Do not pass IDR headers, cookies, or credentials to S3.
+                response = requests.get(download_url, timeout=(15, 300), stream=True)
+            except requests.RequestException as exc:
+                raise IdrClientError(
+                    f"Could not download document {document_id} from its storage URL."
+                ) from exc
+            if response.status_code in {401, 403} and url_attempt == 0:
+                response.close()
+                retry_response = True
+                break
+            if (
+                response.status_code not in _RETRYABLE_DOWNLOAD_STATUSES
+                or attempt == len(_DOWNLOAD_RETRY_DELAYS)
+            ):
+                break
+            response.close()
+            time.sleep(_DOWNLOAD_RETRY_DELAYS[attempt])
+
+        if retry_response:
+            continue
+        assert response is not None
         try:
-            response = requests.get(
-                _url(path),
-                headers={**_headers(), "Accept": "*/*"},
-                timeout=300,
-                stream=True,
-            )
-        except requests.RequestException as exc:
-            raise IdrClientError(f"Could not download from IDR Portal: {exc}") from exc
+            if response.status_code >= 400:
+                if response.status_code == 404:
+                    raise IdrClientError("Document not found in S3 storage.", status_code=404)
+                raise IdrClientError(
+                    f"S3 document download failed (HTTP {response.status_code}).",
+                    status_code=response.status_code,
+                )
+            size = 0
+            for chunk in response.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE):
+                if chunk:
+                    destination.write(chunk)
+                    size += len(chunk)
+            if size <= 0:
+                raise IdrClientError("IDR returned an empty file.", status_code=400)
+            return response.headers.get("Content-Type"), size
+        finally:
+            response.close()
 
-        if (
-            response.status_code not in _RETRYABLE_DOWNLOAD_STATUSES
-            or attempt == len(_DOWNLOAD_RETRY_DELAYS)
-        ):
-            break
-        response.close()
-        time.sleep(_DOWNLOAD_RETRY_DELAYS[attempt])
-
-    if response.status_code == 401:
-        raise IdrClientError("IDR rejected the API key.", status_code=401)
-    if response.status_code == 404:
-        raise IdrClientError("Document not found on IDR.", status_code=404)
-    if response.status_code >= 400:
-        message = _error_message(response) or f"IDR download failed ({response.status_code})"
-        raise IdrClientError(message, status_code=response.status_code)
-
-    file_name = _filename_from_disposition(
-        response.headers.get("Content-Disposition")
-    ) or f"idr_document_{document_id}"
-    content_type = response.headers.get("Content-Type")
-    body = response.content
-    if not body:
-        raise IdrClientError("IDR returned an empty file.", status_code=400)
-    return body, file_name, content_type
-
-
-def _filename_from_disposition(header: str | None) -> str | None:
-    if not header:
-        return None
-    # attachment; filename="report.xls"
-    parts = [part.strip() for part in header.split(";")]
-    for part in parts:
-        lower = part.lower()
-        if lower.startswith("filename*="):
-            value = part.split("=", 1)[1].strip().strip('"')
-            if "''" in value:
-                value = value.split("''", 1)[1]
-            return value or None
-        if lower.startswith("filename="):
-            return part.split("=", 1)[1].strip().strip('"') or None
-    return None
+    raise IdrClientError(
+        f"Could not refresh the storage URL for document {document_id}.", status_code=403
+    )

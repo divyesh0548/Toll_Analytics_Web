@@ -265,6 +265,42 @@ def upload_input_range_bytes(
     }
 
 
+def upload_input_range_stream(
+    *,
+    fileobj: BinaryIO,
+    plaza_name: str,
+    input_set_uuid: str,
+    slot: str,
+    original_file_name: str,
+    content_type: str | None = None,
+) -> dict:
+    """Store a seekable input range stream without materializing it in RAM."""
+    bucket = bucket_name()
+    region = _require_env("AWS_REGION")
+    key = build_input_range_key(
+        plaza_name=plaza_name,
+        input_set_uuid=input_set_uuid,
+        slot=slot,
+        original_file_name=original_file_name,
+    )
+    extra = {"ContentType": str(content_type)} if content_type else None
+    if hasattr(fileobj, "seek"):
+        fileobj.seek(0)
+    counter = _CountingReader(fileobj)
+    client = s3_client()
+    transfer_cfg = _multipart_transfer_config()
+    if transfer_cfg is not None:
+        client.upload_fileobj(counter, bucket, key, ExtraArgs=extra, Config=transfer_cfg)
+    else:
+        client.upload_fileobj(counter, bucket, key, ExtraArgs=extra)
+    return {
+        "bucket": bucket,
+        "s3_key": key,
+        "file_url": object_url(bucket, region, key),
+        "file_size_bytes": counter.bytes_read,
+    }
+
+
 def presign_monthly_put_upload(
     *,
     plaza_name: str,
@@ -750,6 +786,44 @@ def upload_monthly_bytes(
         "s3_key": key,
         "file_url": object_url(bucket, region, key),
         "file_size_bytes": size,
+    }
+
+
+def upload_monthly_stream(
+    *,
+    fileobj: BinaryIO,
+    plaza_name: str,
+    year: int,
+    month: int,
+    slot: str,
+    original_file_name: str,
+    content_type: str | None = None,
+) -> dict:
+    """Store a monthly input stream without buffering its full contents."""
+    bucket = bucket_name()
+    region = _require_env("AWS_REGION")
+    key = build_monthly_input_key(
+        plaza_name=plaza_name,
+        year=year,
+        month=month,
+        slot=slot,
+        original_file_name=original_file_name,
+    )
+    extra = {"ContentType": str(content_type)} if content_type else None
+    if hasattr(fileobj, "seek"):
+        fileobj.seek(0)
+    counter = _CountingReader(fileobj)
+    client = s3_client()
+    transfer_cfg = _multipart_transfer_config()
+    if transfer_cfg is not None:
+        client.upload_fileobj(counter, bucket, key, ExtraArgs=extra, Config=transfer_cfg)
+    else:
+        client.upload_fileobj(counter, bucket, key, ExtraArgs=extra)
+    return {
+        "bucket": bucket,
+        "s3_key": key,
+        "file_url": object_url(bucket, region, key),
+        "file_size_bytes": counter.bytes_read,
     }
 
 

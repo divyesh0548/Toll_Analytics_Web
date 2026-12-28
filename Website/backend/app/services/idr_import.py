@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 
 from app.extensions import db
@@ -11,12 +12,12 @@ from app.models.exception_pipeline import (
 )
 from app.models.plaza import Plaza
 from app.services.exception_job_s3 import (
-    upload_bytes,
-    upload_input_range_bytes,
-    upload_monthly_bytes,
+    upload_input_range_stream,
+    upload_monthly_stream,
+    upload_stream,
 )
 from app.services.exception_pipeline_service import input_set_status, period_status
-from app.services.idr_client import IdrClientError, download_document
+from app.services.idr_client import download_document_to_file
 from app.services.pipeline_dependency_catalog import list_monthly_input_slots
 
 _USER_SLOTS = {
@@ -88,38 +89,36 @@ def import_idr_documents(
         if existing is not None:
             skipped.append(existing.to_dict())
             continue
-        try:
-            body, file_name, content_type = download_document(doc_id)
-        except IdrClientError as exc:
-            errors.append(f"Document {doc_id}: {exc}")
-            continue
-
-        original_name = Path(str(raw.get("file_name") or file_name)).name
+        original_name = Path(
+            str(raw.get("file_name") or f"idr_{doc_id}.bin").replace("\\", "/")
+        ).name
         if not original_name:
             original_name = f"idr_{doc_id}.bin"
 
         try:
-            if input_set is not None:
-                stored = upload_input_range_bytes(
-                    body=body,
-                    plaza_name=plaza.plaza_name or plaza_identifier,
-                    input_set_uuid=input_set.input_set_uuid,
-                    slot=slot,
-                    original_file_name=original_name,
-                    content_type=content_type,
-                )
-            else:
-                stored = upload_monthly_bytes(
-                    body=body,
-                    plaza_name=plaza.plaza_name or plaza_identifier,
-                    year=int(year),
-                    month=int(month),
-                    slot=slot,
-                    original_file_name=original_name,
-                    content_type=content_type,
-                )
+            with tempfile.TemporaryFile(mode="w+b") as downloaded:
+                content_type, file_size = download_document_to_file(doc_id, downloaded)
+                if input_set is not None:
+                    stored = upload_input_range_stream(
+                        fileobj=downloaded,
+                        plaza_name=plaza.plaza_name or plaza_identifier,
+                        input_set_uuid=input_set.input_set_uuid,
+                        slot=slot,
+                        original_file_name=original_name,
+                        content_type=content_type,
+                    )
+                else:
+                    stored = upload_monthly_stream(
+                        fileobj=downloaded,
+                        plaza_name=plaza.plaza_name or plaza_identifier,
+                        year=int(year),
+                        month=int(month),
+                        slot=slot,
+                        original_file_name=original_name,
+                        content_type=content_type,
+                    )
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"Document {doc_id}: could not store file ({exc})")
+            errors.append(f"Document {doc_id}: import failed ({exc})")
             continue
 
         row = PlazaMonthlyExceptionInput(
@@ -131,7 +130,7 @@ def import_idr_documents(
             original_file_name=original_name,
             s3_key=stored["s3_key"],
             file_url=stored["file_url"],
-            file_size_bytes=stored.get("file_size_bytes") or len(body),
+            file_size_bytes=stored.get("file_size_bytes") or file_size,
             content_type=content_type,
             source="idr",
             idr_document_id=doc_id,
@@ -172,7 +171,7 @@ def import_idr_documents_to_job(
 ) -> dict:
     """Download selected IDR documents and attach them directly to a separate job."""
     from app.models.exception_job import ExceptionJob, ExceptionJobFile
-    from app.services.exception_job_s3 import upload_bytes
+    from app.services.exception_job_s3 import upload_stream
 
     job = ExceptionJob.query.filter_by(job_uuid=job_uuid).first()
     if job is None:
@@ -209,26 +208,25 @@ def import_idr_documents_to_job(
         if existing is not None:
             skipped.append(existing.to_dict())
             continue
-        try:
-            body, file_name, content_type = download_document(doc_id)
-        except IdrClientError as exc:
-            errors.append(f"Document {doc_id}: {exc}")
-            continue
-
-        original_name = Path(str(raw.get("file_name") or file_name)).name
+        original_name = Path(
+            str(raw.get("file_name") or f"idr_{doc_id}.bin").replace("\\", "/")
+        ).name
         if not original_name:
             original_name = f"idr_{doc_id}.bin"
         try:
-            stored = upload_bytes(
-                body=body,
-                plaza_name=plaza.plaza_name or job.plaza_identifier,
-                job_uuid=job.job_uuid,
-                slot=slot,
-                original_file_name=original_name,
-                content_type=content_type,
-            )
+            with tempfile.TemporaryFile(mode="w+b") as downloaded:
+                content_type, file_size = download_document_to_file(doc_id, downloaded)
+                stored = upload_stream(
+                    fileobj=downloaded,
+                    plaza_name=plaza.plaza_name or job.plaza_identifier,
+                    job_uuid=job.job_uuid,
+                    slot=slot,
+                    original_file_name=original_name,
+                    content_type=content_type,
+                    content_length=file_size,
+                )
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"Document {doc_id}: could not store file ({exc})")
+            errors.append(f"Document {doc_id}: import failed ({exc})")
             continue
 
         row = ExceptionJobFile(
@@ -237,7 +235,7 @@ def import_idr_documents_to_job(
             original_file_name=original_name,
             s3_key=stored["s3_key"],
             file_url=stored.get("file_url"),
-            file_size_bytes=stored.get("file_size_bytes") or len(body),
+            file_size_bytes=stored.get("file_size_bytes") or file_size,
             idr_document_id=doc_id,
         )
         db.session.add(row)

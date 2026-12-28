@@ -107,7 +107,16 @@ def idr_documents():
         )
     except IdrClientError as exc:
         return _client_error(exc)
-    documents = payload.get("documents") or []
+    documents = []
+    for raw_document in payload.get("documents") or []:
+        if not isinstance(raw_document, dict):
+            continue
+        # Signed S3 URLs are short-lived bearer links. Keep them server-side;
+        # imports request a fresh URL immediately before transferring a file.
+        document = dict(raw_document)
+        document.pop("download_url", None)
+        document.pop("download_path", None)
+        documents.append(document)
     log_ok(
         f"idr documents {plaza_name}/{scope_name}/{year_i}-{month_i:02d} "
         f"count={len(documents)}"
