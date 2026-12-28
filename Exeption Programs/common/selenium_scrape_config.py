@@ -13,6 +13,7 @@ Common keys (all scrape programs):
   IHMCL_SCRAPE_MAX_NODES — E5/IHMCL node/session-worker limit; overrides SCRAPE_MAX_NODES
   IHMCL_SCRAPE_MAX_CONCURRENCY — E5/IHMCL sessions per node; overrides SCRAPE_MAX_CONCURRENCY
   IHMCL_SCRAPE_HEADLESS   — E5/IHMCL headless mode; overrides SCRAPE_HEADLESS
+  E6_SCRAPE_HEADLESS      — E6 permit scraper headless mode; overrides SCRAPE_HEADLESS
   SCRAPE_MAX_SESSIONS     — legacy alias for CONCURRENCY (also fills NODES if unset)
   SCRAPE_AUTO_MANAGE_NODES— 1 = spawn chrome nodes against existing hub; 0 = use
                             already-registered nodes only
@@ -192,6 +193,8 @@ def load_selenium_scrape_config(
     headless_env_names = []
     if str(program or "").strip().upper() == "E5":
         headless_env_names.append("IHMCL_SCRAPE_HEADLESS")
+    elif str(program or "").strip().upper() == "E6":
+        headless_env_names.extend(("E6_SCRAPE_HEADLESS", "PERMIT_SCRAPE_HEADLESS"))
     headless_env_names.extend(("SCRAPE_HEADLESS", "SELENIUM_HEADLESS"))
     headless_key = _first_set(*headless_env_names)
     if headless_key:
