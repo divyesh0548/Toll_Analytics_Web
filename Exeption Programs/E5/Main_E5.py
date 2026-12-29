@@ -74,11 +74,11 @@ from common.plaza_rates_loader import PLAZA_RATES, Plaza_Rates_Apr26_onwards  # 
 # ---------------------------------------------------------------------------
 # Runtime inputs (Website overrides via E5_* / SCRAPE_* env)
 # ---------------------------------------------------------------------------
-INPUT_FILE = BASE_DIR / "invalid_table_mahasamudram.csv"  # change to your invalid Excel/CSV
-ENTITY_NAME = "mahasamudram"  # plaza_rates key for single-journey rates
-RATES_FILE = "C:\\Divyesh\\Toll Analytics Dashboard\\Exeption Programs\\E5\\Mahasamudram rates Apr'26 onwards.xlsx"
+INPUT_FILE = BASE_DIR / "kelapur_Invalid_table.csv"  # change to your invalid Excel/CSV
+ENTITY_NAME = "patgaon"  # plaza_rates key for single-journey rates
+RATES_FILE = "C:\\Divyesh\\Toll Analytics Dashboard\\Exeption Programs\\E5\\7.Kelapur_Rates_Q3.xlsx"
 UPLOADED_RATE_BOOK: dict | None = None
-PLAZA_IDENTIFIER = "8ebea00d-96e7-4cd2-b9f1-d41c9cd969d2"
+PLAZA_IDENTIFIER = "501d2c27-3630-4ddd-a375-03e61f0fd4d6"
 PLAZA_NAME = ""
 EXCEPTION_TYPE_ID = 5
 UPDATE_DB = True  # False = write Excel only, skip audit_exception_metrics

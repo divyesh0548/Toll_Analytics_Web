@@ -6,6 +6,7 @@ from flask import Blueprint, jsonify, request
 from werkzeug.utils import secure_filename
 
 from app.extensions import db
+from app.models.exception_job import ExceptionJobFile
 from app.models.exception_pipeline import (
     ExceptionPipelineBatch,
     ExceptionPipelineInputSet,
@@ -504,7 +505,10 @@ def delete_monthly_input(file_id: int):
     db.session.commit()
     # A selected plaza reference is shared with other jobs; deleting its link
     # from a range must not delete the shared Rates object from S3.
-    if s3_key and source != "reference":
+    job_still_uses_object = bool(
+        s3_key and ExceptionJobFile.query.filter_by(s3_key=s3_key).first()
+    )
+    if s3_key and source != "reference" and not job_still_uses_object:
         try:
             delete_object(s3_key)
         except Exception:  # noqa: BLE001
