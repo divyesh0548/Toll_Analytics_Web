@@ -2618,11 +2618,13 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     pass_dir = process_dir / "pass"
     etc_dir = process_dir / "etc"
     vrn_dir = process_dir / "vrn"
+    concessionaire_dir = process_dir / "concessionaire"
     rates_dir = process_dir / "rates"
     output_dir = process_dir / "output"
     pass_dir.mkdir(parents=True, exist_ok=True)
     etc_dir.mkdir(parents=True, exist_ok=True)
     vrn_dir.mkdir(parents=True, exist_ok=True)
+    concessionaire_dir.mkdir(parents=True, exist_ok=True)
     rates_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2645,6 +2647,10 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
                 base_name = f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
             used_names.add(base_name.lower())
             download_to_path(row.s3_key, destination_dir / base_name)
+
+    concessionaire_paths = _download_slot_files(
+        job, "concessionaire", concessionaire_dir
+    )
 
     rates_paths = _download_slot_files(job, "rates", rates_dir)
     # A saved multi-month range attaches each month's rate upload to this job.
@@ -2680,6 +2686,8 @@ def _run_e4_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     env["E4_RATES_FILE"] = str(rates_paths[0])
     env["E4_VRN_INPUT_FOLDER"] = str(vrn_dir)
     env["E4_ETC_INPUT_FOLDER"] = str(etc_dir)
+    if concessionaire_paths:
+        env["E4_CONCESSIONAIRE_INPUT_FOLDER"] = str(concessionaire_dir)
     child = _popen_job(
         [
             sys.executable,
@@ -3331,8 +3339,10 @@ def _run_e7_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
     process_dir = jobs_root / process_name
     pass_dir = process_dir / "pass"
+    concessionaire_dir = process_dir / "concessionaire"
     output_dir = process_dir / "output"
     pass_dir.mkdir(parents=True, exist_ok=True)
+    concessionaire_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     files = (
@@ -3354,6 +3364,10 @@ def _run_e7_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         dest = pass_dir / base_name
         download_to_path(row.s3_key, dest)
 
+    concessionaire_paths = _download_slot_files(
+        job, "concessionaire", concessionaire_dir
+    )
+
     job.progress_message = "Running E07 (VC4 pass Loss → metrics → S3)…"
     db.session.commit()
 
@@ -3363,6 +3377,8 @@ def _run_e7_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
 
     output_file = output_dir / "e7_vc4_loss.csv"
     env = _build_e4_subprocess_env()
+    if concessionaire_paths:
+        env["E7_CONCESSIONAIRE_INPUT_FOLDER"] = str(concessionaire_dir)
 
     cmd = [
         sys.executable,

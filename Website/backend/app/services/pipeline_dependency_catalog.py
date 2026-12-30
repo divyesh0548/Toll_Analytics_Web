@@ -56,8 +56,8 @@ MONTHLY_INPUT_SLOTS: list[dict] = [
     {
         "key": "concessionaire",
         "label": "Concessionaire file(s)",
-        "description": "Required for Full Exempt pipeline.",
-        "required_hint": "Full Exempt",
+        "description": "Optional vehicle list to exclude from applicable outputs.",
+        "required_hint": "Full Exempt, E04, E07",
         "multiple": True,
         "accept": ".xlsx,.xls,.xlsm,.csv",
         "user_upload": True,
@@ -140,7 +140,7 @@ PIPELINE_PROGRAMS: list[dict] = [
         "requires_pipeline_plaza_key": False,
         "required_slots": ["pass", "etc", "vrn"],
         "optional_slots": [],
-        "slot_map": {"pass": "pass", "etc": "etc", "vrn": "vrn", "rates": "rates"},
+        "slot_map": {"pass": "pass", "etc": "etc", "vrn": "vrn", "rates": "rates", "concessionaire": "concessionaire"},
         "produces_slots": [],
     },
     {
@@ -192,7 +192,7 @@ PIPELINE_PROGRAMS: list[dict] = [
         "requires_pipeline_plaza_key": False,
         "required_slots": ["pass"],
         "optional_slots": [],
-        "slot_map": {"pass": "pass"},
+        "slot_map": {"pass": "pass", "concessionaire": "concessionaire"},
         "produces_slots": [],
     },
     {

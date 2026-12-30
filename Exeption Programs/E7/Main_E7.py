@@ -63,6 +63,7 @@ WEBSITE_ENV = BASE_DIR.parent.parent / "Website" / "backend" / ".env"
 
 # --- Runtime inputs / flags (Website overrides via E7_* env) ---
 PASS_INPUT_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E7\pass-files"
+CONCESSIONAIRE_INPUT_FOLDER = ""
 PLAZA_IDENTIFIER = "94ecdec1-550c-4b4c-a94d-1df3b5fb4ac6"
 EXCEPTION_TYPE_ID = 7
 OUTPUT_FILE = BASE_DIR / "output" / "e7_vc4_loss.csv"
@@ -89,12 +90,14 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def apply_website_env_overrides() -> None:
     """Apply E7_* env from Website job runner."""
-    global PASS_INPUT_FOLDER, PLAZA_IDENTIFIER, OUTPUT_FILE
+    global PASS_INPUT_FOLDER, CONCESSIONAIRE_INPUT_FOLDER, PLAZA_IDENTIFIER, OUTPUT_FILE
     global Metrics_DB_Update, DB_DRY_RUN, UPLOAD_OUTPUT_TO_S3
     global PERIOD_YEAR, PERIOD_MONTH
 
     if os.environ.get("E7_PASS_INPUT_FOLDER", "").strip():
         PASS_INPUT_FOLDER = os.environ["E7_PASS_INPUT_FOLDER"].strip()
+    if os.environ.get("E7_CONCESSIONAIRE_INPUT_FOLDER", "").strip():
+        CONCESSIONAIRE_INPUT_FOLDER = os.environ["E7_CONCESSIONAIRE_INPUT_FOLDER"].strip()
     if os.environ.get("E7_OUTPUT_FILE", "").strip():
         OUTPUT_FILE = Path(os.environ["E7_OUTPUT_FILE"].strip())
     if os.environ.get("E7_PLAZA_IDENTIFIER", "").strip():
@@ -123,6 +126,7 @@ HEADER_SCAN_ROWS = 25
 
 INPUT_COLUMN_KEYS = (
     "npci_vehicle_class",
+    "vehicle_reg_no",
     "start_effective_date",
     "end_effective_date",
     "issuance_date",
@@ -190,6 +194,9 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     config["end_effective_date_aliases"] = config.pop(
         "pass_end_date_column_names"
     )
+    config["vehicle_reg_no_aliases"] = list(
+        config.get("vehicle_column_aliases") or []
+    )
 
     text_keys = (
         *INPUT_COLUMN_KEYS,
@@ -215,6 +222,7 @@ def column_aliases(config: dict, key: str) -> list[str]:
     """Return configured aliases with the canonical header as a fallback."""
     aliases_key = {
         "npci_vehicle_class": "npci_vehicle_class_aliases",
+        "vehicle_reg_no": "vehicle_reg_no_aliases",
         "start_effective_date": "start_effective_date_aliases",
         "end_effective_date": "end_effective_date_aliases",
     }.get(key)
@@ -469,6 +477,7 @@ def monthly_rate_for_issuance(issuance: datetime, config: dict, cutover: date) -
 
 def build_vc4_loss(df: pd.DataFrame, columns: dict[str, str], config: dict) -> pd.DataFrame:
     class_name = column_name(config, "npci_vehicle_class")
+    vehicle_name = column_name(config, "vehicle_reg_no")
     start_name = column_name(config, "start_effective_date")
     end_name = column_name(config, "end_effective_date")
     issuance_name = column_name(config, "issuance_date")
@@ -528,6 +537,7 @@ def build_vc4_loss(df: pd.DataFrame, columns: dict[str, str], config: dict) -> p
     work = pd.DataFrame(
         {
             class_name: vc4[columns["npci_vehicle_class"]].map(_header_cell).to_numpy(),
+            vehicle_name: vc4[columns["vehicle_reg_no"]].map(_header_cell).to_numpy(),
             start_name: start_raw.map(_header_cell).to_numpy(),
             end_name: end_raw.map(_header_cell).to_numpy(),
             issuance_name: issuance_raw.map(_header_cell).to_numpy(),
@@ -558,11 +568,31 @@ def build_vc4_loss(df: pd.DataFrame, columns: dict[str, str], config: dict) -> p
             return dt.strftime("%Y-%m-%d %H:%M:%S")
         return dt.strftime("%Y-%m-%d %H:%M:%S")
 
+    excluded_long_passes = 0
     for record in work.itertuples(index=False):
-        start = parse_datetime(record[1], swap_excel_mdy=swap_start)
-        end = parse_datetime(record[2], swap_excel_mdy=swap_end)
-        issuance = parse_datetime(record[3], swap_excel_mdy=swap_issuance)
-        fee = parse_fee(record[4])
+        start = parse_datetime(record[2], swap_excel_mdy=swap_start)
+        end = parse_datetime(record[3], swap_excel_mdy=swap_end)
+        issuance = parse_datetime(record[4], swap_excel_mdy=swap_issuance)
+        fee = parse_fee(record[5])
+        if start is not None and end is not None and fee in {1500.0, 3000.0}:
+            anniversary_year = start.year + 1
+            try:
+                anniversary = start.replace(year=anniversary_year)
+            except ValueError:
+                anniversary = start.replace(year=anniversary_year, day=28)
+            if end >= anniversary:
+                excluded_long_passes += 1
+                keep_mask.append(False)
+                months_out.append(0)
+                rates_out.append(0.0)
+                fees_out.append(fee)
+                receivable_out.append(0.0)
+                losses_out.append(0.0)
+                issuance_parsed.append(issuance or datetime.min)
+                start_out.append(_fmt_dt(start))
+                end_out.append(_fmt_dt(end))
+                issuance_out.append(_fmt_dt(issuance) if issuance else str(record[4]))
+                continue
 
         if start is None or end is None:
             bad_dates += 1
@@ -573,9 +603,9 @@ def build_vc4_loss(df: pd.DataFrame, columns: dict[str, str], config: dict) -> p
             receivable_out.append(0.0)
             losses_out.append(0.0)
             issuance_parsed.append(datetime.min)
-            start_out.append(str(record[1]))
-            end_out.append(str(record[2]))
-            issuance_out.append(str(record[3]))
+            start_out.append(str(record[2]))
+            end_out.append(str(record[3]))
+            issuance_out.append(str(record[4]))
             continue
         if issuance is None:
             bad_issuance += 1
@@ -588,7 +618,7 @@ def build_vc4_loss(df: pd.DataFrame, columns: dict[str, str], config: dict) -> p
             issuance_parsed.append(datetime.min)
             start_out.append(_fmt_dt(start))
             end_out.append(_fmt_dt(end))
-            issuance_out.append(str(record[3]))
+            issuance_out.append(str(record[4]))
             continue
         if fee is None:
             bad_fees += 1
@@ -665,6 +695,10 @@ def build_vc4_loss(df: pd.DataFrame, columns: dict[str, str], config: dict) -> p
         print(f"Dropped (unreadable Issuance Date): {bad_issuance}")
     if bad_fees:
         print(f"Dropped (non-numeric Issuance Fees): {bad_fees}")
+    print(
+        "Dropped (effective period >= 12 months and Issuance Fees 1500/3000): "
+        f"{excluded_long_passes}"
+    )
     print(
         f"Dropped (Months x rate <= Issuance Fees): {dropped_no_loss}"
     )
@@ -1001,6 +1035,20 @@ def main() -> int:
     merged = pd.concat(frames, ignore_index=True)
     print(f"Merged pass rows: {len(merged)}")
     columns = require_columns(merged, config)
+    if CONCESSIONAIRE_INPUT_FOLDER:
+        from common.concessionaire_filter import load_concessionaire_vehicles, normalize_vehicle
+
+        excluded_vehicles = load_concessionaire_vehicles(
+            CONCESSIONAIRE_INPUT_FOLDER,
+            column_aliases(config, "vehicle_reg_no"),
+        )
+        before = len(merged)
+        vehicle_keys = merged[columns["vehicle_reg_no"]].map(normalize_vehicle)
+        merged = merged.loc[~vehicle_keys.isin(excluded_vehicles)].reset_index(drop=True)
+        print(
+            f"Concessionaire filter removed {before - len(merged):,} E07 pass row(s) "
+            f"using {len(excluded_vehicles):,} vehicle number(s)."
+        )
     result = build_vc4_loss(merged, columns, config)
 
     loss_name = column_name(config, "loss")

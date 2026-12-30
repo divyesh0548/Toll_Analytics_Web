@@ -117,6 +117,13 @@ E04_PROGRAM = {
             "multiple": False,
             "accept": ".xlsx,.xls,.xlsm",
         },
+        {
+            "key": "concessionaire",
+            "label": "Concessionaire file(s)",
+            "required": False,
+            "multiple": True,
+            "accept": ".xlsx,.xls,.xlsm,.csv",
+        },
     ],
 }
 
@@ -265,6 +272,13 @@ E07_PROGRAM = {
             "key": "pass",
             "label": "Pass files",
             "required": True,
+            "multiple": True,
+            "accept": ".xlsx,.xls,.xlsm,.csv",
+        },
+        {
+            "key": "concessionaire",
+            "label": "Concessionaire file(s)",
+            "required": False,
             "multiple": True,
             "accept": ".xlsx,.xls,.xlsm,.csv",
         },

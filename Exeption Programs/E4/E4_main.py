@@ -66,6 +66,7 @@ VRN_MERGE_MODULE_PATH = BASE_DIR / "vrn-download-merge.py"
 PASS_INPUT_FOLDER = r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\E4\Pass"
 VRN_INPUT_FOLDER = ""
 ETC_INPUT_FOLDER = ""
+CONCESSIONAIRE_INPUT_FOLDER = ""
 MERGED_OUTPUT_FILE = BASE_DIR / "output" / "merged_pass_files.xlsx"
 # Optional override. Prefer resolving from PLAZA_IDENTIFIER via
 # common/plaza_entity_map.json (shared by all exception programs).
@@ -91,7 +92,7 @@ def _env_flag(name: str, default: bool) -> bool:
 def _apply_runtime_env_overrides() -> None:
     """Apply E4_* env vars set by the Website worker (or CLI wrapper)."""
     global PASS_INPUT_FOLDER, MERGED_OUTPUT_FILE, ENTITY_NAME, PLAZA_IDENTIFIER, RATES_FILE
-    global VRN_INPUT_FOLDER, ETC_INPUT_FOLDER
+    global VRN_INPUT_FOLDER, ETC_INPUT_FOLDER, CONCESSIONAIRE_INPUT_FOLDER
     global DB_DRY_RUN, Metrics_DB_Update, UPLOAD_OUTPUT_TO_S3
 
     if os.environ.get("E4_PASS_INPUT_FOLDER", "").strip():
@@ -100,6 +101,8 @@ def _apply_runtime_env_overrides() -> None:
         VRN_INPUT_FOLDER = os.environ["E4_VRN_INPUT_FOLDER"].strip()
     if os.environ.get("E4_ETC_INPUT_FOLDER", "").strip():
         ETC_INPUT_FOLDER = os.environ["E4_ETC_INPUT_FOLDER"].strip()
+    if os.environ.get("E4_CONCESSIONAIRE_INPUT_FOLDER", "").strip():
+        CONCESSIONAIRE_INPUT_FOLDER = os.environ["E4_CONCESSIONAIRE_INPUT_FOLDER"].strip()
     if os.environ.get("E4_MERGED_OUTPUT_FILE", "").strip():
         MERGED_OUTPUT_FILE = Path(os.environ["E4_MERGED_OUTPUT_FILE"].strip())
     if os.environ.get("E4_ENTITY_NAME", "").strip():
@@ -354,6 +357,36 @@ def drop_pass_report_junk_rows(df: pd.DataFrame, config: dict) -> pd.DataFrame:
         f"(incl. {removed_junk} blank/footer Pass Type), kept {len(work)}"
     )
     return work
+
+
+def drop_monthly_commercial_or_50_trip_passes(df: pd.DataFrame) -> pd.DataFrame:
+    """Exclude Monthly Pass Comm rows and passes allowing exactly 50 trips."""
+    headers = [str(column) for column in df.columns]
+    scheme_col = resolve_column(headers, ["Pass Scheme"])
+    trips_allowed_col = resolve_column(headers, ["Trips Allowed"])
+    if not scheme_col and not trips_allowed_col:
+        print("Pass Scheme / Trips Allowed columns not present; special-pass filter skipped.")
+        return df
+
+    exclude = pd.Series(False, index=df.index)
+    if scheme_col:
+        scheme_values = df[scheme_col].map(_normalize_value_key)
+        exclude |= scheme_values.eq("monthly pass comm")
+    if trips_allowed_col:
+        trip_limits = pd.to_numeric(
+            df[trips_allowed_col].astype(str).str.replace(",", "", regex=False).str.strip(),
+            errors="coerce",
+        )
+        exclude |= trip_limits.eq(50)
+
+    removed = int(exclude.sum())
+    result = df.loc[~exclude].reset_index(drop=True)
+    print(
+        "Special-pass filter: "
+        f"{scheme_col!r} == 'Monthly Pass Comm' OR "
+        f"{trips_allowed_col!r} == 50; removed {removed}, kept {len(result)}"
+    )
+    return result
 
 
 def drop_mp_car_jeep_van_rows(df: pd.DataFrame, config: dict) -> pd.DataFrame:
@@ -1236,6 +1269,31 @@ def main() -> int:
     )
     output_path, merged, months_hint = merge_pass_folder(config)
 
+    if CONCESSIONAIRE_INPUT_FOLDER:
+        from common.concessionaire_filter import load_concessionaire_vehicles
+
+        aliases = list(config.get("pass_chassis_column_names") or [])
+        excluded_vehicles = load_concessionaire_vehicles(
+            CONCESSIONAIRE_INPUT_FOLDER, aliases
+        )
+        pass_vehicle_column = resolve_column(
+            [str(column) for column in merged.columns], aliases
+        )
+        if not pass_vehicle_column:
+            raise RuntimeError(
+                "E04 pass vehicle/chassis column not found for Concessionaire filter. "
+                f"Tried {aliases!r}; available columns: {list(merged.columns)!r}"
+            )
+        before = len(merged)
+        merged_keys = merged[pass_vehicle_column].map(normalize_vehicle_number)
+        merged = merged.loc[~merged_keys.isin(excluded_vehicles)].reset_index(drop=True)
+        print(
+            f"Concessionaire filter removed {before - len(merged):,} E04 pass row(s) "
+            f"using {len(excluded_vehicles):,} vehicle number(s)."
+        )
+        if merged.empty:
+            Path(output_path).unlink(missing_ok=True)
+
     # Filters removed every row — still mark start-date months as processed zeros.
     if merged is None or merged.empty:
         print("Merged pass output is empty after filters — skipping ETC/VRN/rates.")
@@ -1249,6 +1307,27 @@ def main() -> int:
             )
             return 0
         _write_empty_filter_metrics(months_hint, dry_run=bool(DB_DRY_RUN))
+        return 0
+
+    merged = drop_monthly_commercial_or_50_trip_passes(merged)
+    if merged.empty:
+        print("Special-pass filter removed every row; skipping ETC/VRN/rates and output upload.")
+        try:
+            Path(output_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        if Metrics_DB_Update and months_hint:
+            _write_empty_filter_metrics(
+                months_hint,
+                dry_run=bool(DB_DRY_RUN),
+                status="no_output",
+                notes=(
+                    "No output: all pass rows were excluded because Pass Scheme was "
+                    "Monthly Pass Comm or Trips Allowed was 50"
+                ),
+            )
+        elif not Metrics_DB_Update:
+            print("Metrics_DB_Update=False — audit_exception_metrics not updated.")
         return 0
 
     etc_path = merge_uploaded_etc_files(Path(output_path).parent / "merged_etc.csv")
