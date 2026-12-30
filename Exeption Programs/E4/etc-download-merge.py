@@ -466,13 +466,30 @@ def extract_merge_frame(
     missing: list[str] = []
     for canonical, aliases in merge_columns.items():
         alias_list = aliases if isinstance(aliases, list) else [aliases]
-        source = resolve_column(headers, [str(a) for a in alias_list])
+        sources: list[str] = []
+        for alias in [str(a) for a in alias_list]:
+            source = resolve_column(headers, [alias])
+            if source and source not in sources:
+                sources.append(source)
+
+        source = sources[0] if sources else None
         if source is None:
             missing.append(canonical)
             out[canonical] = ""
         else:
-            out[canonical] = df[source].astype(str)
-            print(f"  {canonical} <- {source!r}")
+            coalesced = pd.Series("", index=df.index, dtype="object")
+            for source_name in sources:
+                values = df[source_name].astype(str).str.strip()
+                values = values.mask(
+                    values.str.casefold().isin({"", "nan", "none", "nat", "<na>"}),
+                    ""
+                )
+                coalesced = coalesced.mask(coalesced.eq("") & values.ne(""), values)
+            out[canonical] = coalesced
+            print(
+                f"  {canonical} <- "
+                + " / ".join(repr(source_name) for source_name in sources)
+            )
 
     if missing:
         print(f"  WARNING missing columns (left blank): {', '.join(missing)}")

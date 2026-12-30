@@ -33,7 +33,11 @@
     "Violation Amt",
     "Fare Amount",
     "Txn Status",
-    "Reason"
+    "Reason",
+    "Trc Vrc Reason Code",
+    "TRC VRC Reason Code",
+    "TRC_VRC_REASON_CODE",
+    "Discount Name"
   ],
   "header_scan_rows": 25,
   "min_header_matches": 3,
@@ -60,6 +64,7 @@
       "Reason",
       "Trc Vrc Reason Code",
       "TRC VRC Reason Code",
+      "TRC_VRC_REASON_CODE",
       "Discount Name",
       "Vehicle Class",
       "AVC Vehicle Class",
@@ -115,6 +120,11 @@
         "TRC VRC Reason Code",
         "Trc/Vrc Reason Code",
         "TRC/VRC Reason Code",
+        "Trc Vrc Reason",
+        "TRC VRC Reason",
+        "TRCVRC Reason Code",
+        "TRCVRCReasonCode",
+        "TRC_VRC_REASON_CODE",
         "Discount Reason",
         "Exemption Reason",
         "Discount Name"
