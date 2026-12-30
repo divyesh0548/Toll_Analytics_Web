@@ -125,6 +125,11 @@
         "TRCVRC Reason Code",
         "TRCVRCReasonCode",
         "TRC_VRC_REASON_CODE",
+        "TRC Reason Code",
+        "VRC Reason Code",
+        "Reason Code",
+        "Reason Description",
+        "Transaction Reason",
         "Discount Reason",
         "Exemption Reason",
         "Discount Name"

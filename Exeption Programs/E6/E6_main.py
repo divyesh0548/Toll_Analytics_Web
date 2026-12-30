@@ -474,6 +474,31 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
             if "reason" in normalized or "discount" in normalized:
                 reason_col = candidate
                 break
+    if reason_col is not None:
+        reason_candidates = [reason_col]
+        for candidate in df.columns:
+            normalized = re.sub(r"[^a-z0-9]", "", str(candidate).casefold())
+            if (
+                candidate not in reason_candidates
+                and (
+                    "reason" in normalized
+                    or "discount" in normalized
+                    or ("trc" in normalized and "vrc" in normalized)
+                )
+            ):
+                reason_candidates.append(candidate)
+        if len(reason_candidates) > 1:
+            reason_col = max(
+                reason_candidates,
+                key=lambda candidate: int(
+                    df[candidate]
+                    .astype(str)
+                    .str.strip()
+                    .replace({"", "nan", "None", "NaT", "<NA>"}, pd.NA)
+                    .notna()
+                    .sum()
+                ),
+            )
     if reason_col is None:
         raise RuntimeError(
             "ETC Reason filter requires a 'reason' / 'Reason' column after merge. "

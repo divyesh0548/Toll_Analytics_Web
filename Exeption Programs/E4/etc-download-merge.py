@@ -500,6 +500,19 @@ def extract_merge_frame(
                     if header not in sources:
                         sources.append(header)
 
+        if canonical == "reason":
+            def reason_source_priority(header: str) -> tuple[int, str]:
+                key = _normalize_header_key(header)
+                if "trcvrc" in key or ("trc" in key and "vrc" in key):
+                    return (0, key)
+                if "discount" in key:
+                    return (1, key)
+                if "reason" in key:
+                    return (2, key)
+                return (3, key)
+
+            sources = sorted(sources, key=reason_source_priority)
+
         source = sources[0] if sources else None
         if source is None:
             missing.append(canonical)
