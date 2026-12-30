@@ -489,14 +489,34 @@ def extract_merge_frame(
         if canonical == "reason" and not sources:
             for header in headers:
                 key = _normalize_header_key(header)
-                if "reason" in key or "discount" in key:
+                is_trc_vrc = (
+                    ("trcvrc" in key)
+                    or ("trc" in key and "vrc" in key)
+                    or ("trc" in key and "reason" in key)
+                    or ("vrc" in key and "reason" in key)
+                )
+                if (
+                    "reason" in key
+                    or "discount" in key
+                    or "concession" in key
+                    or is_trc_vrc
+                ):
                     if header not in sources:
                         sources.append(header)
 
         if canonical == "reason" and sources:
             for header in headers:
                 key = _normalize_header_key(header)
-                if any(token in key for token in ("reason", "discount", "trcvrc")):
+                is_trc_vrc = (
+                    ("trcvrc" in key)
+                    or ("trc" in key and "vrc" in key)
+                    or ("trc" in key and "reason" in key)
+                    or ("vrc" in key and "reason" in key)
+                )
+                if any(
+                    token in key
+                    for token in ("reason", "discount", "concession", "trcvrc")
+                ) or is_trc_vrc:
                     if header not in sources:
                         sources.append(header)
 
