@@ -14,6 +14,7 @@ Edit runtime inputs below, then:
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -331,25 +332,38 @@ def _best_header_candidate(
 def read_first_sheet_raw(path: Path) -> pd.DataFrame:
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        # Skip malformed rows (extra commas in unquoted text) instead of
-        # failing the whole file.
-        try:
-            return pd.read_csv(
-                path,
-                header=None,
-                dtype=str,
-                keep_default_na=False,
-                on_bad_lines="warn",
-            )
-        except TypeError:
-            return pd.read_csv(
-                path,
-                header=None,
-                dtype=str,
-                keep_default_na=False,
-                error_bad_lines=False,
-                warn_bad_lines=True,
-            )
+        # Parse with csv.reader instead of pandas' on_bad_lines="warn" so that
+        # extra-width CSV rows are retained. dataframe_from_header() will align
+        # body rows to the detected header width and ignore only the surplus
+        # trailing field.
+        encodings = ("utf-8-sig", "utf-8", "cp1252")
+        last_error: UnicodeDecodeError | OSError | None = None
+        for encoding in encodings:
+            try:
+                with path.open("r", encoding=encoding, newline="") as fh:
+                    sample = fh.read(65536)
+                    fh.seek(0)
+                    try:
+                        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+                    except csv.Error:
+                        dialect = csv.excel
+
+                    rows = list(csv.reader(fh, dialect=dialect))
+                if not rows:
+                    return pd.DataFrame()
+
+                max_cols = max((len(row) for row in rows), default=0)
+                if max_cols == 0:
+                    return pd.DataFrame()
+
+                padded = [row + [""] * (max_cols - len(row)) for row in rows]
+                return pd.DataFrame(padded, dtype=str)
+            except (UnicodeDecodeError, OSError) as exc:
+                last_error = exc
+
+        if last_error:
+            raise last_error
+        raise ValueError(f"Could not read CSV file: {path}")
     return pd.read_excel(path, sheet_name=0, header=None, dtype=str)
 
 
@@ -471,6 +485,16 @@ def extract_merge_frame(
             source = resolve_column(headers, [alias])
             if source and source not in sources:
                 sources.append(source)
+
+        if canonical == "reason" and not sources:
+            # Some exports use descriptive or alternate reason headers
+            # (for example TRCVRC_REASON_CODE).  Prefer them before declaring
+            # the canonical reason column missing.
+            for header in headers:
+                key = _normalize_header_key(header)
+                if "reason" in key or "discount" in key:
+                    if header not in sources:
+                        sources.append(header)
 
         source = sources[0] if sources else None
         if source is None:

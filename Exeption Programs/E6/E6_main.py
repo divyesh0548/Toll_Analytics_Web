@@ -427,7 +427,11 @@ def filter_etc_by_vehicle_class(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     excluded = build_excluded_class_keys(config)
     before = len(df)
     keys = df[class_col].map(normalize_value_key)
-    drop_mask = keys.map(lambda k: class_matches_excluded(k, excluded))
+    drop_mask = (
+        keys.map(lambda k: class_matches_excluded(k, excluded))
+        .fillna(False)
+        .astype(bool)
+    )
     filtered = df.loc[~drop_mask].reset_index(drop=True)
     print(
         f"ETC class filter on {class_col!r}: removed {int(drop_mask.sum()):,} "
@@ -461,6 +465,12 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
         if candidate in df.columns:
             reason_col = candidate
             break
+    if reason_col is None:
+        for candidate in df.columns:
+            normalized = re.sub(r"[^a-z0-9]", "", str(candidate).casefold())
+            if "reason" in normalized or "discount" in normalized:
+                reason_col = candidate
+                break
     if reason_col is None:
         raise RuntimeError(
             "ETC Reason filter requires a 'reason' / 'Reason' column after merge. "
@@ -543,9 +553,7 @@ def month_periods_from_dataframe(
         # impossible month (13–31) overrides that convention row by row.
         raw_dates = pd.Series(values, dtype=object)
         unique_dates = raw_dates.drop_duplicates()
-        parsed_unique = pd.Series(
-            pd.NaT, index=unique_dates.index, dtype="datetime64[ns]"
-        )
+        parsed_unique = pd.Series(pd.NaT, index=unique_dates.index, dtype=object)
         date_orders = unique_dates.map(
             lambda value: value_dayfirst(value, default=day_first)
         )
@@ -568,8 +576,12 @@ def month_periods_from_dataframe(
                 )
             needs_fallback = parsed.isna()
             if needs_fallback.any():
-                parsed.loc[needs_fallback] = selected.loc[needs_fallback].map(
+                fallback = selected.loc[needs_fallback].map(
                     lambda value: parse_tag_read_datetime(value, day_first=order)
+                )
+                parsed = parsed.astype(object)
+                parsed.loc[needs_fallback] = fallback.map(
+                    lambda value: pd.Timestamp(value) if value is not None else pd.NaT
                 )
             parsed_unique.loc[order_mask] = parsed
         parsed_by_value = dict(zip(unique_dates.tolist(), parsed_unique.tolist()))
