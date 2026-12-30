@@ -410,6 +410,8 @@ def class_matches_excluded(class_key: str, excluded: set[str]) -> bool:
 
 def filter_etc_by_vehicle_class(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """Remove Car/Jeep (index 1) and tc_class_skip_list rows using ETC Vehicle Class."""
+    if df is None or df.empty:
+        raise RuntimeError("ETC merge produced no rows before the vehicle class filter.")
     columns_cfg = config.get("columns") or {}
     class_col = resolve_column(
         df,
@@ -433,8 +435,9 @@ def filter_etc_by_vehicle_class(df: pd.DataFrame, config: dict) -> pd.DataFrame:
         .astype(bool)
     )
     filtered = df.loc[~drop_mask].reset_index(drop=True)
+    removed = int(sum(bool(v) for v in drop_mask.tolist()))
     print(
-        f"ETC class filter on {class_col!r}: removed {int(drop_mask.sum()):,} "
+        f"ETC class filter on {class_col!r}: removed {removed:,} "
         f"Car/Jeep + skip-list rows; kept {len(filtered):,}/{before:,}"
     )
     if filtered.empty:
@@ -452,9 +455,9 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     if keep_values is None:
         keep_values = ["Discount Local Price"]
     keep_set = {
-        str(v).strip().casefold()
+        reason_match_key(v)
         for v in keep_values
-        if str(v).strip()
+        if reason_match_key(v)
     }
     if not keep_set:
         print("ETC Reason filter: reason_keep_values empty — keeping all rows.")
@@ -493,7 +496,7 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
             "instead of 'Reason'. Update etc_merge.merge_columns.reason aliases. "
             f"Available columns: {list(df.columns)}"
         )
-    mask = reason_series.fillna("").str.casefold().isin(keep_set)
+    mask = reason_series.fillna("").map(reason_match_key).isin(keep_set)
     filtered = df.loc[mask].reset_index(drop=True)
     print(
         f"ETC Reason filter ({reason_col!r} in "
@@ -771,6 +774,11 @@ def normalize_value_key(value) -> str:
     if text in {"", "nan", "none", "nat"}:
         return ""
     return text
+
+
+def reason_match_key(value) -> str:
+    text = normalize_value_key(value)
+    return re.sub(r"[^a-z0-9]", "", text)
 
 
 def build_name_to_category_lookup(category_map: dict) -> dict[str, str]:

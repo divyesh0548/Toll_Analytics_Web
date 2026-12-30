@@ -487,12 +487,16 @@ def extract_merge_frame(
                 sources.append(source)
 
         if canonical == "reason" and not sources:
-            # Some exports use descriptive or alternate reason headers
-            # (for example TRCVRC_REASON_CODE).  Prefer them before declaring
-            # the canonical reason column missing.
             for header in headers:
                 key = _normalize_header_key(header)
                 if "reason" in key or "discount" in key:
+                    if header not in sources:
+                        sources.append(header)
+
+        if canonical == "reason" and sources:
+            for header in headers:
+                key = _normalize_header_key(header)
+                if any(token in key for token in ("reason", "discount", "trcvrc")):
                     if header not in sources:
                         sources.append(header)
 
