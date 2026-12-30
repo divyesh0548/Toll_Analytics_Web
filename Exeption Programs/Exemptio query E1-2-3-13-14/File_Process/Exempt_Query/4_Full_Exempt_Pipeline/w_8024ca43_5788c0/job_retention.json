@@ -1,0 +1,8 @@
+{
+  "job_uuid": "8024ca43-ac3e-447f-a241-40e2d9d8506b",
+  "process_name": "w_8024ca43_5788c0",
+  "status": "failed",
+  "started_at": "2026-12-22T06:32:59Z",
+  "finished_at": "2026-12-22T06:50:53Z",
+  "delete_after_days": 7
+}

@@ -1,0 +1,8 @@
+{
+  "job_uuid": "042d6eea-0fb8-4e58-9f13-b0154efd2ec2",
+  "process_name": "w_042d6eea_74f885",
+  "status": "failed",
+  "started_at": "2026-12-22T05:59:39Z",
+  "finished_at": "2026-12-22T06:50:52Z",
+  "delete_after_days": 7
+}
