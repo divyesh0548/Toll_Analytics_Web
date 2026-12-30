@@ -20,3 +20,20 @@ export function SegmentedControl({ options = [], value, onChange, className, dis
     </div>
   )
 }
+
+export function UnderlineTabs({ children, className = '' }) {
+  return (
+    <div className={cn('flex gap-1 border-b border-border', className)}>
+      {children}
+    </div>
+  )
+}
+
+export function underlineTabClass(active = false) {
+  return cn(
+    'border-b-2 px-3 py-2 text-body transition-colors',
+    active
+      ? 'border-primary text-foreground'
+      : 'border-transparent text-muted-foreground hover:text-foreground',
+  )
+}
