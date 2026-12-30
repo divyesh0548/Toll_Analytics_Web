@@ -24,6 +24,7 @@ from app.services.exception_job_s3 import delete_keys
 logger = logging.getLogger(__name__)
 
 JOB_RETENTION_DAYS = 7
+LOCAL_JOB_FOLDER_RETENTION_DAYS = 2
 # File Upload stores one month of inputs. Nothing in that store lives longer.
 MONTHLY_INPUT_RETENTION_DAYS = 31
 SUCCESSFUL_JOB_INPUT_RETENTION_DAYS = 31
@@ -626,7 +627,9 @@ def _active_local_process_started_at() -> dict[str, tuple[datetime, str | None]]
     return active
 
 
-def cleanup_expired_local_job_folders(days: int = JOB_RETENTION_DAYS) -> int:
+def cleanup_expired_local_job_folders(
+    days: int = LOCAL_JOB_FOLDER_RETENTION_DAYS,
+) -> int:
     """Delete finished or stale local job folders after the retention period."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     try:
