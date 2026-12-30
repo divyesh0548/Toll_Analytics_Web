@@ -1,39 +1,74 @@
 import { cn } from '@/lib/utils'
 
-export function SegmentedControl({ options = [], value, onChange, className, disabled = false }) {
+/**
+ * Compact segmented control for Day/Month/Year, layout chips, etc.
+ * items: [{ id, label }]
+ */
+export function SegmentedControl({
+  items = [],
+  value,
+  onChange,
+  disabled = false,
+  size = 'md',
+  className,
+}) {
   return (
-    <div className={cn('inline-flex rounded-sm border border-border bg-muted p-1', className)}>
-      {options.map((option) => (
-        <button
-          key={String(option.value)}
-          type="button"
-          disabled={disabled}
-          onClick={() => onChange?.(option.value)}
-          className={cn(
-            'rounded-sm px-3 py-1.5 text-body transition-colors disabled:opacity-50',
-            String(value) === String(option.value) ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground',
-          )}
-        >
-          {option.label}
-        </button>
-      ))}
+    <div
+      role="tablist"
+      className={cn(
+        'inline-flex flex-wrap rounded-sm border border-border bg-background p-0.5',
+        disabled && 'pointer-events-none opacity-60',
+        className,
+      )}
+    >
+      {items.map((item) => {
+        const selected = value === item.id
+        return (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            disabled={disabled}
+            onClick={() => onChange?.(item.id)}
+            className={cn(
+              'rounded-sm text-small transition-colors',
+              size === 'sm' ? 'px-2 py-1' : 'px-3 py-1.5',
+              selected
+                ? 'bg-primary text-primary-foreground'
+                : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+            )}
+          >
+            {item.label}
+          </button>
+        )
+      })}
     </div>
   )
 }
 
-export function UnderlineTabs({ children, className = '' }) {
+/**
+ * Underline tabs for page-level sections (Numbers / Traffic / Audit).
+ * items: [{ id, label, to?, target? }] — use `render` via map in parent for Links.
+ */
+export function UnderlineTabs({ className, children }) {
   return (
-    <div className={cn('flex gap-1 border-b border-border', className)}>
+    <div
+      className={cn(
+        'flex flex-wrap gap-0 border-b border-border',
+        className,
+      )}
+    >
       {children}
     </div>
   )
 }
 
-export function underlineTabClass(active = false) {
+export function underlineTabClass(active) {
   return cn(
-    'border-b-2 px-3 py-2 text-body transition-colors',
+    'relative -mb-px border-b-2 px-3 py-2 text-small transition-colors',
     active
-      ? 'border-primary text-foreground'
+      ? 'border-primary font-medium text-foreground'
       : 'border-transparent text-muted-foreground hover:text-foreground',
   )
 }

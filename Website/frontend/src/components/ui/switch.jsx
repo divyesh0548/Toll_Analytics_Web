@@ -1,17 +1,20 @@
+import * as SwitchPrimitive from '@radix-ui/react-switch'
 import { cn } from '@/lib/utils'
 
-export function Switch({ checked, onCheckedChange, disabled, className, ...props }) {
+export function Switch({ className, ...props }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={Boolean(checked)}
-      disabled={disabled}
-      onClick={() => onCheckedChange?.(!checked)}
-      className={cn('relative h-6 w-11 rounded-full border border-border transition-colors disabled:cursor-not-allowed disabled:opacity-50', checked ? 'bg-primary' : 'bg-muted', className)}
+    <SwitchPrimitive.Root
+      className={cn(
+        'peer inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-sm border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-primary data-[state=unchecked]:bg-input',
+        className,
+      )}
       {...props}
     >
-      <span className={cn('absolute top-0.5 h-5 w-5 rounded-full bg-background shadow-sm transition-transform', checked ? 'translate-x-[22px]' : 'translate-x-0.5')} />
-    </button>
+      <SwitchPrimitive.Thumb
+        className={cn(
+          'pointer-events-none block h-5 w-5 rounded-sm bg-background shadow-none ring-0 transition-transform data-[state=checked]:translate-x-5 data-[state=unchecked]:translate-x-0',
+        )}
+      />
+    </SwitchPrimitive.Root>
   )
 }
