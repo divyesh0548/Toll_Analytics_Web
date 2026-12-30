@@ -496,7 +496,8 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
             "instead of 'Reason'. Update etc_merge.merge_columns.reason aliases. "
             f"Available columns: {list(df.columns)}"
         )
-    mask = reason_series.fillna("").map(reason_match_key).isin(keep_set)
+    reason_keys = reason_series.fillna("").map(reason_match_key)
+    mask = reason_keys.isin(keep_set) | reason_keys.str.startswith("discount")
     filtered = df.loc[mask].reset_index(drop=True)
     print(
         f"ETC Reason filter ({reason_col!r} in "

@@ -141,6 +141,7 @@
       "Discount Local Price",
       "DISCOUNTLP",
       "DISCOUNTMP",
+      "DISCOUNTRP",
       "Local Tariff Pass Comm"
     ],
     "etc_class_remove_indexes": ["1"]
