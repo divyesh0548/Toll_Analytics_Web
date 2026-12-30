@@ -397,9 +397,8 @@ def parse_datetime(value, *, swap_excel_mdy: bool = False) -> datetime | None:
 
     - Explicit DD-MM / DD/MM strings → day-first
     - ISO YYYY-MM-DD → year-first as written
-    - When swap_excel_mdy=True (column also has day>12 DD-MM strings), ISO /
-      datetime values with day≤12 are treated as Excel MDY misreads of DD-MM
-      (e.g. 08-04-2026 stored as 2026-08-04 → corrected to 2026-04-08).
+    - When swap_excel_mdy=True, only ambiguous parsed datetime objects are
+      eligible for day/month correction. ISO year-first strings stay intact.
     """
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
@@ -419,8 +418,7 @@ def parse_datetime(value, *, swap_excel_mdy: bool = False) -> datetime | None:
         parsed = pd.to_datetime(text, dayfirst=False, errors="coerce")
         if pd.isna(parsed):
             return None
-        dt = parsed.to_pydatetime()
-        return _swap_day_month(dt) if swap_excel_mdy else dt
+        return parsed.to_pydatetime()
 
     for fmt in _DATE_FORMATS:
         try:
@@ -433,6 +431,18 @@ def parse_datetime(value, *, swap_excel_mdy: bool = False) -> datetime | None:
     if pd.isna(parsed):
         return None
     return parsed.to_pydatetime()
+
+
+def issuance_months_from_values(values) -> list[tuple[int, int]]:
+    """Return unique valid year/months from an uploaded Issuance Date column."""
+    values = list(values)
+    swap_excel_mdy = column_has_dayfirst_strings(values)
+    periods: set[tuple[int, int]] = set()
+    for value in values:
+        parsed = parse_datetime(value, swap_excel_mdy=swap_excel_mdy)
+        if parsed is not None and 1990 <= parsed.year <= 2100:
+            periods.add((int(parsed.year), int(parsed.month)))
+    return sorted(periods)
 
 
 def month_count(start: datetime, end: datetime) -> int | None:
@@ -704,8 +714,6 @@ def build_vc4_loss(df: pd.DataFrame, columns: dict[str, str], config: dict) -> p
     )
 
     out = work.loc[keep_mask].copy().reset_index(drop=True)
-    # Issuance months that were evaluated (even when every row was dropped for
-    # zero Loss) — used to write empty_filter metrics for separate jobs.
     evaluated_months = sorted(
         {
             (int(dt.year), int(dt.month))
@@ -1035,6 +1043,7 @@ def main() -> int:
     merged = pd.concat(frames, ignore_index=True)
     print(f"Merged pass rows: {len(merged)}")
     columns = require_columns(merged, config)
+    input_issuance_values = merged[columns["issuance_date"]].tolist()
     if CONCESSIONAIRE_INPUT_FOLDER:
         from common.concessionaire_filter import load_concessionaire_vehicles, normalize_vehicle
 
@@ -1050,6 +1059,10 @@ def main() -> int:
             f"using {len(excluded_vehicles):,} vehicle number(s)."
         )
     result = build_vc4_loss(merged, columns, config)
+    if result.empty:
+        result.attrs["evaluated_issuance_months"] = issuance_months_from_values(
+            input_issuance_values
+        )
 
     loss_name = column_name(config, "loss")
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1062,6 +1075,7 @@ def main() -> int:
     pipeline_period = PERIOD_YEAR is not None and PERIOD_MONTH is not None
 
     empty_result = result is None or result.empty
+    evaluated_months = list(result.attrs.get("evaluated_issuance_months") or [])
     if pipeline_period:
         print("-" * 60)
         print(
@@ -1075,8 +1089,7 @@ def main() -> int:
             month=int(PERIOD_MONTH),
         )
     elif empty_result:
-        evaluated = list(result.attrs.get("evaluated_issuance_months") or [])
-        if not evaluated:
+        if not evaluated_months:
             print(
                 "No Loss rows and no evaluable Issuance Date months — "
                 "metrics/S3 skipped."
@@ -1087,7 +1100,7 @@ def main() -> int:
             "No Loss rows — writing empty_filter metrics for evaluated "
             "Issuance Date months (website shows no output):"
         )
-        totals = summarize_empty_filter_months(evaluated)
+        totals = summarize_empty_filter_months(evaluated_months)
     else:
         print("-" * 60)
         print("Monthly totals from Issuance Date:")
