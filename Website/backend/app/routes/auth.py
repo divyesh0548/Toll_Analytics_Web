@@ -114,6 +114,43 @@ def list_users():
     return jsonify({"users": [u.to_dict() for u in users]})
 
 
+@auth_bp.delete("/users/<int:user_id>")
+@roles_required("siteadmin")
+def delete_user(user_id: int):
+    actor = get_current_user()
+    user = db.session.get(User, user_id)
+    if user is None:
+        return jsonify({"error": "User not found"}), 404
+    if user.id == actor.id:
+        return jsonify({"error": "You cannot delete your own account"}), 400
+    if user.role == SITEADMIN_ROLE:
+        return jsonify({"error": "The site-admin account cannot be deleted here"}), 403
+
+    # Keep historical records intact while removing the user's account.
+    from app.models.exception_job import ExceptionJob
+    from app.models.exception_pipeline import (
+        ExceptionPipelineBatch,
+        ExceptionPipelineInputSet,
+    )
+    from app.models.plaza_reference_file import PlazaReferenceFile
+
+    for model, column in (
+        (ExceptionJob, "created_by_user_id"),
+        (ExceptionPipelineBatch, "created_by_user_id"),
+        (ExceptionPipelineInputSet, "created_by_user_id"),
+        (PlazaReferenceFile, "uploaded_by_user_id"),
+    ):
+        db.session.query(model).filter(
+            getattr(model, column) == user.id
+        ).update({column: None}, synchronize_session=False)
+
+    email = user.email
+    db.session.delete(user)
+    db.session.commit()
+    log_ok(f"siteadmin deleted user {email}")
+    return jsonify({"deleted_user_id": user_id})
+
+
 @auth_bp.post("/users")
 @roles_required("siteadmin")
 def create_user():

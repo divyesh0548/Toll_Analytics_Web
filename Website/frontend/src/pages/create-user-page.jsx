@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
-import { ChevronDown, Plus } from 'lucide-react'
+import { ChevronDown, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useToast } from '@/components/toast-provider'
-import { createUser, listUsers } from '@/lib/api'
+import { useAuth } from '@/components/auth-provider'
+import { createUser, deleteUser, listUsers } from '@/lib/api'
 import { cn, formatLocalDateTime } from '@/lib/utils'
 
 const ROLE_OPTIONS = [
@@ -22,9 +23,11 @@ const emptyForm = () => ({
 
 export function CreateUserPage() {
   const { showToast } = useToast()
+  const { user: currentUser } = useAuth()
   const [users, setUsers] = useState([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [deletingUserId, setDeletingUserId] = useState(null)
   const [showCreateForm, setShowCreateForm] = useState(false)
   const [error, setError] = useState('')
   const [formError, setFormError] = useState('')
@@ -74,6 +77,24 @@ export function CreateUserPage() {
     }
   }
 
+  async function handleDelete(user) {
+    const label = user.full_name ? `${user.full_name} (${user.email})` : user.email
+    if (!window.confirm(`Delete the account for ${label}?`)) return
+    setDeletingUserId(user.id)
+    setError('')
+    try {
+      await deleteUser(user.id)
+      showToast('User deleted successfully')
+      await loadUsers()
+    } catch (err) {
+      const message = err.message || 'Could not delete user'
+      setError(message)
+      showToast(message)
+    } finally {
+      setDeletingUserId(null)
+    }
+  }
+
   return (
     <section className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -102,7 +123,7 @@ export function CreateUserPage() {
             <p className="text-body text-muted-foreground">No users yet.</p>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[36rem] border-collapse text-left">
+              <table className="w-full min-w-[40rem] border-collapse text-left">
                 <thead>
                   <tr className="border-b border-border text-small text-muted-foreground">
                     <th className="px-2 py-2 font-medium">Name</th>
@@ -112,6 +133,7 @@ export function CreateUserPage() {
                     <th className="px-2 py-2 font-medium">Temp login</th>
                     <th className="px-2 py-2 font-medium">Email sent</th>
                     <th className="px-2 py-2 font-medium">Created</th>
+                    <th className="px-2 py-2 font-medium">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -124,6 +146,22 @@ export function CreateUserPage() {
                       <td className="px-2 py-2">{user.temp_login ? 'Yes' : 'No'}</td>
                       <td className="px-2 py-2">{user.login_email_sent ? 'Yes' : 'No'}</td>
                       <td className="px-2 py-2">{formatLocalDateTime(user.created_at)}</td>
+                      <td className="px-2 py-2">
+                        {user.role !== 'siteadmin' && user.id !== currentUser?.id ? (
+                          <Button
+                            type="button"
+                            variant="destructive"
+                            size="sm"
+                            disabled={deletingUserId !== null}
+                            onClick={() => handleDelete(user)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            {deletingUserId === user.id ? 'Deleting…' : 'Delete'}
+                          </Button>
+                        ) : (
+                          <span className="text-small text-muted-foreground">Protected</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

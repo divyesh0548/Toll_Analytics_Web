@@ -99,6 +99,12 @@ export function createUser(payload) {
   })
 }
 
+export function deleteUser(userId) {
+  return request(`/api/auth/users/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+  })
+}
+
 export function listCompanies() {
   return request('/api/companies')
 }
