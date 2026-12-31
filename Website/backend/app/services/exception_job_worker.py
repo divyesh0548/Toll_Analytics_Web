@@ -3669,7 +3669,24 @@ def _run_e11_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     plaza = Plaza.query.filter_by(plaza_identifier=job.plaza_identifier).first()
     if plaza is None or not str(plaza.plaza_name or "").strip():
         raise RuntimeError(f"Plaza name not found for {job.plaza_identifier}")
-    entity_name = str(plaza.plaza_name).strip().lower()
+    entity_name = str(plaza.entity_name or "").strip()
+    if not entity_name:
+        entity_map_path = exception_programs_root() / "common" / "plaza_entity_map.json"
+        if entity_map_path.is_file():
+            try:
+                with entity_map_path.open("r", encoding="utf-8") as handle:
+                    entity_map = json.load(handle).get(
+                        "plaza_identifier_to_entity_name",
+                        {},
+                    )
+                entity_name = str(
+                    entity_map.get(job.plaza_identifier, "")
+                ).strip()
+            except (json.JSONDecodeError, OSError):
+                entity_name = ""
+    if not entity_name:
+        entity_name = str(plaza.plaza_name).strip().lower()
+        entity_name = re.sub(r"[\s-]+", "_", entity_name)
     previous_process_name = str(job.process_name or "").strip()
     process_name = f"e11_{job.job_uuid.replace('-', '')[:8]}_{uuid.uuid4().hex[:6]}"
     job.process_name = process_name
