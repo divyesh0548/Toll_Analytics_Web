@@ -61,7 +61,7 @@ EXCEPTION_FILE_MAP = {
 }
 
 # True only previews; it does not change DB metrics or upload files.
-DRY_RUN = True
+DRY_RUN = False
 
 
 def main() -> int:

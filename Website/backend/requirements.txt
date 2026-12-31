@@ -19,3 +19,5 @@ selenium>=4.15.0
 pytesseract>=0.3.10
 Pillow>=10.0.0
 numpy>=1.26.0
+paddlepaddle 
+paddleocr==3.8.0
