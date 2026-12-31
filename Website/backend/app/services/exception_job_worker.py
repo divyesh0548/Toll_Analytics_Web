@@ -1325,11 +1325,20 @@ def _maybe_cleanup_permit_scrape_cache() -> None:
         )
 
 
-def _download_recent_ihmcl_scrape_cache(dest_dir: Path) -> int:
+def _download_recent_ihmcl_scrape_cache(
+    dest_dir: Path,
+    *,
+    progress_callback=None,
+) -> int:
     """Stage shared cache entries and recent legacy E05 output files locally."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
     cache_objects = list_ihmcl_scrape_cache_objects()
+    if progress_callback is not None:
+        progress_callback(
+            f"found {len(cache_objects):,} shared IHMCL cache file(s); "
+            "indexing them"
+        )
     _track_ihmcl_scrape_cache_objects(cache_objects)
     for index, item in enumerate(cache_objects):
         key = str(item.get("Key") or "")
@@ -1338,6 +1347,10 @@ def _download_recent_ihmcl_scrape_cache(dest_dir: Path) -> int:
         filename = shorten_local_filename(
             f"shared_{index:06d}_{Path(key).name}"
         )
+        if progress_callback is not None:
+            progress_callback(
+                f"shared IHMCL cache {index + 1}/{len(cache_objects)}: {filename}"
+            )
         download_to_path(key, dest_dir / filename)
         count += 1
 
@@ -1362,7 +1375,11 @@ def _download_recent_ihmcl_scrape_cache(dest_dir: Path) -> int:
     )
     # End the read transaction before downloading these potentially large files.
     db.session.commit()
-    for row in legacy_rows:
+    if progress_callback is not None:
+        progress_callback(
+            f"found {len(legacy_rows):,} legacy IHMCL output file(s); staging them"
+        )
+    for index, row in enumerate(legacy_rows, start=1):
         created_at = row.created_at
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
@@ -1370,6 +1387,10 @@ def _download_recent_ihmcl_scrape_cache(dest_dir: Path) -> int:
             f"job_{created_at.strftime('%Y%m%d%H%M%S')}_{row.id}_"
             f"{row.original_file_name}"
         )
+        if progress_callback is not None:
+            progress_callback(
+                f"legacy IHMCL output {index}/{len(legacy_rows)}: {filename}"
+            )
         download_to_path(row.s3_key, dest_dir / filename)
         count += 1
     logger.info("Staged %s recent IHMCL scrape cache file(s)", count)
@@ -2862,7 +2883,22 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     ):
         folder.mkdir(parents=True, exist_ok=True)
 
-    lifecycle_paths = _download_slot_files(job, "lifecycle", lifecycle_dir)
+    def report_download_progress(message: str) -> None:
+        logger.info("E05 job %s: %s", job.job_uuid, message)
+        current_job = db.session.get(ExceptionJob, job.id) or job
+        current_job.progress_message = message
+        current_job.updated_at = _utc_now()
+        db.session.commit()
+
+    report_download_progress("Downloading E05 lifecycle inputs…")
+    lifecycle_paths = _download_slot_files(
+        job,
+        "lifecycle",
+        lifecycle_dir,
+        progress_callback=lambda index, total, name: report_download_progress(
+            f"Downloading E05 lifecycle input {index}/{total}: {name}"
+        ),
+    )
     if not lifecycle_paths:
         raise RuntimeError("No lifecycle / ETC file on this E05 job.")
     logger.info(
@@ -2872,7 +2908,15 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         [path.name for path in lifecycle_paths],
     )
 
-    rates_paths = _download_slot_files(job, "rates", rates_dir)
+    report_download_progress("Downloading E05 rates workbook…")
+    rates_paths = _download_slot_files(
+        job,
+        "rates",
+        rates_dir,
+        progress_callback=lambda index, total, name: report_download_progress(
+            f"Downloading E05 rates workbook {index}/{total}: {name}"
+        ),
+    )
     if not rates_paths:
         raise RuntimeError(
             "No Rates workbook on this E05 job. Select an existing plaza Rates "
@@ -2880,16 +2924,38 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         )
     rates_dest = rates_paths[0]
 
-    ihmcl_paths = _download_slot_files(job, "ihmcl", ihmcl_dir)
+    report_download_progress("Downloading E05 uploaded IHMCL data…")
+    ihmcl_paths = _download_slot_files(
+        job,
+        "ihmcl",
+        ihmcl_dir,
+        progress_callback=lambda index, total, name: report_download_progress(
+            f"Downloading E05 uploaded IHMCL file {index}/{total}: {name}"
+        ),
+    )
     ihmcl_dest = ihmcl_paths[0] if ihmcl_paths else None
-    _download_recent_ihmcl_scrape_cache(ihmcl_cache_dir)
+    report_download_progress("Listing shared IHMCL cache files (180-day retention)…")
+    _download_recent_ihmcl_scrape_cache(
+        ihmcl_cache_dir,
+        progress_callback=lambda message: report_download_progress(
+            f"Downloading E05 {message}"
+        ),
+    )
     if ihmcl_dest is None and scrape_mode not in {"live", "export"}:
         raise RuntimeError(
             "No scraped IHMCL file. Upload one, or Start with live scrape / "
             "download vehicles."
         )
 
-    invalid_paths = _download_slot_files(job, "invalid_table", vil_output_dir)
+    report_download_progress("Downloading E05 pipeline invalid-table input…")
+    invalid_paths = _download_slot_files(
+        job,
+        "invalid_table",
+        vil_output_dir,
+        progress_callback=lambda index, total, name: report_download_progress(
+            f"Downloading E05 invalid-table file {index}/{total}: {name}"
+        ),
+    )
     if invalid_paths:
         invalid_dest = invalid_paths[0]
         vil_combined = "Reused pipeline invalid_table.csv from Valid/Invalid Lookup."
@@ -3090,7 +3156,13 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     return process_dir, child
 
 
-def _download_slot_files(job: ExceptionJob, slot: str, dest_dir: Path) -> list[Path]:
+def _download_slot_files(
+    job: ExceptionJob,
+    slot: str,
+    dest_dir: Path,
+    *,
+    progress_callback=None,
+) -> list[Path]:
     """Download all job files for a slot into dest_dir; return local paths."""
     files = (
         ExceptionJobFile.query.filter_by(job_id=job.id, slot=slot)
@@ -3102,7 +3174,7 @@ def _download_slot_files(job: ExceptionJob, slot: str, dest_dir: Path) -> list[P
     dest_dir.mkdir(parents=True, exist_ok=True)
     used_names: set[str] = set()
     paths: list[Path] = []
-    for row in files:
+    for index, row in enumerate(files, start=1):
         base_name = shorten_local_filename(Path(row.original_file_name).name)
         if base_name.lower() in used_names:
             stem = Path(base_name).stem[:40]
@@ -3110,6 +3182,8 @@ def _download_slot_files(job: ExceptionJob, slot: str, dest_dir: Path) -> list[P
             base_name = f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
         used_names.add(base_name.lower())
         dest = dest_dir / base_name
+        if progress_callback is not None:
+            progress_callback(index, len(files), base_name)
         paths.append(download_to_path(row.s3_key, dest))
     return paths
 

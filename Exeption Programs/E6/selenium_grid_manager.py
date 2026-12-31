@@ -127,38 +127,42 @@ def start_managed_nodes(
     sessions = max(1, int(max_sessions or 1))
     started_nodes = []
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-    for index in range(1, node_count + 1):
-        node_name = f"auto-chrome-node-{timestamp}-{index}"
-        print(
-            f"Starting Chrome node: {node_name} (max_sessions={sessions})",
-            flush=True,
-        )
-        run_docker_command(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--name",
-                node_name,
-                "--network",
-                network,
-                "--shm-size",
-                "2g",
-                "-e",
-                f"SE_EVENT_BUS_HOST={hub_name}",
-                "-e",
-                "SE_EVENT_BUS_PUBLISH_PORT=4442",
-                "-e",
-                "SE_EVENT_BUS_SUBSCRIBE_PORT=4443",
-                "-e",
-                f"SE_NODE_MAX_SESSIONS={sessions}",
-                "-e",
-                "SE_NODE_OVERRIDE_MAX_SESSIONS=true",
-                node_image,
-            ],
-            check=True,
-        )
-        started_nodes.append(node_name)
+    try:
+        for index in range(1, node_count + 1):
+            node_name = f"auto-chrome-node-{timestamp}-{index}"
+            print(
+                f"Starting Chrome node: {node_name} (max_sessions={sessions})",
+                flush=True,
+            )
+            run_docker_command(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    node_name,
+                    "--network",
+                    network,
+                    "--shm-size",
+                    "2g",
+                    "-e",
+                    f"SE_EVENT_BUS_HOST={hub_name}",
+                    "-e",
+                    "SE_EVENT_BUS_PUBLISH_PORT=4442",
+                    "-e",
+                    "SE_EVENT_BUS_SUBSCRIBE_PORT=4443",
+                    "-e",
+                    f"SE_NODE_MAX_SESSIONS={sessions}",
+                    "-e",
+                    "SE_NODE_OVERRIDE_MAX_SESSIONS=true",
+                    node_image,
+                ],
+                check=True,
+            )
+            started_nodes.append(node_name)
+    except Exception:
+        stop_managed_nodes(started_nodes)
+        raise
     return started_nodes
 
 

@@ -6,15 +6,17 @@ Not plaza-specific. A vehicle saved here is reused for every plaza.
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 PERMIT_TYPE = "Permit Type"
 PERMIT_NO = "Permit/Authorization No"
 PERMIT_VALIDITY = "Permit Validity"
 VEHICLE_COL = "Veh Reg No"
-PERMIT_CACHE_RETENTION_DAYS = 10
+PERMIT_CACHE_RETENTION_DAYS = 180
 _USEFUL_SKIP = {"", "none", "nan", "null", "na", "nat", "-"}
 _INSERT_CHUNK = 500
+_UPSERT_ATTEMPTS = 5
 
 
 def _load_dotenv_files() -> None:
@@ -83,6 +85,7 @@ def upsert_permit_rows(rows: list[tuple]) -> int:
     if not rows:
         return 0
     _load_dotenv_files()
+    import psycopg2
     from psycopg2.extras import execute_values
 
     sql = """
@@ -94,37 +97,70 @@ def upsert_permit_rows(rows: list[tuple]) -> int:
             scraped_at
         ) VALUES %s
         ON CONFLICT (vehicle_reg_no) DO UPDATE SET
-            permit_type = EXCLUDED.permit_type,
-            permit_authorization_no = EXCLUDED.permit_authorization_no,
-            permit_validity = EXCLUDED.permit_validity,
+            permit_type = COALESCE(
+                NULLIF(EXCLUDED.permit_type, ''), permit_scrape_cache.permit_type
+            ),
+            permit_authorization_no = COALESCE(
+                NULLIF(EXCLUDED.permit_authorization_no, ''),
+                permit_scrape_cache.permit_authorization_no
+            ),
+            permit_validity = COALESCE(
+                NULLIF(EXCLUDED.permit_validity, ''), permit_scrape_cache.permit_validity
+            ),
             scraped_at = EXCLUDED.scraped_at
     """
-    written = 0
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            for start in range(0, len(rows), _INSERT_CHUNK):
-                chunk = rows[start : start + _INSERT_CHUNK]
-                execute_values(cur, sql, chunk)
-                written += len(chunk)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    return written
+    last_error: Exception | None = None
+    for attempt in range(1, _UPSERT_ATTEMPTS + 1):
+        written = 0
+        conn = None
+        try:
+            conn = _connect()
+            with conn.cursor() as cur:
+                for start in range(0, len(rows), _INSERT_CHUNK):
+                    chunk = rows[start : start + _INSERT_CHUNK]
+                    execute_values(cur, sql, chunk)
+                    written += len(chunk)
+            conn.commit()
+            return written
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+            last_error = exc
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if attempt < _UPSERT_ATTEMPTS:
+                delay = min(2 ** (attempt - 1), 8)
+                print(
+                    f"WARNING permit cache DB write attempt {attempt}/"
+                    f"{_UPSERT_ATTEMPTS} failed; retrying in {delay}s: {exc}",
+                    flush=True,
+                )
+                time.sleep(delay)
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    raise RuntimeError(
+        f"Permit cache DB write failed after {_UPSERT_ATTEMPTS} attempts: "
+        f"{last_error}"
+    ) from last_error
 
 
 def upsert_permit_frame(frame, vehicle_col: str) -> int:
     rows = rows_from_frame(frame, vehicle_col)
     if not rows:
         return 0
-    try:
-        count = upsert_permit_rows(rows)
-    except Exception as exc:  # noqa: BLE001
-        print(f"WARNING permit DB save failed: {exc}", flush=True)
-        return -1
+    count = upsert_permit_rows(rows)
     if count:
         print(f"Saved {count:,} permit row(s) to the shared database.", flush=True)
     return count

@@ -1,4 +1,5 @@
 import threading
+import os
 import time
 import pandas as pd
 from selenium import webdriver
@@ -8,14 +9,11 @@ from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, WebDriverException
-import psycopg2
 import requests
 import io
 import numpy as np
 from ocr_module import extract_text, special_character_remover
-from psycopg2 import extras
-from typing import Tuple
-from config import DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER, SELENIUM_PROCESSING, SELENIUM_REMOTE_URL
+from config import SELENIUM_PROCESSING, SELENIUM_REMOTE_URL
 from selenium_grid_manager import assert_grid_ready
 from vehicle_number_utils import is_vehicle_number_eligible, normalize_vehicle_number
 from PIL import Image
@@ -24,8 +22,9 @@ URL = "https://parivahan.gov.in/"
 WAIT_TIME = 30
 ELEMENT_WAIT = 15
 
-# Temporary switch: set to True to use the checkpostmaster lookup phase.
-CHECK_CHECKPOSTMASTER_TABLE = True
+# Standalone input settings. Edit these values instead of passing command-line arguments.
+INPUT_FILE_PATH = r"C:\Divyesh\NHIT Web Scraping\test.xlsx"
+INPUT_SHEET_NAME = "Sheet1"  # Used only when INPUT_FILE_PATH is an Excel file.
 
 CAPTCHA_SELECTOR = "#captcha_image img"        # stable wrapper + img
 REFRESH_SELECTOR = "#captcha_image_btn"        # the circular-arrow button
@@ -35,7 +34,8 @@ _thread_remote_url = threading.local()
 # The E06 worker imports this module through this stable interface when the
 # file is installed as web_scrap_for_permit.py.
 PERMIT_FIELDS = ["Permit Type", "Permit/Authorization No", "Permit Validity"]
-SCRAPE_HEADLESS = True
+# Permit scraping is intentionally always headed for debugging/monitoring.
+SCRAPE_HEADLESS = False
 
 
 def apply_scrape_settings(scrape_cfg=None):
@@ -53,64 +53,9 @@ def apply_scrape_settings(scrape_cfg=None):
         SELENIUM_PROCESSING = bool(cfg["use_grid"])
     if cfg.get("selenium_remote_url"):
         SELENIUM_REMOTE_URL = str(cfg["selenium_remote_url"]).strip()
-    if cfg.get("headless") is not None:
-        SCRAPE_HEADLESS = bool(cfg["headless"])
+    # Ignore any external headless setting. This program must remain headed.
+    SCRAPE_HEADLESS = False
 
-
-def get_db_connection():
-    """Create and return a PostgreSQL database connection"""
-    try:
-        conn = psycopg2.connect(
-            host=DB_HOST,
-            port=DB_PORT,
-            database=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD
-        )
-        print("[DB] Connection established")
-        return conn
-    except psycopg2.Error as e:
-        print(f"[DB-ERROR] Error connecting to database: {e}")
-        return None
-
-def check_and_restore_db_connection(conn):
-    """
-    Check if connection is still open. If closed, reconnect.
-    
-    Args:
-        conn: PostgreSQL connection object
-        
-    Returns:
-        conn: Open PostgreSQL connection (new if old one was closed)
-    """
-    if conn is None:
-        print("[DB] Connection is None, creating new connection...")
-        return get_db_connection()
-    
-    try:
-        # Try to execute a simple query to check if connection is alive
-        with conn.cursor() as cursor:
-            cursor.execute("SELECT 1")
-        print("[DB] Connection is healthy")
-        return conn
-    except (psycopg2.InterfaceError, psycopg2.OperationalError) as e:
-        print(f"[DB-WARNING] Connection closed ({e}), reconnecting...")
-        try:
-            conn.close()
-        except:
-            pass
-        
-        # Try to reconnect
-        new_conn = get_db_connection()
-        if new_conn:
-            print("[DB] Successfully reconnected to database")
-            return new_conn
-        else:
-            print("[DB-ERROR] Could not reconnect to database")
-            return None
-    except Exception as e:
-        print(f"[DB-ERROR] Error checking connection: {e}")
-        return conn
 
 def setup_driver(remote_url=None):
     if remote_url is None:
@@ -118,9 +63,7 @@ def setup_driver(remote_url=None):
     try:
         options = webdriver.ChromeOptions()
 
-        if SCRAPE_HEADLESS or (
-            sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or "").strip()
-        ):
+        if SCRAPE_HEADLESS:
             options.add_argument("--headless=new")
         
         # Keep the browser headed and allow the site to load images/popups.
@@ -924,88 +867,6 @@ def restart_browser_and_continue(driver):
     print("[OK] Browser restarted successfully")
     return new_driver, new_wait
 
-def insert_vehicle_to_checkpost(cursor, veh_reg_no, weight):
-    """Insert or update a single vehicle record into appropriate table based on weight.
-    
-    - If weight is zero: skip the capacity_vehicle_numbers table
-    - For other weights < 100: Insert/Update into capacity_vehicle_numbers table
-    - If weight >= 100: Insert/Update into checkpostmaster table
-    
-    If vehicle exists in checkpostmaster, update its weight.
-    If vehicle exists in the target table, update its weight.
-    Otherwise, insert new record.
-    
-    Returns: (success: bool, message: str, table_name: str)
-    """
-    try:
-        # Convert weight to float and validate
-        try:
-            weight_value = float(weight)
-        except (TypeError, ValueError):
-            return False, f"Invalid weight: {weight}", None
-
-        # First, check if vehicle exists in checkpostmaster (regardless of target table)
-        check_checkpost_query = """
-        SELECT COUNT(*) as count
-        FROM checkpostmaster
-        WHERE "Unique Vehicle Number" = %s
-        """
-        cursor.execute(check_checkpost_query, (veh_reg_no,))
-        checkpost_result = cursor.fetchone()
-        exists_in_checkpost = checkpost_result[0] > 0
-
-        # Determine which table to use based on weight
-        if weight_value < 100:
-            table_name = "capacity_vehicle_numbers"
-        else:
-            table_name = "checkpostmaster"
-
-        # If vehicle exists in checkpostmaster, always update checkpostmaster
-        if exists_in_checkpost:
-            update_query = """
-            UPDATE checkpostmaster
-            SET weight = %s
-            WHERE "Unique Vehicle Number" = %s
-            """
-            cursor.execute(update_query, (weight_value, veh_reg_no))
-            return True, f"Updated weight in checkpostmaster", "checkpostmaster"
-
-        if weight_value == 0:
-            return False, "Skipped capacity_vehicle_numbers because weight is zero", None
-
-        # Check if vehicle already exists in the target table
-        check_query = f"""
-        SELECT COUNT(*) as count
-        FROM {table_name}
-        WHERE "Unique Vehicle Number" = %s
-        """
-        cursor.execute(check_query, (veh_reg_no,))
-        result = cursor.fetchone()
-
-        if result[0] > 0:
-            # Update existing record
-            update_query = f"""
-            UPDATE {table_name}
-            SET weight = %s
-            WHERE "Unique Vehicle Number" = %s
-            """
-            cursor.execute(update_query, (weight_value, veh_reg_no))
-            return True, f"Updated weight in {table_name}", table_name
-        else:
-            # Insert new vehicle into the appropriate table
-            insert_query = f"""
-            INSERT INTO {table_name}
-            ("Unique Vehicle Number", "weight")
-            VALUES (%s, %s)
-            """
-            cursor.execute(insert_query, (veh_reg_no, weight_value))
-            return True, f"Added successfully to {table_name}", table_name
-
-    except psycopg2.Error as e:
-        return False, f"Database error: {e}", None
-    except Exception as e:
-        return False, f"Error: {e}", None
-
 def process_single_vehicle(driver, wait, vehicle_no, idx, df):
     """Process a single vehicle - extract weight only."""
     max_retries = 5
@@ -1198,346 +1059,6 @@ def process_single_vehicle(driver, wait, vehicle_no, idx, df):
     df.at[idx, "Weight"] = "Error - Max Retries"
     return driver, wait, False
 
-def check_vehicle_in_database(cursor, vehicle_no, table_name):
-    """Check if vehicle exists in database table and return weight if found."""
-    try:
-        query = f"""
-        SELECT weight
-        FROM {table_name}
-        WHERE "Unique Vehicle Number" = %s
-        """
-        cursor.execute(query, (vehicle_no,))
-        result = cursor.fetchone()
-        if result:
-            return result[0]  # Return weight
-        return None
-    except psycopg2.Error as e:
-        print(f"[DB-ERROR] Error checking {table_name} for {vehicle_no}: {e}")
-        return None
-
-def scrape_vehicle_weights_chhattisgarh(
-    df_input,
-    skip_db_phases=False,
-    remote_url=SELENIUM_REMOTE_URL if SELENIUM_PROCESSING else None,
-    check_checkpostmaster=CHECK_CHECKPOSTMASTER_TABLE,
-    ):
-    """
-    Vehicle weight lookup and scraping (Chhattisgarh web UI only).
-    
-    DB phases match scrape_vehicle_weights (default): checkpostmaster, then capacity_vehicle_numbers.
-    Web scraping uses the Chhattisgarh browser flow (process_single_vehicle / navigate_to_tax_page).
-    
-    skip_db_phases: if True, skip DB steps (caller already ran parallel_prefetch_vehicle_db_weights).
-    remote_url: defaults to the configured browser mode. Pass a URL to select a Grid
-    explicitly or None to use local Chrome.
-    check_checkpostmaster: if False, skip the checkpostmaster lookup phase.
-    """
-    print("=" * 80)
-    print("STARTING VEHICLE WEIGHT LOOKUP AND SCRAPING (CHHATTISGARH)")
-    print("=" * 80)
-    if remote_url:
-        print(f"Selenium Grid remote URL: {remote_url}")
-
-    _thread_remote_url.value = remote_url
-    try:
-        return _scrape_vehicle_weights_chhattisgarh_impl(
-            df_input,
-            skip_db_phases,
-            check_checkpostmaster,
-        )
-    finally:
-        _thread_remote_url.value = None
-
-def _scrape_vehicle_weights_chhattisgarh_impl(
-    df_input,
-    skip_db_phases=False,
-    check_checkpostmaster=CHECK_CHECKPOSTMASTER_TABLE,
-    ):
-    # Make a copy to avoid modifying the original
-    df = df_input.copy()
-
-    # Find vehicle number column (flexible naming)
-    veh_col = None
-    for col in df.columns:
-        if 'veh' in col.lower() and 'reg' in col.lower():
-            veh_col = col
-            break
-    
-    if veh_col is None:
-        print("[ERROR] Could not find vehicle number column in dataframe")
-        return df
-
-    if "Weight" not in df.columns:
-        df["Weight"] = ""
-
-    df[veh_col] = df[veh_col].apply(normalize_vehicle_number)
-    invalid_vehicle_mask = ~df[veh_col].apply(is_vehicle_number_eligible)
-    invalid_vehicle_count = int(invalid_vehicle_mask.sum())
-    if invalid_vehicle_count:
-        print(
-            f"[INFO] Skipping {invalid_vehicle_count} vehicle numbers outside eligible length range "
-            f"after cleanup (allowed lengths: 8, 9, 10)"
-        )
-
-    print(f"Total vehicles to process: {len(df)}")
-
-    if len(df) == 0:
-        print("No vehicles to process.")
-        return df
-
-    # Connect to database
-    conn = get_db_connection()
-    if not conn:
-        print("[ERROR] Could not connect to database")
-        return df
-
-    def _cell_is_checkpostmaster_weight(w):
-        if pd.isna(w):
-            return False
-        s = str(w).strip()
-        return bool(s) and s.lower() != "nan" and s != "-"
-
-    checkpostmaster_total = 0
-    capacity_total = 0
-
-    if not skip_db_phases:
-        cursor = conn.cursor()
-
-        if check_checkpostmaster:
-            print("\n" + "="*80)
-            print("STEP 1: Checking checkpostmaster table...")
-            print("="*80)
-
-            for idx, row in df.iterrows():
-                vehicle_no = normalize_vehicle_number(row[veh_col])
-                if not vehicle_no or not is_vehicle_number_eligible(vehicle_no):
-                    continue
-                current_weight = df.at[idx, "Weight"]
-                if current_weight and str(current_weight).strip() and str(current_weight) != 'nan':
-                    continue
-
-                weight = check_vehicle_in_database(cursor, vehicle_no, "checkpostmaster")
-                if weight is not None:
-                    df.at[idx, "Weight"] = str(weight)
-                    print(f"  [FOUND] {vehicle_no}: Weight = {weight} (from checkpostmaster)")
-
-            checkpostmaster_total = sum(
-                1 for idx in df.index if _cell_is_checkpostmaster_weight(df.at[idx, "Weight"])
-            )
-            print(f"Found {checkpostmaster_total} vehicles in checkpostmaster table")
-        else:
-            print("\n" + "="*80)
-            print("STEP 1: Skipping checkpostmaster table lookup (disabled by boolean)")
-            print("="*80)
-
-        print("\n" + "="*80)
-        print("STEP 2: Checking capacity_vehicle_numbers table for remaining vehicles...")
-        print("="*80)
-
-        for idx, row in df.iterrows():
-            current_weight = df.at[idx, "Weight"]
-            if current_weight and str(current_weight).strip() and str(current_weight) != 'nan':
-                continue
-
-            vehicle_no = normalize_vehicle_number(row[veh_col])
-            if not vehicle_no or not is_vehicle_number_eligible(vehicle_no):
-                continue
-
-            exists = check_vehicle_in_database(cursor, vehicle_no, "capacity_vehicle_numbers")
-            if exists is not None:
-                df.at[idx, "Weight"] = "-"
-                print(f"  [FOUND] {vehicle_no}: Marked as '-' (found in capacity_vehicle_numbers)")
-
-        capacity_total = sum(
-            1 for idx in df.index if str(df.at[idx, "Weight"]).strip() == "-"
-        )
-        print(f"Found {capacity_total} vehicles in capacity_vehicle_numbers table")
-    else:
-        print("\n" + "="*80)
-        print("STEP 1–2: Skipped (DB phases already done by caller)")
-        print("="*80)
-        checkpostmaster_total = sum(
-            1 for idx in df.index if _cell_is_checkpostmaster_weight(df.at[idx, "Weight"])
-        )
-        print(f"Found {checkpostmaster_total} vehicles in checkpostmaster table (pre-filled)")
-        capacity_total = sum(
-            1 for idx in df.index if str(df.at[idx, "Weight"]).strip() == "-"
-        )
-        print(f"Found {capacity_total} vehicles in capacity_vehicle_numbers table (pre-filled)")
-
-    # STEP 3: Web scrape remaining vehicles (those without weight; excludes capacity "-")
-    def is_empty_weight(weight):
-        if pd.isna(weight):
-            return True
-        weight_str = str(weight).strip()
-        return weight_str == "" or weight_str == "nan"
-    
-    # Filter vehicles that need scraping (empty weight)
-    remaining_mask = df["Weight"].apply(is_empty_weight)
-    remaining_df = df[remaining_mask].copy()
-    remaining_count = len(remaining_df)
-    
-    # Also filter out rows with invalid vehicle numbers
-    if remaining_count > 0:
-        valid_vehicle_mask = remaining_df[veh_col].apply(
-            lambda x: is_vehicle_number_eligible(x)
-        )
-        remaining_df = remaining_df[valid_vehicle_mask].copy()
-        remaining_count = len(remaining_df)
-    
-    # Debug: Print info if no vehicles to scrape
-    if remaining_count == 0:
-        print(f"\n[DEBUG] No vehicles to scrape. Checking Weight column values...")
-        weight_values = df["Weight"].value_counts()
-        print(f"  Weight column value counts:\n{weight_values}")
-        print(f"  Total rows in df: {len(df)}")
-        print(f"  Weight column sample (first 5): {df['Weight'].head().tolist()}")
-        print(f"  Vehicles with empty weight (should be scraped): {df['Weight'].apply(is_empty_weight).sum()}")
-    
-    # Initialize counters for summary (outside if block)
-    scraped_count = 0
-    db_added_count = 0
-    db_updated_count = 0
-    checkpostmaster_added = 0
-    checkpostmaster_updated = 0
-    capacity_added = 0
-    
-    print("\n" + "="*80)
-    print(f"STEP 3: Web scraping {remaining_count} remaining vehicles...")
-    print("="*80)
-    
-    if remaining_count > 0:
-        # Start browser
-        driver = setup_driver()
-        if not driver:
-            print("[ERROR] Could not start browser — skipping web scraping")
-            conn.close()
-            return df
-
-        wait = WebDriverWait(driver, WAIT_TIME)
-
-        # Navigate to tax page with retry logic
-        print("Navigating to tax page...")
-        max_nav_attempts = 5
-        nav_success = False
-
-        for nav_attempt in range(1, max_nav_attempts + 1):
-            print(f"[Attempt {nav_attempt}/{max_nav_attempts}] Navigating to tax page...")
-            
-            if navigate_to_tax_page(driver, wait):
-                nav_success = True
-                print("[OK] Navigation successful")
-                break
-
-            if nav_attempt < max_nav_attempts:
-                print("Restarting browser and retrying...")
-                try:
-                    driver.quit()
-                except:
-                    pass
-                time.sleep(5)
-                driver = setup_driver()
-                if not driver:
-                    break
-                wait = WebDriverWait(driver, WAIT_TIME)
-
-        if not nav_success:
-            print("[ERROR] Could not navigate to tax page — skipping web scraping")
-            driver.quit()
-            conn.close()
-            return df
-
-        # Process remaining vehicles
-        start_time = time.perf_counter()
-
-        for remaining_idx, row in remaining_df.iterrows():
-            vehicle_no = normalize_vehicle_number(row[veh_col])
-            if not vehicle_no or not is_vehicle_number_eligible(vehicle_no):
-                continue
-
-            # Process single vehicle (use remaining_df index)
-            driver, wait, success = process_single_vehicle(driver, wait, vehicle_no, remaining_idx, remaining_df)
-
-            weight = remaining_df.at[remaining_idx, "Weight"]
-            # Always copy into main df (weights, N/A, errors) for result file / S3 output
-            df.at[remaining_idx, "Weight"] = weight
-
-            if success:
-                scraped_count += 1
-
-                # Store in database if weight is valid
-                if weight and weight not in ["N/A", "Error", "Error - Input Not Found",
-                                             "Error - Browser Restart Failed", "Error - Max Retries", "-"]:
-                    try:
-                        # Check and restore connection if needed
-                        conn = check_and_restore_db_connection(conn)
-                        if conn is None:
-                            continue
-                        
-                        cursor = conn.cursor()
-                        success_insert, message, table_name = insert_vehicle_to_checkpost(cursor, vehicle_no, weight)
-                        conn.commit()
-                        
-                        if success_insert:
-                            # Check if it was an update or insert based on message
-                            if "Updated" in message:
-                                db_updated_count += 1
-                                if table_name == "checkpostmaster":
-                                    checkpostmaster_updated += 1
-                            else:
-                                db_added_count += 1
-                                if table_name == "checkpostmaster":
-                                    checkpostmaster_added += 1
-                                elif table_name == "capacity_vehicle_numbers":
-                                    capacity_added += 1
-                            print(f"[DB-OK] {vehicle_no}: {message}")
-                        else:
-                            # Even if insert failed (e.g., already exists), log it
-                            print(f"[DB-INFO] {vehicle_no}: {message}")
-                    except Exception as e:
-                        print(f"[DB-ERROR] {vehicle_no}: {e}")
-                        try:
-                            conn.rollback()
-                        except:
-                            pass
-
-                print(f"Progress: {scraped_count}/{remaining_count} scraped | {db_added_count} added, {db_updated_count} updated in DB")
-            
-            time.sleep(1)
-
-        driver.quit()
-        
-        # Calculate execution time
-        elapsed = time.perf_counter() - start_time
-        hrs = int(elapsed // 3600)
-        mins = int((elapsed % 3600) // 60)
-        secs = int(elapsed % 60)
-        print(f"\nWeb scraping completed in {hrs:02d}:{mins:02d}:{secs:02d}")
-
-    # Close database connection
-    if conn:
-        try:
-            conn.close()
-            print("[DB] Database connection closed")
-        except:
-            pass
-
-    # Summary
-    print("\n" + "="*80)
-    print("PROCESSING COMPLETE")
-    print("="*80)
-    print(f"Total vehicles processed: {len(df)}")
-    print(f"Found in checkpostmaster: {checkpostmaster_total}")
-    print(f"Found in capacity_vehicle_numbers: {capacity_total}")
-    print(f"Web scraped: {scraped_count}")
-    print(f"Added to checkpostmaster: {checkpostmaster_added}")
-    print(f"Updated in checkpostmaster: {checkpostmaster_updated}")
-    print(f"Added to capacity_vehicle_numbers: {capacity_added}")
-    print("="*80)
-
-    return df
-
-
 def _resolve_permit_vehicle_column(df, vehicle_column=None):
     if vehicle_column and vehicle_column in df.columns:
         return vehicle_column
@@ -1565,6 +1086,13 @@ def scrape_vehicle_details_for_permit(
     The selected plaza remains part of the E06 job/rates context; Parivahan's
     Checkpost Tax lookup itself is state/service based and has no plaza field.
     """
+    if not scrape_cfg:
+        try:
+            from common.selenium_scrape_config import load_selenium_scrape_config
+
+            scrape_cfg = load_selenium_scrape_config(program="E6")
+        except Exception:
+            scrape_cfg = {}
     apply_scrape_settings(scrape_cfg)
     if df_input is None:
         return pd.DataFrame(columns=[*(PERMIT_FIELDS)])
@@ -1596,7 +1124,44 @@ def scrape_vehicle_details_for_permit(
     remote_url = SELENIUM_REMOTE_URL if SELENIUM_PROCESSING else None
     _thread_remote_url.value = remote_url
     driver = None
+    managed_nodes = []
     try:
+        if remote_url and bool(scrape_cfg.get("auto_manage_nodes", False)):
+            from selenium_grid_manager import (
+                start_managed_nodes,
+                wait_for_grid_ready,
+            )
+
+            node_count = max(1, int(scrape_cfg.get("max_nodes", 1) or 1))
+            max_sessions = max(
+                1,
+                int(scrape_cfg.get("max_concurrency", 1) or 1),
+            )
+            hub_name = str(
+                scrape_cfg.get("selenium_hub_container") or "selenium-hub"
+            )
+            network = str(scrape_cfg.get("selenium_network") or "selenium-grid")
+            node_image = str(
+                scrape_cfg.get("selenium_node_image")
+                or "selenium/node-chrome:latest"
+            )
+            print(
+                f"[E06 permit] Auto-starting {node_count} Grid node(s) "
+                f"with max_sessions={max_sessions} each",
+                flush=True,
+            )
+            managed_nodes = start_managed_nodes(
+                node_count,
+                hub_name=hub_name,
+                network=network,
+                node_image=node_image,
+                max_sessions=max_sessions,
+            )
+            wait_for_grid_ready(
+                remote_url,
+                timeout_seconds=max(180, 25 * node_count),
+                min_nodes=node_count,
+            )
         driver = setup_driver(remote_url=remote_url)
         if not driver:
             raise RuntimeError("Could not start Chrome for E06 permit scraping.")
@@ -1650,6 +1215,16 @@ def scrape_vehicle_details_for_permit(
                 driver.quit()
             except Exception:
                 pass
+        if managed_nodes:
+            try:
+                from selenium_grid_manager import stop_managed_nodes
+
+                stop_managed_nodes(managed_nodes)
+            except Exception as exc:
+                print(
+                    f"[E06 permit] Could not stop auto-managed Grid nodes: {exc}",
+                    flush=True,
+                )
         _thread_remote_url.value = None
 
     if not had_weight_column:
@@ -1658,14 +1233,8 @@ def scrape_vehicle_details_for_permit(
 
 # Example usage when running standalone
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Look up vehicle weights and update a CSV or Excel input in place.")
-    parser.add_argument("workbook", nargs="?", default="CHeckpost Aroli jul to nov.csv", help="CSV or Excel file to update")
-    parser.add_argument("--sheet", default="Sheet1", help="Worksheet containing vehicle registration numbers")
-    args = parser.parse_args()
-    EXCEL_PATH = args.workbook
-    SHEET_NAME = args.sheet
+    EXCEL_PATH = INPUT_FILE_PATH
+    SHEET_NAME = INPUT_SHEET_NAME
 
     is_csv_input = EXCEL_PATH.lower().endswith(".csv")
     if is_csv_input:
@@ -1675,8 +1244,8 @@ if __name__ == "__main__":
         df_not_found = pd.read_excel(EXCEL_PATH, sheet_name=SHEET_NAME, dtype=str)
         print(f"Loaded {len(df_not_found)} vehicles from Excel sheet '{SHEET_NAME}'")
 
-    # Scrape weights and update database immediately
-    df_updated = scrape_vehicle_weights_chhattisgarh(df_not_found)
+    # Scrape permit details only. This flow does not query or update DB tables.
+    df_updated = scrape_vehicle_details_for_permit(df_not_found)
 
     if is_csv_input:
         df_updated.to_csv(EXCEL_PATH, index=False)

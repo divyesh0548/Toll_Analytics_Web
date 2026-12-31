@@ -1449,8 +1449,6 @@ def scrape_permit_for_etc(
             _canonical_permit_cache_frame(frame, config.get("columns") or {})
             for frame in cache_delta_frames
         ]
-        for frame in canonical_frames:
-            upsert_permit_frame(frame, "Veh Reg No")
         if cache_dir is not None:
             cache_dir.mkdir(parents=True, exist_ok=True)
             cache_delta = pd.concat(
@@ -1475,6 +1473,12 @@ def scrape_permit_for_etc(
                 f"Wrote {len(cache_delta):,} permit cache row(s): {delta_path}",
                 flush=True,
             )
+        # Persist the shared DB cache after writing the local delta. If a
+        # transient DB outage remains after the store's retry cycle, the
+        # website worker can still publish this delta to S3 before surfacing
+        # the E06 cache-write failure.
+        for frame in canonical_frames:
+            upsert_permit_frame(frame, "Veh Reg No")
 
     frames = [
         frame
