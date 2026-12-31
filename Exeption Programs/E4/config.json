@@ -52,6 +52,7 @@
     "50 % discount for local Comm"
   ],
   "pass_chassis_column_names": [
+    "VRN",
     "Chassis/ Vehicle No",
     "Chassis/Vehicle No",
     "Chassis Vehicle No",

@@ -124,6 +124,12 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     from common.mapping_store import overlay_shared_config
 
     config = overlay_shared_config(config, header_source="pass")
+    # Some concessionaire exclusion sheets provide only a single column named
+    # "VRN". Keep it available even when the shared DB mapping predates the
+    # alias, because pass-file filtering uses this same alias list.
+    pass_chassis_aliases = config.setdefault("pass_chassis_column_names", [])
+    if "VRN" not in pass_chassis_aliases:
+        pass_chassis_aliases.append("VRN")
     # Kelapur's ETC export labels the car/jeep class as "NC" (non-commercial).
     # Keep this plaza export alias available even when the shared map is loaded
     # from the database and does not contain it yet.

@@ -1,0 +1,5 @@
+E04 : 
+
+All 57 rows remaining after E04’s special-pass filter had Trips Taken equal to 0 or blank, so the later Trips taken == 0 (and blank) filter removed all 57. That left no rows to combine.
+
+I checked the local pass workbook, [Pass Merge.xlsx](C:/Divyesh/Toll%20Analytics%20Dashboard/Exeption%20Programs/Manual_Rate_Period_E04_E05_E06/Pass/Pass%20Merge.xlsx): its 57 Local Tariff Pass rows all have 0 or blank Trips Taken. The one Monthly Pass Comm row was removed by the special-pass filter. Other pass schemes in that workbook have positive trip counts, but they did not survive the earlier E04 pass filtering.

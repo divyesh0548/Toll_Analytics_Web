@@ -48,7 +48,7 @@ import sync_exception_metrics as annexure_sync  # noqa: E402
 OUTPUT_FOLDER = "C:\\Divyesh\\Toll Analytics Dashboard\\Exeption Programs\\Exemptio query E1-2-3-13-14\\Classwise annexure"
 
 # Paste the plaza_identifier UUID from the website's plaza record here.
-PLAZA_IDENTIFIER = "3c05b386-b1ad-48ee-9f18-978ae5972500"
+PLAZA_IDENTIFIER = "501d2c27-3630-4ddd-a375-03e61f0fd4d6"
 
 # File name -> audit exception type ID. Types 1 and 13 each have two files;
 # their metrics are added together per month while both files are uploaded.
@@ -61,7 +61,7 @@ EXCEPTION_FILE_MAP = {
 }
 
 # True only previews; it does not change DB metrics or upload files.
-DRY_RUN = False
+DRY_RUN = True
 
 
 def main() -> int:

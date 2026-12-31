@@ -234,6 +234,7 @@
     "Pass Scheme"
   ],
   "pass_chassis": [
+    "VRN",
     "Chassis/ Vehicle No",
     "Chassis/Vehicle No",
     "Chassis Vehicle No",

@@ -201,6 +201,8 @@ def apply_website_env_overrides() -> None:
     global UPLOAD_OUTPUT_TO_S3, USE_SELENIUM, USE_SELENIUM_GRID, SKIP_SCRAPE
     global IHMCL_INPUT_FILE, MERGED_OUTPUT_HINT, RATES_FILE, E5_DATE_SOURCE_FILE
 
+    local_only = _env_flag("E5_LOCAL_ONLY", False)
+
     if os.environ.get("E5_INPUT_FILE", "").strip():
         INPUT_FILE = Path(os.environ["E5_INPUT_FILE"].strip())
     if os.environ.get("E5_ENTITY_NAME", "").strip():
@@ -220,6 +222,10 @@ def apply_website_env_overrides() -> None:
     if os.environ.get("E5_IHMCL_INPUT_FILE", "").strip():
         IHMCL_INPUT_FILE = os.environ["E5_IHMCL_INPUT_FILE"].strip()
         SKIP_SCRAPE = False  # uploaded data seeds lookup; missing VRNs may be scraped
+    if local_only:
+        # Special-purpose local runs must use only the supplied IHMCL file and
+        # any explicitly staged local cache; never scrape or contact S3.
+        SKIP_SCRAPE = True
     if os.environ.get("E5_DATE_SOURCE_FILE", "").strip():
         E5_DATE_SOURCE_FILE = os.environ["E5_DATE_SOURCE_FILE"].strip()
     if "E5_SKIP_SCRAPE" in os.environ and not IHMCL_INPUT_FILE:
@@ -1199,7 +1205,8 @@ def main() -> int:
         (cache_dir / "sessions").resolve()
     )
     checkpoint_runtime = None
-    if os.getenv("E5_CHECKPOINT_PUBLISHER_MANAGED", "").strip().lower() not in {
+    local_only = _env_flag("E5_LOCAL_ONLY", False)
+    if not local_only and os.getenv("E5_CHECKPOINT_PUBLISHER_MANAGED", "").strip().lower() not in {
         "1", "true", "yes", "on"
     }:
         checkpoint_runtime = _standalone_ihmcl_checkpoint_runtime()
@@ -1254,9 +1261,13 @@ def main() -> int:
             )
         if not missing_df.empty:
             scrape_cfg = load_scrape_config()
-            checkpoint_publisher = _start_standalone_ihmcl_checkpoint_publisher(
-                cache_dir,
-                checkpoint_runtime,
+            checkpoint_publisher = (
+                None
+                if local_only
+                else _start_standalone_ihmcl_checkpoint_publisher(
+                    cache_dir,
+                    checkpoint_runtime,
+                )
             )
             try:
                 fresh_scraped = scrape_vehicles(missing_df, vehicle_col, scrape_cfg)

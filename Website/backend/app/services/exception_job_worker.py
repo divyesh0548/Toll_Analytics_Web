@@ -3390,7 +3390,11 @@ def _run_e7_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         "--output-file",
         str(output_file),
         "--update-metrics",
-        _publish_arg(),
+        # Metrics are independent of publishing the downloadable workbook.
+        # In particular, E07 must record empty_filter for each issuance month
+        # when the pass input produces no VC4 loss rows, even if S3 publishing
+        # is disabled for this job.
+        "1",
         "--upload-output",
         _job_output_upload_arg(job),
     ]
