@@ -636,7 +636,30 @@ def list_ihmcl_scrape_cache_objects(
                 modified = modified.replace(tzinfo=timezone.utc)
             if modified >= cutoff:
                 objects.append(item)
-    return sorted(objects, key=lambda item: item["LastModified"])
+    objects.sort(key=lambda item: item["LastModified"])
+    # A compacted aggregate supersedes the older delta objects. Keep that
+    # aggregate and any delta uploaded at or after it; the inclusive boundary
+    # avoids hiding a new object created in the same S3 timestamp second.
+    aggregates = [
+        item
+        for item in objects
+        if Path(str(item.get("Key") or "")).name.endswith(
+            "_ihmcl_scrape_aggregate.csv"
+        )
+    ]
+    if aggregates:
+        latest_aggregate = max(
+            aggregates,
+            key=lambda item: item["LastModified"],
+        )
+        aggregate_time = latest_aggregate["LastModified"]
+        objects = [
+            item
+            for item in objects
+            if item["Key"] == latest_aggregate["Key"]
+            or item["LastModified"] >= aggregate_time
+        ]
+    return objects
 
 
 def cleanup_expired_ihmcl_scrape_cache(

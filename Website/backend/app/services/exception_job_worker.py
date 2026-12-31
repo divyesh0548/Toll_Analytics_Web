@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -114,6 +115,7 @@ _WORKER_MAX_PARALLEL = exception_job_max_parallel()
 # process-local, while the job table may be shared by more than one server.
 _JOB_CLAIM_ADVISORY_LOCK_KEY = 724193805117
 _WEB_SCRAPE_ADVISORY_LOCK_KEY = 724193805118
+_IHMCL_CACHE_MAINTENANCE_LOCK_KEY = 724193805119
 _last_staging_cleanup_at: float = 0.0
 _STAGING_CLEANUP_INTERVAL_SEC = 3600
 _last_job_cleanup_at: float = 0.0
@@ -1325,7 +1327,7 @@ def _maybe_cleanup_permit_scrape_cache() -> None:
         )
 
 
-def _download_recent_ihmcl_scrape_cache(
+def _download_recent_ihmcl_scrape_cache_unlocked(
     dest_dir: Path,
     *,
     progress_callback=None,
@@ -1373,6 +1375,20 @@ def _download_recent_ihmcl_scrape_cache(
         )
         .all()
     )
+    aggregate_row = (
+        IhmclScrapeCacheFile.query.filter(
+            IhmclScrapeCacheFile.original_file_name.like(
+                "%_ihmcl_scrape_aggregate.csv"
+            )
+        )
+        .order_by(IhmclScrapeCacheFile.created_at.desc())
+        .first()
+    )
+    if aggregate_row is not None:
+        aggregate_at = aggregate_row.created_at
+        if aggregate_at.tzinfo is None:
+            aggregate_at = aggregate_at.replace(tzinfo=timezone.utc)
+        legacy_rows = [row for row in legacy_rows if row.created_at > aggregate_at]
     # End the read transaction before downloading these potentially large files.
     db.session.commit()
     if progress_callback is not None:
@@ -1395,6 +1411,345 @@ def _download_recent_ihmcl_scrape_cache(
         count += 1
     logger.info("Staged %s recent IHMCL scrape cache file(s)", count)
     return count
+
+
+@contextmanager
+def _ihmcl_cache_maintenance_lock(*, blocking: bool):
+    """Coordinate cache compaction with E05 cache staging across app servers."""
+    connection = db.engine.connect()
+    try:
+        if blocking:
+            connection.execute(
+                text("SELECT pg_advisory_lock(CAST(:lock_key AS BIGINT))"),
+                {"lock_key": _IHMCL_CACHE_MAINTENANCE_LOCK_KEY},
+            )
+            acquired = True
+        else:
+            acquired = bool(
+                connection.execute(
+                    text("SELECT pg_try_advisory_lock(CAST(:lock_key AS BIGINT))"),
+                    {"lock_key": _IHMCL_CACHE_MAINTENANCE_LOCK_KEY},
+                ).scalar()
+            )
+        yield connection if acquired else None
+    finally:
+        try:
+            if "acquired" in locals() and acquired:
+                connection.execute(
+                    text("SELECT pg_advisory_unlock(CAST(:lock_key AS BIGINT))"),
+                    {"lock_key": _IHMCL_CACHE_MAINTENANCE_LOCK_KEY},
+                )
+        finally:
+            connection.close()
+
+
+def _download_recent_ihmcl_scrape_cache(
+    dest_dir: Path,
+    *,
+    progress_callback=None,
+) -> int:
+    # Compaction may delete old cache deltas only after an aggregate is safely
+    # uploaded. Keep the source list stable while E05 is downloading it.
+    with _ihmcl_cache_maintenance_lock(blocking=True):
+        return _download_recent_ihmcl_scrape_cache_unlocked(
+            dest_dir,
+            progress_callback=progress_callback,
+        )
+
+
+def _compact_ihmcl_scrape_cache_once() -> bool:
+    """Replace accumulated IHMCL cache deltas with one verified CSV aggregate."""
+    import pandas as pd
+
+    from app.services.exception_job_s3 import bucket_name, s3_client
+
+    with _ihmcl_cache_maintenance_lock(blocking=False) as lock_connection:
+        if lock_connection is None:
+            logger.info("Skipped IHMCL cache compaction; another server holds the maintenance lock")
+            return False
+
+        source_objects = list_ihmcl_scrape_cache_objects()
+        aggregate_objects = [
+            item
+            for item in source_objects
+            if Path(str(item.get("Key") or "")).name.endswith(
+                "_ihmcl_scrape_aggregate.csv"
+            )
+        ]
+        previous_aggregate_at = (
+            max(item["LastModified"] for item in aggregate_objects)
+            if aggregate_objects
+            else None
+        )
+        cutoff = datetime.now(timezone.utc) - timedelta(
+            days=IHMCL_SCRAPE_CACHE_RETENTION_DAYS
+        )
+        legacy_query = ExceptionJobFile.query.filter(
+            ExceptionJobFile.slot == "output",
+            ExceptionJobFile.original_file_name.like("invalid_lookup_ihmcl_%"),
+            ExceptionJobFile.created_at >= cutoff,
+            ~ExceptionJobFile.s3_key.startswith("local:"),
+        )
+        if previous_aggregate_at is not None:
+            legacy_query = legacy_query.filter(
+                ExceptionJobFile.created_at > previous_aggregate_at
+            )
+        legacy_rows = (
+            legacy_query.order_by(
+                ExceptionJobFile.created_at.asc(),
+                ExceptionJobFile.id.asc(),
+            )
+            .with_entities(
+                ExceptionJobFile.id,
+                ExceptionJobFile.original_file_name,
+                ExceptionJobFile.s3_key,
+                ExceptionJobFile.created_at,
+            )
+            .all()
+        )
+        db.session.commit()
+
+        if not source_objects and not legacy_rows:
+            logger.info("IHMCL cache compaction found no recent scrape data")
+            return True
+
+        # Preserve E05's existing first-match behavior. Its staged `job_*`
+        # files sort before `shared_*` cache files, so process newer legacy
+        # output sources first, followed by the shared cache in chronological order.
+        sources: list[tuple[str, str, datetime]] = []
+        for row in legacy_rows:
+            created_at = row.created_at
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            sources.append((row.s3_key, row.original_file_name, created_at))
+        for item in source_objects:
+            key = str(item.get("Key") or "").strip()
+            if not key:
+                continue
+            modified = item.get("LastModified") or _utc_now()
+            if modified.tzinfo is None:
+                modified = modified.replace(tzinfo=timezone.utc)
+            sources.append((key, Path(key).name, modified))
+
+        def normalize_header(value) -> str:
+            return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+        vehicle_aliases = {
+            normalize_header(value)
+            for value in (
+                "Vehicle Number",
+                "Veh Reg No.",
+                "Veh Reg No",
+                "Licence Plate No",
+                "Vehicle Reg No",
+                "Vehicle Registration Number",
+                "VRN",
+            )
+        }
+        mapper_aliases = {
+            normalize_header(value)
+            for value in (
+                "Mapper Vehicle Class",
+                "IHMCL Mapper Vehicle Class",
+                "Mapper Class",
+                "Mapper VC",
+            )
+        }
+
+        # E05 uses the first cached row for a normalized vehicle key. Carry
+        # only those two fields plus a per-row scrape timestamp for the
+        # configured 180-day validity window.
+        first_by_vehicle: dict[str, tuple[str, str, str]] = {}
+        local_work_root = Path(__file__).resolve().parents[2] / "var"
+        local_work_root.mkdir(parents=True, exist_ok=True)
+        temp_dir = local_work_root / "ihmcl-cache-compaction-work"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        for old_work_file in temp_dir.iterdir():
+            if old_work_file.is_file():
+                old_work_file.unlink(missing_ok=True)
+        with nullcontext(str(temp_dir)) as temp_name:
+            temp_dir = Path(temp_name)
+            staged_sources: list[tuple[str, str, datetime, Path]] = []
+            for index, (key, original_name, file_created_at) in enumerate(sources):
+                suffix = Path(original_name).suffix.lower()
+                if suffix not in {".csv", ".xlsx", ".xls", ".xlsm"}:
+                    logger.warning("Skipping unsupported IHMCL cache object %s", key)
+                    continue
+                local_path = temp_dir / shorten_local_filename(
+                    f"source_{index:06d}{suffix}"
+                )
+                staged_sources.append((key, original_name, file_created_at, local_path))
+
+            def download_source(source) -> None:
+                source_key, _name, _created_at, source_path = source
+                download_to_path(source_key, source_path)
+
+            with ThreadPoolExecutor(
+                max_workers=min(16, max(1, len(staged_sources))),
+                thread_name_prefix="ihmcl-compact-download",
+            ) as download_pool:
+                download_tasks = [
+                    download_pool.submit(download_source, source)
+                    for source in staged_sources
+                ]
+                for future in download_tasks:
+                    future.result()
+
+            for key, original_name, file_created_at, local_path in staged_sources:
+                suffix = Path(original_name).suffix.lower()
+                if suffix == ".csv":
+                    frame = pd.read_csv(
+                        local_path,
+                        dtype=str,
+                        keep_default_na=False,
+                        low_memory=False,
+                    )
+                else:
+                    frame = pd.read_excel(local_path, dtype=str)
+                columns_by_key = {
+                    normalize_header(column): column
+                    for column in frame.columns
+                    if normalize_header(column)
+                }
+                vehicle_col = next(
+                    (
+                        columns_by_key[name]
+                        for name in vehicle_aliases
+                        if name in columns_by_key
+                    ),
+                    None,
+                )
+                mapper_col = next(
+                    (
+                        columns_by_key[name]
+                        for name in mapper_aliases
+                        if name in columns_by_key
+                    ),
+                    None,
+                )
+                if vehicle_col is None or mapper_col is None:
+                    raise RuntimeError(
+                        f"IHMCL cache source {original_name!r} is missing required "
+                        f"vehicle or mapper-class columns; found {list(frame.columns)!r}"
+                    )
+                timestamp_col = columns_by_key.get("cachecreatedat")
+                values = frame[
+                    [vehicle_col, mapper_col]
+                    + ([timestamp_col] if timestamp_col else [])
+                ]
+                for row in values.itertuples(index=False, name=None):
+                    vehicle_raw = row[0]
+                    if pd.isna(vehicle_raw):
+                        continue
+                    vehicle = str(vehicle_raw).strip()
+                    vehicle_key = re.sub(r"[^A-Z0-9]", "", vehicle.upper())
+                    if (
+                        not vehicle_key
+                        or vehicle_key in {"NAN", "NONE", "NAT"}
+                        or vehicle_key in first_by_vehicle
+                    ):
+                        continue
+                    mapper_raw = row[1]
+                    mapper_class = (
+                        ""
+                        if pd.isna(mapper_raw)
+                        else str(mapper_raw).strip()
+                    )
+                    raw_timestamp = row[2] if timestamp_col else file_created_at
+                    try:
+                        scraped_at = pd.to_datetime(
+                            raw_timestamp,
+                            utc=True,
+                            errors="coerce",
+                        )
+                    except (TypeError, ValueError):
+                        scraped_at = pd.NaT
+                    if pd.isna(scraped_at):
+                        scraped_at = pd.Timestamp(file_created_at)
+                    if scraped_at.to_pydatetime() < cutoff:
+                        continue
+                    first_by_vehicle[vehicle_key] = (
+                        vehicle,
+                        mapper_class,
+                        scraped_at.isoformat(),
+                    )
+
+            aggregate_path = temp_dir / "ihmcl_scrape_aggregate.csv"
+            pd.DataFrame(
+                [
+                    {
+                        "Vehicle Number": vehicle,
+                        "Mapper Vehicle Class": mapper_class,
+                        "cache_created_at": scraped_at,
+                    }
+                    for vehicle, mapper_class, scraped_at in first_by_vehicle.values()
+                ],
+                columns=["Vehicle Number", "Mapper Vehicle Class", "cache_created_at"],
+            ).to_csv(aggregate_path, index=False, encoding="utf-8-sig")
+
+            stored = upload_ihmcl_scrape_cache(
+                body=aggregate_path.read_bytes(),
+                original_file_name="ihmcl_scrape_aggregate.csv",
+            )
+            aggregate_key = str(stored["s3_key"])
+            client = s3_client()
+            check = client.head_object(Bucket=bucket_name(), Key=aggregate_key)
+            if int(check.get("ContentLength", -1)) != aggregate_path.stat().st_size:
+                raise RuntimeError("Uploaded IHMCL aggregate size verification failed")
+            for work_file in temp_dir.iterdir():
+                if work_file.is_file():
+                    work_file.unlink(missing_ok=True)
+
+        aggregate_created_at = _utc_now()
+        _track_ihmcl_scrape_cache_objects(
+            [
+                {
+                    "Key": aggregate_key,
+                    "Size": stored.get("file_size_bytes"),
+                    "LastModified": aggregate_created_at,
+                }
+            ]
+        )
+
+        snapshot_keys = {
+            str(item.get("Key") or "").strip()
+            for item in source_objects
+            if str(item.get("Key") or "").strip()
+        }
+        old_rows = IhmclScrapeCacheFile.query.all()
+        stale_ids = [
+            row.id
+            for row in old_rows
+            if row.s3_key != aggregate_key
+            and (
+                row.s3_key in snapshot_keys
+                or row.created_at <= aggregate_created_at
+            )
+        ]
+        if stale_ids:
+            IhmclScrapeCacheFile.query.filter(
+                IhmclScrapeCacheFile.id.in_(stale_ids)
+            ).delete(synchronize_session=False)
+            db.session.commit()
+
+        delete_after_commit = [key for key in snapshot_keys if key != aggregate_key]
+        if delete_after_commit:
+            try:
+                delete_keys(delete_after_commit)
+            except Exception:  # noqa: BLE001 - aggregate/index are already safe
+                logger.exception(
+                    "IHMCL aggregate is active, but %s superseded S3 object(s) "
+                    "could not be deleted; cache listing will ignore older deltas",
+                    len(delete_after_commit),
+                )
+        logger.info(
+            "Compacted IHMCL cache into one aggregate: vehicles=%s, sources=%s, "
+            "bytes=%s, removed=%s",
+            len(first_by_vehicle),
+            len(sources),
+            stored.get("file_size_bytes"),
+            len(delete_after_commit),
+        )
+        return True
 
 
 def _download_recent_permit_scrape_cache(dest_dir: Path) -> int:
@@ -1469,20 +1824,21 @@ def _publish_new_ihmcl_scrape_cache(
         return 0
     paths = sorted(output_dir.glob("invalid_lookup_ihmcl_*.xlsx"))
     for path in paths:
-        stored = upload_ihmcl_scrape_cache(
-            body=path.read_bytes(),
-            original_file_name=path.name,
-        )
-        _track_ihmcl_scrape_cache_objects(
-            [
-                {
-                    "Key": stored["s3_key"],
-                    "Size": stored.get("file_size_bytes"),
-                    "LastModified": _utc_now(),
-                }
-            ],
-            source_job_uuid=str(job.job_uuid),
-        )
+        with _ihmcl_cache_maintenance_lock(blocking=True):
+            stored = upload_ihmcl_scrape_cache(
+                body=path.read_bytes(),
+                original_file_name=path.name,
+            )
+            _track_ihmcl_scrape_cache_objects(
+                [
+                    {
+                        "Key": stored["s3_key"],
+                        "Size": stored.get("file_size_bytes"),
+                        "LastModified": _utc_now(),
+                    }
+                ],
+                source_job_uuid=str(job.job_uuid),
+            )
         logger.info("Published IHMCL cache delta to S3: %s", stored["s3_key"])
     return len(paths)
 
@@ -1559,10 +1915,21 @@ class _IhmclScrapeCacheCheckpointPublisher:
             self.pending.pop(session_key, None)
             return True
         try:
-            stored = upload_ihmcl_scrape_cache(
-                body=path.read_bytes(),
-                original_file_name=path.name,
-            )
+            with _ihmcl_cache_maintenance_lock(blocking=True):
+                stored = upload_ihmcl_scrape_cache(
+                    body=path.read_bytes(),
+                    original_file_name=path.name,
+                )
+                _track_ihmcl_scrape_cache_objects(
+                    [
+                        {
+                            "Key": stored["s3_key"],
+                            "Size": stored.get("file_size_bytes"),
+                            "LastModified": _utc_now(),
+                        }
+                    ],
+                    source_job_uuid=self.job_uuid,
+                )
         except Exception:  # noqa: BLE001 - retry this checkpoint on next scan
             logger.exception(
                 "Could not upload IHMCL checkpoint for job %s from %s; "
@@ -1584,23 +1951,6 @@ class _IhmclScrapeCacheCheckpointPublisher:
         self.seen_rows.setdefault(session_key, set()).update(row_hashes)
         self.all_seen_rows.update(row_hashes)
         self.pending.pop(session_key, None)
-        try:
-            _track_ihmcl_scrape_cache_objects(
-                [
-                    {
-                        "Key": stored["s3_key"],
-                        "Size": stored.get("file_size_bytes"),
-                        "LastModified": _utc_now(),
-                    }
-                ],
-                source_job_uuid=self.job_uuid,
-            )
-        except Exception:  # noqa: BLE001 - S3 object is durable and listable
-            logger.exception(
-                "Could not index IHMCL checkpoint for job %s in the DB; "
-                "the S3 object will be indexed during a later cache scan",
-                self.job_uuid,
-            )
         logger.info(
             "Checkpointed %s IHMCL result row(s) for job %s to %s",
             len(row_hashes),
@@ -1887,6 +2237,43 @@ def _raise_if_scrape_export(
     raise RuntimeError(SCRAPE_EXPORT_FAIL_MESSAGE)
 
 
+def _start_ihmcl_cache_compactor(app) -> None:
+    """Run shared IHMCL cache compaction immediately and then every 12 hours."""
+    try:
+        interval_hours = max(
+            1,
+            int(os.getenv("IHMCL_CACHE_COMPACTION_INTERVAL_HOURS", "12")),
+        )
+    except ValueError:
+        interval_hours = 12
+    interval_seconds = interval_hours * 3600
+
+    def run() -> None:
+        while True:
+            succeeded = False
+            try:
+                with app.app_context():
+                    succeeded = _compact_ihmcl_scrape_cache_once()
+            except Exception:  # noqa: BLE001 - cache maintenance must not stop worker
+                logger.exception("Scheduled IHMCL scrape cache compaction failed")
+            finally:
+                with app.app_context():
+                    db.session.remove()
+            # Retry failed maintenance in five minutes. A successful or
+            # lock-skipped run waits the configured interval (12h by default).
+            time.sleep(interval_seconds if succeeded else min(300, interval_seconds))
+
+    thread = threading.Thread(
+        target=run,
+        name="ihmcl-cache-compactor",
+        daemon=True,
+    )
+    thread.start()
+    logger.info(
+        "Started IHMCL cache compactor (interval=%s hours)", interval_hours
+    )
+
+
 def start_exception_job_worker(app) -> None:
     global _worker_started
     if _worker_started:
@@ -1984,6 +2371,7 @@ def start_exception_job_worker(app) -> None:
 
     thread = threading.Thread(target=loop, name="exception-job-worker", daemon=True)
     thread.start()
+    _start_ihmcl_cache_compactor(app)
     logger.info(
         "Exception job worker started (max_parallel=%s)",
         _WORKER_MAX_PARALLEL,
