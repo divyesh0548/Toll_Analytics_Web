@@ -92,7 +92,11 @@
         "Date & Time",
         "Txn Date Time",
         "Transaction Date Time",
-        "Transaction Date"
+        "Transaction DateTime",
+        "Transaction Date",
+        "Txn Date & Time",
+        "Txn Date",
+        "Tag Read DateTime"
       ],
       "journey_type": [
         "Journey Type",
@@ -146,7 +150,10 @@
         "MOP_DESCRIPTION",
         "MOP Description",
         "Payment Type",
-        "PAYMENT_TYPE"
+        "PAYMENT_TYPE",
+        "Payment Method",
+        "Payment Mode",
+        "Mode of Payment"
       ],
       "trc_vrc_reason_code": [
         "Trc Vrc Reason Code",
@@ -202,7 +209,11 @@
       "Date & Time",
       "Txn Date Time",
       "Transaction Date Time",
-      "Transaction Date"
+      "Transaction DateTime",
+      "Transaction Date",
+      "Txn Date & Time",
+      "Txn Date",
+      "Tag Read DateTime"
     ],
     "journey_type": "journey_type",
     "journey_type_aliases": [

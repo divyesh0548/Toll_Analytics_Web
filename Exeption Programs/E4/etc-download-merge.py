@@ -523,12 +523,14 @@ def extract_merge_frame(
         if canonical == "reason":
             def reason_source_priority(header: str) -> tuple[int, str]:
                 key = _normalize_header_key(header)
-                if "trcvrc" in key or ("trc" in key and "vrc" in key):
+                if key == "reason":
                     return (0, key)
+                if "trcvrc" in key or ("trc" in key and "vrc" in key):
+                    return (2, key)
                 if "discount" in key:
                     return (1, key)
                 if "reason" in key:
-                    return (2, key)
+                    return (1, key)
                 return (3, key)
 
             sources = sorted(sources, key=reason_source_priority)

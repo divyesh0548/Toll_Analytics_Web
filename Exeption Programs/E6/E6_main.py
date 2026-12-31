@@ -3,8 +3,8 @@ E6 — Local ETC + permit folder + local VRN → single rates/Loss → DB.
 
 1) Merge ETC Excel/CSV from ETC_INPUT_FOLDER (no download)
 2) Remove ETC rows whose Vehicle Class is Car/Jeep (index 1) or tc_class_skip_list
-3) Keep discounted-pass rows by Reason, or fallback to MOP /
-   TRC-VRC Reason Code when Reason is missing or blank
+3) Keep discounted-pass rows by Reason = "Discount Local Price"/DISCOUNTRP,
+   with MOP or TRC/VRC fallback when Reason is missing or blank
 4) Join permit columns from PERMIT_FOLDER and recent shared caches by vehicle
    number; scrape only missing VRNs
 5) Keep only rows whose Permit Type is "NATIONAL PERMIT"
@@ -448,13 +448,12 @@ def filter_etc_by_vehicle_class(df: pd.DataFrame, config: dict) -> pd.DataFrame:
 
 def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """
-    Keep ETC rows that match a discounted-pass reason.
+    Keep discounted-pass ETC rows.
 
-    Resolution order:
-    1. Reason in etc_merge.reason_keep_values (Discount Local Price,
-       DISCOUNTLP, DISCOUNTMP, DISCOUNTRP, etc.).
-    2. When Reason is missing or blank, MOP = Local Vehicle(Commercial).
-    3. When Reason is missing or blank, TRC/VRC Reason Code = DISCOUNTRP.
+    Primary source: Reason (or a configured reason alias such as
+    TRC/VRC Reason Code). If Reason is missing or blank, fall back to:
+    - MOP containing "Local Vehicle(Commercial)", or
+    - TRC/VRC Reason Code containing "DISCOUNTRP".
     """
     etc_cfg = config.get("etc_merge") or {}
     keep_values = etc_cfg.get("reason_keep_values")
@@ -507,40 +506,63 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
             )
     before = len(df)
     if reason_col is None:
-        reason_series = pd.Series(pd.NA, index=df.index, dtype="object")
+        reason_keys = pd.Series("", index=df.index, dtype="object")
+        reason_label = "<missing>"
     else:
         reason_series = (
             df[reason_col]
             .astype(str)
             .str.strip()
-            .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "NaT": pd.NA})
+            .replace(
+                {
+                    "": pd.NA,
+                    "nan": pd.NA,
+                    "None": pd.NA,
+                    "NaT": pd.NA,
+                    "<NA>": pd.NA,
+                }
+            )
         )
+        reason_keys = reason_series.fillna("").map(reason_match_key)
+        reason_label = reason_col
 
-    mop_col = resolve_column(
-        df,
-        "mop",
-        ["MOP", "MVC MOP", "SUB MOP", "MOP Description", "MOP_DESCRIPTION", "Payment Type"],
-    )
-    mop_keys = (
-        df[mop_col].map(reason_match_key)
-        if mop_col is not None
-        else pd.Series("", index=df.index, dtype="object")
-    )
-    # Use the fallback fields when Reason is absent/blank or does not itself
-    # identify a discounted pass.
-    reason_keys = reason_series.fillna("").map(reason_match_key)
     reason_mask = reason_keys.isin(keep_set) | reason_keys.str.startswith("discount")
     reason_not_match = ~reason_mask
-    mop_mask = reason_not_match & mop_keys.eq("localvehiclecommercial")
+    mask = reason_mask
 
-    trc_col = resolve_column(
-        df,
-        "trc_vrc_reason_code",
-        [
-            "Trc Vrc Reason Code",
+    def find_fallback_column(aliases: tuple[str, ...]) -> str | None:
+        normalized_aliases = {
+            re.sub(r"[^a-z0-9]", "", str(alias).casefold())
+            for alias in aliases
+        }
+        for candidate in df.columns:
+            normalized = re.sub(r"[^a-z0-9]", "", str(candidate).casefold())
+            if normalized in normalized_aliases:
+                return candidate
+        return None
+
+    mop_col = find_fallback_column(
+        (
+            "MOP",
+            "MVC MOP",
+            "SUB MOP",
+            "MOP Description",
+            "MOP_DESCRIPTION",
+            "Payment Type",
+            "PAYMENT_TYPE",
+            "Payment Method",
+            "Payment Mode",
+            "Mode of Payment",
+        )
+    )
+    trc_vrc_col = find_fallback_column(
+        (
             "TRC VRC Reason Code",
-            "Trc/Vrc Reason Code",
+            "Trc Vrc Reason Code",
             "TRC/VRC Reason Code",
+            "Trc/Vrc Reason Code",
+            "TRC-VRC Reason Code",
+            "Trc-Vrc Reason Code",
             "TRC VRC Reason",
             "Trc Vrc Reason",
             "TRCVRC Reason Code",
@@ -548,37 +570,139 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
             "TRC_VRC_REASON_CODE",
             "TRC Reason Code",
             "VRC Reason Code",
-        ],
+        )
     )
-    trc_keys = (
-        df[trc_col].map(reason_match_key)
-        if trc_col is not None
-        else pd.Series("", index=df.index, dtype="object")
-    )
-    trc_mask = reason_not_match & trc_keys.eq("discountrp")
-    mask = reason_mask | mop_mask | trc_mask
+
+    if mop_col is not None:
+        mop_keys = (
+            df[mop_col]
+            .map(normalize_value_key)
+            .map(lambda value: re.sub(r"[^a-z0-9]", "", value))
+        )
+        local_vehicle_mask = mop_keys.isin(
+            {
+                "localvehiclecommercial",
+                "localvehicle",
+                "localcommercial",
+            }
+        )
+        local_vehicle_mask |= mop_keys.str.contains("localvehiclecommercial", na=False)
+        mask |= reason_not_match & local_vehicle_mask
+
+    if trc_vrc_col is not None:
+        trc_vrc_keys = (
+            df[trc_vrc_col]
+            .map(reason_match_key)
+            .fillna("")
+        )
+        mask |= reason_not_match & trc_vrc_keys.eq("discountrp")
+
     filtered = df.loc[mask].reset_index(drop=True)
     print(
-        f"ETC discounted-pass filter (Reason={reason_col!r}, MOP={mop_col!r}, "
-        f"TRC/VRC={trc_col!r}; keep "
+        f"ETC Reason/MOP/TRC-VRC filter (Reason={reason_label!r}, MOP={mop_col!r}, "
+        f"TRC/VRC={trc_vrc_col!r}; values "
         f"{sorted({str(v).strip() for v in keep_values if str(v).strip()})}): "
         f"kept {len(filtered):,}/{before:,} rows"
     )
     if filtered.empty:
-        sample = (
-            reason_series.dropna()
-            .astype(str)
-            .str.strip()
-            .value_counts()
-            .head(15)
-            .to_dict()
-        )
+        sample = {}
+        if reason_col is not None:
+            sample = (
+                df[reason_col]
+                .astype(str)
+                .str.strip()
+                .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "NaT": pd.NA})
+                .dropna()
+                .value_counts()
+                .head(15)
+                .to_dict()
+            )
         raise RuntimeError(
             "ETC Reason filter removed every row. "
             f"Check Reason values vs reason_keep_values={list(keep_values)!r}. "
-            f"Top values in {reason_col!r}: {sample}"
+            f"Top values in {reason_label!r}: {sample}"
         )
     return filtered
+
+
+_MONTH_NAMES = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+
+def _source_name_month_periods(source_name: object) -> set[tuple[int, int]]:
+    """Infer unique months from an ETC filename when row-date parsing fails."""
+    text = str(source_name or "")
+    periods: set[tuple[int, int]] = set()
+
+    for match in re.finditer(
+        r"(?<!\d)(20\d{2})[-_/\. ]?(0?[1-9]|1[0-2])(?!\d)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        periods.add((int(match.group(1)), int(match.group(2))))
+
+    for match in re.finditer(
+        r"(?<!\d)(0?[1-9]|1[0-2])[-_/](20\d{2})(?!\d)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        periods.add((int(match.group(2)), int(match.group(1))))
+
+    month_pattern = (
+        r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
+        r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+        r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    )
+    for match in re.finditer(
+        rf"(?<![a-z]){month_pattern}[-_/\. ]+(20\d{{2}})(?!\d)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        periods.add((int(match.group(2)), _MONTH_NAMES[match.group(1).casefold()]))
+    for match in re.finditer(
+        rf"(?<!\d)(20\d{{2}})[-_/\. ]+{month_pattern}(?![a-z])",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        periods.add((int(match.group(1)), _MONTH_NAMES[match.group(2).casefold()]))
+    for match in re.finditer(
+        rf"(?<![a-z]){month_pattern}(20\d{{2}})(?!\d)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        periods.add((int(match.group(2)), _MONTH_NAMES[match.group(1).casefold()]))
+    for match in re.finditer(
+        rf"(?<!\d)(20\d{{2}}){month_pattern}(?![a-z])",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        periods.add((int(match.group(1)), _MONTH_NAMES[match.group(2).casefold()]))
+
+    return periods
 
 
 def month_periods_from_dataframe(
@@ -657,6 +781,17 @@ def month_periods_from_dataframe(
                 parsed.loc[valid].dt.month.astype(int),
             )
         )
+        if not source_periods:
+            filename_periods = _source_name_month_periods(source_name)
+            if filename_periods:
+                source_periods.update(filename_periods)
+                print(
+                    f"Fallback ETC input months from {source_name!r}: "
+                    + ", ".join(
+                        f"{year}-{month:02d}"
+                        for year, month in sorted(filename_periods)
+                    )
+                )
         periods.update(source_periods)
         skipped += int((~valid).sum())
         if source_column and source_column in frame.columns:
@@ -1556,7 +1691,7 @@ def filter_etc_by_permit_type(
     if keep_values is None:
         keep_values = ["NATIONAL PERMIT"]
     keep_set = {
-        str(v).strip().casefold()
+        re.sub(r"[^a-z0-9]+", "", str(v).strip().casefold())
         for v in keep_values
         if str(v).strip()
     }
@@ -1565,7 +1700,10 @@ def filter_etc_by_permit_type(
         return df
 
     before = len(df)
-    mask = df[permit_col].astype(str).str.strip().str.casefold().isin(keep_set)
+    normalized_values = df[permit_col].map(
+        lambda value: re.sub(r"[^a-z0-9]+", "", str(value).strip().casefold())
+    )
+    mask = normalized_values.isin(keep_set)
     filtered = df.loc[mask].reset_index(drop=True)
     print(
         f"Permit Type filter ({permit_col!r} in "
