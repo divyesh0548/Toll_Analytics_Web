@@ -139,6 +139,30 @@
         "Exemption Reason",
         "Discount Name"
       ],
+      "mop": [
+        "MOP",
+        "MVC MOP",
+        "SUB MOP",
+        "MOP_DESCRIPTION",
+        "MOP Description",
+        "Payment Type",
+        "PAYMENT_TYPE"
+      ],
+      "trc_vrc_reason_code": [
+        "Trc Vrc Reason Code",
+        "TRC VRC Reason Code",
+        "Trc/Vrc Reason Code",
+        "TRC/VRC Reason Code",
+        "TRC-VRC Reason Code",
+        "Trc-Vrc Reason Code",
+        "TRC VRC Reason",
+        "Trc Vrc Reason",
+        "TRCVRC Reason Code",
+        "TRCVRCReasonCode",
+        "TRC_VRC_REASON_CODE",
+        "TRC Reason Code",
+        "VRC Reason Code"
+      ],
       "vehicle_class": [
         "Vehicle Class",
         "AVC Vehicle Class",

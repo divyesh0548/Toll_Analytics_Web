@@ -3,7 +3,8 @@ E6 — Local ETC + permit folder + local VRN → single rates/Loss → DB.
 
 1) Merge ETC Excel/CSV from ETC_INPUT_FOLDER (no download)
 2) Remove ETC rows whose Vehicle Class is Car/Jeep (index 1) or tc_class_skip_list
-3) Keep only Reason = "Discount Local Price"
+3) Keep discounted-pass rows by Reason, or fallback to MOP /
+   TRC-VRC Reason Code when Reason is missing or blank
 4) Join permit columns from PERMIT_FOLDER and recent shared caches by vehicle
    number; scrape only missing VRNs
 5) Keep only rows whose Permit Type is "NATIONAL PERMIT"
@@ -447,8 +448,13 @@ def filter_etc_by_vehicle_class(df: pd.DataFrame, config: dict) -> pd.DataFrame:
 
 def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """
-    Keep only ETC rows whose Reason is in etc_merge.reason_keep_values
-    (default: Discount Local Price).
+    Keep ETC rows that match a discounted-pass reason.
+
+    Resolution order:
+    1. Reason in etc_merge.reason_keep_values (Discount Local Price,
+       DISCOUNTLP, DISCOUNTMP, DISCOUNTRP, etc.).
+    2. When Reason is missing or blank, MOP = Local Vehicle(Commercial).
+    3. When Reason is missing or blank, TRC/VRC Reason Code = DISCOUNTRP.
     """
     etc_cfg = config.get("etc_merge") or {}
     keep_values = etc_cfg.get("reason_keep_values")
@@ -499,33 +505,62 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
                     .sum()
                 ),
             )
+    before = len(df)
     if reason_col is None:
-        raise RuntimeError(
-            "ETC Reason filter requires a 'reason' / 'Reason' column after merge. "
-            "Add it under etc_merge.merge_columns in e6_config.json. "
-            f"Available columns: {list(df.columns)}"
+        reason_series = pd.Series(pd.NA, index=df.index, dtype="object")
+    else:
+        reason_series = (
+            df[reason_col]
+            .astype(str)
+            .str.strip()
+            .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "NaT": pd.NA})
         )
 
-    before = len(df)
-    reason_series = (
-        df[reason_col]
-        .astype(str)
-        .str.strip()
-        .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "NaT": pd.NA})
+    mop_col = resolve_column(
+        df,
+        "mop",
+        ["MOP", "MVC MOP", "SUB MOP", "MOP Description", "MOP_DESCRIPTION", "Payment Type"],
     )
-    non_null = int(reason_series.notna().sum())
-    if non_null == 0:
-        raise RuntimeError(
-            f"ETC Reason column {reason_col!r} is empty after merge. "
-            "Newer ETC exports often use 'Trc Vrc Reason Code' (e.g. DISCOUNTLP) "
-            "instead of 'Reason'. Update etc_merge.merge_columns.reason aliases. "
-            f"Available columns: {list(df.columns)}"
-        )
+    mop_keys = (
+        df[mop_col].map(reason_match_key)
+        if mop_col is not None
+        else pd.Series("", index=df.index, dtype="object")
+    )
+    # Use the fallback fields when Reason is absent/blank or does not itself
+    # identify a discounted pass.
     reason_keys = reason_series.fillna("").map(reason_match_key)
-    mask = reason_keys.isin(keep_set) | reason_keys.str.startswith("discount")
+    reason_mask = reason_keys.isin(keep_set) | reason_keys.str.startswith("discount")
+    reason_not_match = ~reason_mask
+    mop_mask = reason_not_match & mop_keys.eq("localvehiclecommercial")
+
+    trc_col = resolve_column(
+        df,
+        "trc_vrc_reason_code",
+        [
+            "Trc Vrc Reason Code",
+            "TRC VRC Reason Code",
+            "Trc/Vrc Reason Code",
+            "TRC/VRC Reason Code",
+            "TRC VRC Reason",
+            "Trc Vrc Reason",
+            "TRCVRC Reason Code",
+            "TRCVRCReasonCode",
+            "TRC_VRC_REASON_CODE",
+            "TRC Reason Code",
+            "VRC Reason Code",
+        ],
+    )
+    trc_keys = (
+        df[trc_col].map(reason_match_key)
+        if trc_col is not None
+        else pd.Series("", index=df.index, dtype="object")
+    )
+    trc_mask = reason_not_match & trc_keys.eq("discountrp")
+    mask = reason_mask | mop_mask | trc_mask
     filtered = df.loc[mask].reset_index(drop=True)
     print(
-        f"ETC Reason filter ({reason_col!r} in "
+        f"ETC discounted-pass filter (Reason={reason_col!r}, MOP={mop_col!r}, "
+        f"TRC/VRC={trc_col!r}; keep "
         f"{sorted({str(v).strip() for v in keep_values if str(v).strip()})}): "
         f"kept {len(filtered):,}/{before:,} rows"
     )
