@@ -1204,6 +1204,13 @@ def start_job(job_uuid: str):
     if program is None or not program.get("enabled"):
         return jsonify({"error": "Program is not enabled"}), 400
 
+    # Validate uploaded inputs for every start/restart, not only explicit reruns.
+    # This prevents stale S3 keys from reaching the worker and failing halfway.
+    input_error = _validate_rerun_inputs(job, program)
+    if input_error:
+        message, status = input_error
+        return jsonify({"error": message}), status
+
     if rerun:
         from app.services.exception_pipeline_service import (
             find_batch_step_for_job,
@@ -1224,10 +1231,6 @@ def start_job(job_uuid: str):
                 ),
                 409,
             )
-        input_error = _validate_rerun_inputs(job, program)
-        if input_error:
-            message, status = input_error
-            return jsonify({"error": message}), status
 
     scrape_mode = str(body.get("scrape_mode") or "live").strip().lower()
     if scrape_mode not in {"live", "export"}:
