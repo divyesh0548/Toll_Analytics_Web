@@ -234,7 +234,9 @@ def _purge_local_workspace(process_dir: Path) -> None:
     Remove local job workspace inputs/temps.
 
     Keeps an `output/` subfolder (job result copies). Never touches sibling
-    folders outside process_dir. Permit rows live in permit_scrape_cache.
+    folders outside process_dir. Shared permit cache workbooks are indexed in
+    permit_scrape_cache_files; legacy per-vehicle rows are retained only for
+    expiry cleanup.
     """
     if not process_dir.is_dir():
         return
@@ -268,7 +270,7 @@ def delete_exception_job(job: ExceptionJob) -> dict:
     Keeps:
       - Audit / pipeline / monthly output S3 objects
       - Job files with slot=output
-      - permit_scrape_cache rows (shared permit table, not a job file)
+      - permit cache file index records and legacy permit_scrape_cache rows
       - Local process_dir/output/
 
     Removes:

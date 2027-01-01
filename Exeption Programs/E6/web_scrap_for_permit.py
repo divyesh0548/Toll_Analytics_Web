@@ -1,6 +1,8 @@
 import threading
 import os
 import time
+import uuid
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 from selenium import webdriver
@@ -1190,6 +1192,46 @@ def scrape_vehicle_details_for_permit(
             flush=True,
         )
 
+        cache_dir_value = str(os.environ.get("E6_PERMIT_CACHE_DIR") or "").strip()
+        cache_dir = Path(cache_dir_value).expanduser() if cache_dir_value else None
+        if cache_dir is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            checkpoint_interval = max(
+                60, int(os.environ.get("E6_PERMIT_S3_CHECKPOINT_INTERVAL_SECONDS", "300"))
+            )
+        except ValueError:
+            checkpoint_interval = 300
+
+        def write_checkpoint(chunk_df, indexes, chunk_number, sequence):
+            if cache_dir is None or not indexes:
+                return
+            checkpoint = chunk_df.loc[indexes, [vehicle_col, *PERMIT_FIELDS]].copy()
+            for column in [vehicle_col, *PERMIT_FIELDS]:
+                if column not in checkpoint.columns:
+                    checkpoint[column] = ""
+            useful = checkpoint[PERMIT_FIELDS].astype(str).apply(
+                lambda row: any(
+                    str(value).strip().casefold() not in {"", "none", "nan", "null"}
+                    for value in row
+                ),
+                axis=1,
+            )
+            checkpoint = checkpoint.loc[useful]
+            if checkpoint.empty:
+                return
+            stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+            name = f"permit_scrape_delta_{chunk_number:04d}_{sequence:04d}_{stamp}_{uuid.uuid4().hex[:6]}.xlsx"
+            final_path = cache_dir / name
+            temp_path = cache_dir / f".{name}.tmp.xlsx"
+            checkpoint.to_excel(temp_path, index=False)
+            os.replace(temp_path, final_path)
+            print(
+                f"[E06 permit chunk {chunk_number}] checkpointed "
+                f"{len(checkpoint):,} permit row(s) to {final_path.name}",
+                flush=True,
+            )
+
         def run_chunk(chunk_number, indexes):
             chunk_df = df.loc[indexes].copy()
             _thread_remote_url.value = remote_url
@@ -1199,6 +1241,9 @@ def scrape_vehicle_details_for_permit(
                     f"Could not start Chrome for E06 permit Grid chunk {chunk_number}."
                 )
             wait = WebDriverWait(driver, WAIT_TIME)
+            pending_indexes = []
+            checkpoint_number = 0
+            last_checkpoint_at = time.monotonic()
             try:
                 nav_success = False
                 for attempt in range(1, 6):
@@ -1252,9 +1297,36 @@ def scrape_vehicle_details_for_permit(
                         f"{position}/{len(indexes)}: {vehicle_no}",
                         flush=True,
                     )
+                    pending_indexes.append(index)
+                    now = time.monotonic()
+                    if now - last_checkpoint_at >= checkpoint_interval:
+                        checkpoint_number += 1
+                        write_checkpoint(
+                            chunk_df,
+                            pending_indexes,
+                            chunk_number,
+                            checkpoint_number,
+                        )
+                        pending_indexes.clear()
+                        last_checkpoint_at = now
                     time.sleep(1)
                 return chunk_df
             finally:
+                if pending_indexes:
+                    try:
+                        checkpoint_number += 1
+                        write_checkpoint(
+                            chunk_df,
+                            pending_indexes,
+                            chunk_number,
+                            checkpoint_number,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - preserve scrape failure
+                        print(
+                            f"[E06 permit chunk {chunk_number}] final checkpoint "
+                            f"write failed: {exc}",
+                            flush=True,
+                        )
                 if driver is not None:
                     try:
                         driver.quit()

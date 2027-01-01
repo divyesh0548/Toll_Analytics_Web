@@ -32,9 +32,9 @@ else:
 
 S3_ROOT_PREFIX = "Toll Analytics Files"
 IHMCL_SCRAPE_CACHE_PREFIX = f"{S3_ROOT_PREFIX}/shared/ihmcl-scrape-cache/"
-IHMCL_SCRAPE_CACHE_RETENTION_DAYS = 180
+IHMCL_SCRAPE_CACHE_RETENTION_DAYS = 30
 PERMIT_SCRAPE_CACHE_PREFIX = f"{S3_ROOT_PREFIX}/shared/permit-scrape-cache/"
-PERMIT_SCRAPE_CACHE_RETENTION_DAYS = 180
+PERMIT_SCRAPE_CACHE_RETENTION_DAYS = 30
 # Stored in s3_key when PUBLISH_EXCEPTION_RESULTS=0 (file stays on disk).
 LOCAL_OBJECT_PREFIX = "local:"
 
@@ -637,28 +637,6 @@ def list_ihmcl_scrape_cache_objects(
             if modified >= cutoff:
                 objects.append(item)
     objects.sort(key=lambda item: item["LastModified"])
-    # A compacted aggregate supersedes the older delta objects. Keep that
-    # aggregate and any delta uploaded at or after it; the inclusive boundary
-    # avoids hiding a new object created in the same S3 timestamp second.
-    aggregates = [
-        item
-        for item in objects
-        if Path(str(item.get("Key") or "")).name.endswith(
-            "_ihmcl_scrape_aggregate.csv"
-        )
-    ]
-    if aggregates:
-        latest_aggregate = max(
-            aggregates,
-            key=lambda item: item["LastModified"],
-        )
-        aggregate_time = latest_aggregate["LastModified"]
-        objects = [
-            item
-            for item in objects
-            if item["Key"] == latest_aggregate["Key"]
-            or item["LastModified"] >= aggregate_time
-        ]
     return objects
 
 

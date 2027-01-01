@@ -142,36 +142,91 @@ def _permit_programs_on_path() -> None:
 
 
 def _permit_db_stamp() -> str:
-    """Changes when a new permit row is saved, so the preview count stays current."""
+    """Changes when a new permit cache workbook is indexed."""
     try:
-        _permit_programs_on_path()
-        from common.permit_scrape_store import _connect
+        from app.extensions import db
+        from app.models.permit_scrape_cache_file import PermitScrapeCacheFile
 
-        conn = _connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT max(scraped_at) FROM permit_scrape_cache")
-                row = cur.fetchone()
-        finally:
-            conn.close()
+        newest = db.session.query(db.func.max(PermitScrapeCacheFile.created_at)).scalar()
     except Exception:  # noqa: BLE001
-        logger.warning("Permit database stamp failed", exc_info=True)
+        logger.warning("Permit cache file index stamp failed", exc_info=True)
         return ""
-    if not row or row[0] is None:
-        return ""
-    return row[0].isoformat()
+    return newest.isoformat() if newest is not None else ""
 
 
 def _db_permit_keys(vehicles: set[str]) -> set[str]:
     if not vehicles:
         return set()
     try:
-        _permit_programs_on_path()
-        from common.permit_scrape_store import cached_vehicle_keys
+        import pandas as pd
 
-        return cached_vehicle_keys(vehicles)
+        from datetime import datetime, timedelta, timezone
+
+        from app.extensions import db
+        from app.models.permit_scrape_cache_file import PermitScrapeCacheFile
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        from app.services.exception_job_s3 import (
+            PERMIT_SCRAPE_CACHE_RETENTION_DAYS,
+            list_permit_scrape_cache_objects,
+        )
+
+        objects = list_permit_scrape_cache_objects()
+        values = []
+        for item in objects:
+            key = str(item.get("Key") or "").strip()
+            if not key:
+                continue
+            created_at = item.get("LastModified")
+            if created_at is None:
+                continue
+            values.append(
+                {
+                    "original_file_name": Path(key).name,
+                    "s3_key": key,
+                    "file_size_bytes": item.get("Size"),
+                    "created_at": created_at,
+                }
+            )
+        if values:
+            db.session.execute(
+                pg_insert(PermitScrapeCacheFile)
+                .values(values)
+                .on_conflict_do_nothing(
+                    index_elements=[PermitScrapeCacheFile.s3_key]
+                )
+            )
+            db.session.commit()
+
+        cutoff = datetime.now(timezone.utc) - timedelta(
+            days=PERMIT_SCRAPE_CACHE_RETENTION_DAYS
+        )
+        rows = (
+            PermitScrapeCacheFile.query.filter(
+                PermitScrapeCacheFile.created_at >= cutoff
+            )
+            .order_by(PermitScrapeCacheFile.created_at.asc())
+            .all()
+        )
+        db.session.commit()
+        found: set[str] = set()
+        wanted = set(vehicles)
+        for row in rows:
+            path = _local_copy(row.s3_key, row.original_file_name)
+            frame = pd.read_excel(path, usecols=[0], dtype=str)
+            if frame.empty:
+                continue
+            column = frame.columns[0]
+            found.update(
+                key
+                for key in frame[column].map(_vehicle_key).tolist()
+                if key and key in wanted
+            )
+            if wanted <= found:
+                break
+        return found
     except Exception:  # noqa: BLE001
-        logger.warning("Permit database lookup for preview failed", exc_info=True)
+        logger.warning("Permit cache workbook lookup for preview failed", exc_info=True)
         return set()
 
 
@@ -194,8 +249,7 @@ def preview_scrape_vehicles(files: list) -> dict:
     """
     files: monthly input rows or dicts with slot, s3_key, original_file_name.
 
-    E06 count is unique ETC vehicles still missing from permit_scrape_cache.
-    Stored rows are kept permanently and are shared across plazas.
+    E06 count is unique ETC vehicles still missing from recent permit cache files.
     E05 count is unique vehicles E05 would send to IHMCL when the file already
     has a charged-class column; otherwise it is every unique vehicle in the file.
     A scraped upload means neither program scrapes live.

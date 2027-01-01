@@ -1290,7 +1290,7 @@ def scrape_permit_for_etc(
     provided_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """
-    Resolve permit rows from the upload, recent shared caches, then scrape misses.
+    Resolve permit rows from the upload and indexed cache workbooks, then scrape misses.
     """
     from web_scrap_for_permit import scrape_vehicle_details_for_permit
 
@@ -1305,39 +1305,10 @@ def scrape_permit_for_etc(
         if normalize_vehicle_number(v)
     }
     provided_keys = _permit_vehicle_keys(provided_df, config.get("columns") or {})
-    db_hits = pd.DataFrame()
-    db_hit_keys: set[str] = set()
-    db_query_keys = needed_keys - provided_keys
-    if db_query_keys:
-        try:
-            from common.permit_scrape_store import fetch_cached_permits
-
-            db_hits = fetch_cached_permits(
-                db_query_keys,
-                vehicle_col=vehicle_col,
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"WARNING permit database lookup failed: {exc}", flush=True)
-            db_hits = pd.DataFrame()
-        if db_hits is not None and not db_hits.empty:
-            db_hits = db_hits.copy()
-            db_hits["_key"] = db_hits[vehicle_col].map(normalize_vehicle_number)
-            db_hits = (
-                db_hits.loc[db_hits["_key"].isin(db_query_keys)]
-                .drop_duplicates(subset=["_key"], keep="last")
-                .reset_index(drop=True)
-            )
-            db_hit_keys = set(db_hits["_key"].tolist())
-            db_hits = db_hits.drop(columns=["_key"], errors="ignore")
-            print(
-                f"Permit database hits: {len(db_hit_keys):,}",
-                flush=True,
-            )
-
     s3_hits = pd.DataFrame()
     s3_hit_keys: set[str] = set()
     cache_dir = _permit_cache_directory()
-    cache_query_keys = needed_keys - provided_keys - db_hit_keys
+    cache_query_keys = needed_keys - provided_keys
     if cache_dir is not None and cache_query_keys:
         cached = load_permit_cache(cache_dir, config)
         if not cached.empty:
@@ -1365,7 +1336,7 @@ def scrape_permit_for_etc(
                     config.get("columns") or {},
                 )
 
-    hit_keys = provided_keys | db_hit_keys | s3_hit_keys
+    hit_keys = provided_keys | s3_hit_keys
     remaining = unique_df.copy()
     remaining["_key"] = remaining[vehicle_col].map(normalize_vehicle_number)
     remaining = (
@@ -1430,9 +1401,12 @@ def scrape_permit_for_etc(
     else:
         print("All VRNs found in uploaded/shared permit caches — scrape skipped.")
 
+    # Live scrape results checkpoint directly to workbook files every five
+    # minutes in the scraper. Uploaded permit files are persisted as one file
+    # delta here; neither path writes vehicle rows to permit_scrape_cache.
     cache_sources = [
         frame
-        for frame in (scraped, provided_df)
+        for frame in (provided_df,)
         if frame is not None and not frame.empty
     ]
     cache_delta_frames = [
@@ -1443,8 +1417,6 @@ def scrape_permit_for_etc(
         frame for frame in cache_delta_frames if not frame.empty
     ]
     if cache_delta_frames:
-        from common.permit_scrape_store import upsert_permit_frame
-
         canonical_frames = [
             _canonical_permit_cache_frame(frame, config.get("columns") or {})
             for frame in cache_delta_frames
@@ -1468,21 +1440,17 @@ def scrape_permit_for_etc(
             delta_path = cache_dir / (
                 f"permit_scrape_delta_{datetime.now().strftime('%Y%m%dT%H%M%S')}.xlsx"
             )
-            cache_delta.to_excel(delta_path, index=False)
+            temp_path = delta_path.with_name(f".{delta_path.name}.tmp.xlsx")
+            cache_delta.to_excel(temp_path, index=False)
+            os.replace(temp_path, delta_path)
             print(
                 f"Wrote {len(cache_delta):,} permit cache row(s): {delta_path}",
                 flush=True,
             )
-        # Persist the shared DB cache after writing the local delta. If a
-        # transient DB outage remains after the store's retry cycle, the
-        # website worker can still publish this delta to S3 before surfacing
-        # the E06 cache-write failure.
-        for frame in canonical_frames:
-            upsert_permit_frame(frame, "Veh Reg No")
 
     frames = [
         frame
-        for frame in (db_hits, s3_hits, scraped)
+        for frame in (s3_hits, scraped)
         if frame is not None and not frame.empty
     ]
     if not frames:
