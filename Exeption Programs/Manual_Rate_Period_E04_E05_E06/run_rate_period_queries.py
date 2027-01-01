@@ -3,10 +3,10 @@
 Each original query is run twice, once with each uploaded rates workbook. Rows
 from each run are then selected by their relevant transaction/pass date and
 written into one combined workbook. The two rate-specific runs suppress their
-own publishing; after combining, this runner updates audit metrics once and
-uploads the combined final workbook once, using the existing query helpers.
-E05 IHMCL and E06 permit results must be supplied locally so this runner does
-not need to scrape live portals.
+own output publishing; after combining, this runner updates audit metrics once
+and uploads the combined final workbook once, using the existing query helpers.
+E05 and E06 stage the Website's shared S3 cache before processing and publish
+new scrape cache checkpoints.
 
 Edit the paths in CONFIGURATION below, then run with the toll Python env:
     python run_rate_period_queries.py
@@ -19,6 +19,8 @@ import importlib
 import subprocess
 import sys
 import tempfile
+import traceback
+import uuid
 from datetime import date
 from pathlib import Path
 
@@ -54,17 +56,17 @@ E04_CONCESSIONAIRE_FOLDER: Path | None = Path(
 )  # Optional.
 
 # E05: invalid_table is the input to E05, not the earlier Valid/Invalid input.
-E05_INVALID_TABLE: Path | None = None
+E05_INVALID_TABLE: Path | None = Path(r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\Manual_Rate_Period_E04_E05_E06\Invalid\invalid_table.csv")
 E05_DATE_SOURCE_FILE: Path | None = None  # Optional lifecycle source for empty months.
-E05_IHMCL_FILE: Path | None = None  # Local IHMCL results; required to avoid live scraping.
+E05_IHMCL_FILE: Path | None = None  # Optional local IHMCL seed; shared S3 cache is also used.
 
-# E06: provide a local permit folder to avoid live Parivahan scraping.
+# E06: local permit files seed the lookup; shared S3 cache and live scraping fill misses.
 E06_ETC_FOLDER: Path | None = None
 E06_VRN_FOLDER: Path | None = None
 E06_PERMIT_FOLDER: Path | None = None
 
 # Select exactly one query per run: "E04", "E05", or "E06".
-QUERY_TO_RUN = "E04"
+QUERY_TO_RUN = "E05"
 # ----------------------------------------------------------------------
 
 
@@ -147,11 +149,13 @@ def _run_e04(period: str, rates: Path, run_dir: Path) -> Path:
 
 def _run_e05(period: str, rates: Path, run_dir: Path) -> Path:
     invalid_table = _configured_path(E05_INVALID_TABLE, "E05_INVALID_TABLE")
-    ihmcl_file = _configured_path(E05_IHMCL_FILE, "E05_IHMCL_FILE")
+    ihmcl_file = _configured_path(
+        E05_IHMCL_FILE, "E05_IHMCL_FILE", required=False
+    )
     date_source = _configured_path(
         E05_DATE_SOURCE_FILE, "E05_DATE_SOURCE_FILE", required=False
     )
-    assert invalid_table and ihmcl_file
+    assert invalid_table
     run_dir.mkdir(parents=True, exist_ok=True)
     command = [
         sys.executable,
@@ -159,12 +163,13 @@ def _run_e05(period: str, rates: Path, run_dir: Path) -> Path:
         "--invalid-table", str(invalid_table),
         "--rates-file", str(rates),
         "--plaza-identifier", PLAZA_IDENTIFIER.strip(),
-        "--ihmcl-file", str(ihmcl_file),
         "--output-dir", str(run_dir),
         "--update-metrics", "0",
         "--upload-output", "0",
         "--dry-run", "1",
     ]
+    if ihmcl_file:
+        command.extend(("--ihmcl-file", str(ihmcl_file)))
     if date_source:
         command.extend(("--date-source-file", str(date_source)))
     local_cache = run_dir / "local_ihmcl_cache"
@@ -174,8 +179,9 @@ def _run_e05(period: str, rates: Path, run_dir: Path) -> Path:
         cwd=E5_ROOT,
         env=_run_env(
             extra={
-                "E5_LOCAL_ONLY": "1",
+                "E5_LOCAL_ONLY": "0",
                 "E5_IHMCL_CACHE_DIR": str(local_cache),
+                "E5_IHMCL_S3_CHECKPOINT_INTERVAL_SECONDS": "300",
             }
         ),
         label=f"E05 {period}",
@@ -206,12 +212,22 @@ def _run_e06(period: str, rates: Path, run_dir: Path) -> Path:
     assert etc_folder and vrn_folder and permit_folder
     run_dir.mkdir(parents=True, exist_ok=True)
     output = run_dir / "e06_rate_run.xlsx"
+    permit_cache_dir = run_dir / "permit_cache"
+    permit_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    e5 = _import_from_program("Main_E5", E5_ROOT)
+    app, worker, _env_file = e5._standalone_ihmcl_checkpoint_runtime()
+    with app.app_context():
+        staged_count = worker._download_recent_permit_scrape_cache(permit_cache_dir)
+    print(f"E06 {period}: staged {staged_count:,} recent shared permit cache file(s).")
+
     command = [
         sys.executable,
         str(E6_ROOT / "run_website_e6_job.py"),
         "--etc-folder", str(etc_folder),
         "--vrn-folder", str(vrn_folder),
         "--permit-folder", str(permit_folder),
+        "--permit-cache-dir", str(permit_cache_dir),
         "--plaza-identifier", PLAZA_IDENTIFIER.strip(),
         "--rates-file", str(rates),
         "--output-file", str(output),
@@ -219,7 +235,21 @@ def _run_e06(period: str, rates: Path, run_dir: Path) -> Path:
         "--upload-output", "0",
         "--dry-run", "1",
     ]
-    _run(command, cwd=E6_ROOT, env=_run_env(), label=f"E06 {period}")
+    env = _run_env(
+        extra={"E6_PERMIT_S3_CHECKPOINT_INTERVAL_SECONDS": "300"}
+    )
+    publisher = worker._PermitScrapeCacheCheckpointPublisher(
+        permit_cache_dir,
+        str(uuid.uuid4()),
+        app,
+    )
+    publisher.start()
+    try:
+        _run(command, cwd=E6_ROOT, env=env, label=f"E06 {period}")
+    finally:
+        publisher.stop_and_flush()
+    with app.app_context():
+        worker._publish_new_permit_scrape_cache(permit_cache_dir)
     if not output.is_file():
         # An all-filtered E06 run can legitimately return no file. The final
         # metrics step uses source ETC months to record no-output periods.
@@ -576,5 +606,6 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
         print(f"\nERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)
