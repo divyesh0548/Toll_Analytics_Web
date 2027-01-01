@@ -1,6 +1,7 @@
 import threading
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
@@ -13,7 +14,6 @@ import requests
 import io
 import numpy as np
 from ocr_module import extract_text, special_character_remover
-from config import SELENIUM_PROCESSING, SELENIUM_REMOTE_URL
 from selenium_grid_manager import assert_grid_ready
 from vehicle_number_utils import is_vehicle_number_eligible, normalize_vehicle_number
 from PIL import Image
@@ -21,6 +21,11 @@ from PIL import Image
 URL = "https://parivahan.gov.in/"
 WAIT_TIME = 30
 ELEMENT_WAIT = 15
+
+# Filled from the same shared Website/backend/.env settings loader used by
+# E05. Safe defaults keep module import independent from a local config.py.
+SELENIUM_PROCESSING = False
+SELENIUM_REMOTE_URL = "http://localhost:4444/wd/hub"
 
 # Standalone input settings. Edit these values instead of passing command-line arguments.
 INPUT_FILE_PATH = r"C:\Divyesh\NHIT Web Scraping\test.xlsx"
@@ -1078,6 +1083,7 @@ def scrape_vehicle_details_for_permit(
     scrape_cfg=None,
     vehicle_column=None,
     plaza_name=None,
+    use_selenium_grid=None,
 ):
     """E06-compatible permit scraper entry point.
 
@@ -1093,6 +1099,8 @@ def scrape_vehicle_details_for_permit(
             scrape_cfg = load_selenium_scrape_config(program="E6")
         except Exception:
             scrape_cfg = {}
+    if use_selenium_grid is not None and "use_grid" not in scrape_cfg:
+        scrape_cfg["use_grid"] = bool(use_selenium_grid)
     apply_scrape_settings(scrape_cfg)
     if df_input is None:
         return pd.DataFrame(columns=[*(PERMIT_FIELDS)])
@@ -1122,8 +1130,6 @@ def scrape_vehicle_details_for_permit(
         return df.drop(columns=["Weight"], errors="ignore")
 
     remote_url = SELENIUM_REMOTE_URL if SELENIUM_PROCESSING else None
-    _thread_remote_url.value = remote_url
-    driver = None
     managed_nodes = []
     try:
         if remote_url and bool(scrape_cfg.get("auto_manage_nodes", False)):
@@ -1162,59 +1168,114 @@ def scrape_vehicle_details_for_permit(
                 timeout_seconds=max(180, 25 * node_count),
                 min_nodes=node_count,
             )
-        driver = setup_driver(remote_url=remote_url)
-        if not driver:
-            raise RuntimeError("Could not start Chrome for E06 permit scraping.")
-        wait = WebDriverWait(driver, WAIT_TIME)
-
-        nav_success = False
-        for attempt in range(1, 6):
-            print(f"[E06 permit] Portal navigation attempt {attempt}/5")
-            if navigate_to_tax_page(driver, wait):
-                nav_success = True
-                break
-            if attempt < 5:
-                try:
-                    driver.quit()
-                except Exception:
-                    pass
-                time.sleep(2)
-                driver = setup_driver(remote_url=remote_url)
-                if not driver:
-                    break
-                wait = WebDriverWait(driver, WAIT_TIME)
-        if not nav_success:
-            raise RuntimeError(
-                "Could not navigate to Parivahan Checkpost Tax permit lookup."
-            )
-
-        print(
-            f"[E06 permit] Scraping {len(valid_indexes):,} vehicle(s); "
-            f"selected E06 plaza context={plaza_name or '(not supplied)'}"
+        max_nodes = max(1, int(scrape_cfg.get("max_nodes", 1) or 1))
+        max_concurrency = max(
+            1,
+            int(scrape_cfg.get("max_concurrency", 1) or 1),
         )
-        for position, index in enumerate(valid_indexes, start=1):
-            vehicle_no = df.at[index, vehicle_col]
-            driver, wait, succeeded = process_single_vehicle(
-                driver, wait, vehicle_no, position - 1, df
+        session_limit = max_nodes * max_concurrency if remote_url else 1
+        chunks = [
+            chunk.tolist()
+            for chunk in np.array_split(
+                np.asarray(valid_indexes, dtype=object),
+                min(session_limit, len(valid_indexes)),
             )
-            if driver is None and position < len(valid_indexes):
+            if len(chunk)
+        ]
+        print(
+            f"[E06 permit] Scraping {len(valid_indexes):,} vehicle(s) in "
+            f"{len(chunks)} Grid session(s) ({max_nodes} node(s) × "
+            f"{max_concurrency} each); plaza context="
+            f"{plaza_name or '(not supplied)'}",
+            flush=True,
+        )
+
+        def run_chunk(chunk_number, indexes):
+            chunk_df = df.loc[indexes].copy()
+            _thread_remote_url.value = remote_url
+            driver = setup_driver(remote_url=remote_url)
+            if not driver:
                 raise RuntimeError(
-                    "The E06 permit browser stopped before all vehicles were processed."
+                    f"Could not start Chrome for E06 permit Grid chunk {chunk_number}."
                 )
-            if succeeded and driver is not None:
-                details = get_vehicle_permit_details(driver)
-            else:
-                details = {field: "none" for field in PERMIT_FIELDS}
-            for field in PERMIT_FIELDS:
-                df.at[index, field] = details.get(field, "none") or "none"
-            print(f"[E06 permit] {position}/{len(valid_indexes)}: {vehicle_no}")
-            time.sleep(1)
-    finally:
-        if driver is not None:
+            wait = WebDriverWait(driver, WAIT_TIME)
             try:
-                driver.quit()
-            except Exception:
-                pass
+                nav_success = False
+                for attempt in range(1, 6):
+                    print(
+                        f"[E06 permit chunk {chunk_number}] "
+                        f"Portal navigation attempt {attempt}/5",
+                        flush=True,
+                    )
+                    if navigate_to_tax_page(driver, wait):
+                        nav_success = True
+                        break
+                    if attempt < 5:
+                        try:
+                            driver.quit()
+                        except Exception:
+                            pass
+                        time.sleep(2)
+                        driver = setup_driver(remote_url=remote_url)
+                        if not driver:
+                            break
+                        wait = WebDriverWait(driver, WAIT_TIME)
+                if not nav_success:
+                    raise RuntimeError(
+                        "Could not navigate to Parivahan Checkpost Tax permit "
+                        f"lookup in Grid chunk {chunk_number}."
+                    )
+
+                for position, index in enumerate(indexes, start=1):
+                    vehicle_no = chunk_df.at[index, vehicle_col]
+                    driver, wait, succeeded = process_single_vehicle(
+                        driver,
+                        wait,
+                        vehicle_no,
+                        position - 1,
+                        chunk_df,
+                    )
+                    if driver is None:
+                        raise RuntimeError(
+                            f"E06 permit browser stopped in Grid chunk "
+                            f"{chunk_number} before vehicle {vehicle_no!r}."
+                        )
+                    details = (
+                        get_vehicle_permit_details(driver)
+                        if succeeded
+                        else {field: "none" for field in PERMIT_FIELDS}
+                    )
+                    for field in PERMIT_FIELDS:
+                        chunk_df.at[index, field] = details.get(field, "none") or "none"
+                    print(
+                        f"[E06 permit chunk {chunk_number}] "
+                        f"{position}/{len(indexes)}: {vehicle_no}",
+                        flush=True,
+                    )
+                    time.sleep(1)
+                return chunk_df
+            finally:
+                if driver is not None:
+                    try:
+                        driver.quit()
+                    except Exception:
+                        pass
+                _thread_remote_url.value = None
+
+        with ThreadPoolExecutor(
+            max_workers=min(len(chunks), session_limit),
+            thread_name_prefix="e06-permit-grid",
+        ) as executor:
+            futures = [
+                executor.submit(run_chunk, chunk_number, indexes)
+                for chunk_number, indexes in enumerate(chunks, start=1)
+            ]
+            for future in futures:
+                chunk_df = future.result()
+                for index in chunk_df.index:
+                    for field in PERMIT_FIELDS:
+                        df.at[index, field] = chunk_df.at[index, field]
+    finally:
         if managed_nodes:
             try:
                 from selenium_grid_manager import stop_managed_nodes
