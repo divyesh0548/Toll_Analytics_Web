@@ -319,7 +319,21 @@ def build_etc_merge_config(e6_config: dict) -> dict:
     """ETC merge config: only the columns required for E6."""
     explicit = e6_config.get("etc_merge")
     if isinstance(explicit, dict) and explicit.get("merge_columns"):
-        return explicit
+        # Older deployments mapped TRC/VRC into reason and omitted MOP.
+        # The shared merger also fills "reason" from unrelated discount fields.
+        columns = dict(explicit["merge_columns"])
+        columns.pop("reason", None)
+        columns["transaction_reason"] = ["Reason"]
+        columns.setdefault("mop", ["MOP", "MVC MOP", "SUB MOP", "MOP Description"])
+        columns.setdefault("trc_vrc_reason_code", [
+            "TRC VRC Reason Code", "TRC/VRC Reason Code", "TRC_VRC_REASON_CODE",
+            "TRC-VRC Reason Code", "TRCVRCReasonCode",
+        ])
+        keywords = list(explicit.get("header_keywords") or e6_config.get("header_keywords") or [])
+        for field in ("MOP", "MVC MOP", "TRC VRC Reason Code"):
+            if field not in keywords:
+                keywords.append(field)
+        return {**explicit, "merge_columns": columns, "header_keywords": keywords}
 
     columns_cfg = e6_config.get("columns") or {}
     return {
@@ -450,10 +464,7 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """
     Keep discounted-pass ETC rows.
 
-    Primary source: Reason (or a configured reason alias such as
-    TRC/VRC Reason Code). If Reason is missing or blank, fall back to:
-    - MOP containing "Local Vehicle(Commercial)", or
-    - TRC/VRC Reason Code containing "DISCOUNTRP".
+    Use MOP or TRC/VRC only for reports without a populated Reason column.
     """
     etc_cfg = config.get("etc_merge") or {}
     keep_values = etc_cfg.get("reason_keep_values")
@@ -468,67 +479,7 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
         print("ETC Reason filter: reason_keep_values empty — keeping all rows.")
         return df
 
-    reason_col = None
-    for candidate in ("reason", "Reason", "REASON"):
-        if candidate in df.columns:
-            reason_col = candidate
-            break
-    if reason_col is None:
-        for candidate in df.columns:
-            normalized = re.sub(r"[^a-z0-9]", "", str(candidate).casefold())
-            if "reason" in normalized or "discount" in normalized:
-                reason_col = candidate
-                break
-    if reason_col is not None:
-        reason_candidates = [reason_col]
-        for candidate in df.columns:
-            normalized = re.sub(r"[^a-z0-9]", "", str(candidate).casefold())
-            if (
-                candidate not in reason_candidates
-                and (
-                    "reason" in normalized
-                    or "discount" in normalized
-                    or ("trc" in normalized and "vrc" in normalized)
-                )
-            ):
-                reason_candidates.append(candidate)
-        if len(reason_candidates) > 1:
-            reason_col = max(
-                reason_candidates,
-                key=lambda candidate: int(
-                    df[candidate]
-                    .astype(str)
-                    .str.strip()
-                    .replace({"", "nan", "None", "NaT", "<NA>"}, pd.NA)
-                    .notna()
-                    .sum()
-                ),
-            )
     before = len(df)
-    if reason_col is None:
-        reason_keys = pd.Series("", index=df.index, dtype="object")
-        reason_label = "<missing>"
-    else:
-        reason_series = (
-            df[reason_col]
-            .astype(str)
-            .str.strip()
-            .replace(
-                {
-                    "": pd.NA,
-                    "nan": pd.NA,
-                    "None": pd.NA,
-                    "NaT": pd.NA,
-                    "<NA>": pd.NA,
-                }
-            )
-        )
-        reason_keys = reason_series.fillna("").map(reason_match_key)
-        reason_label = reason_col
-
-    reason_mask = reason_keys.isin(keep_set) | reason_keys.str.startswith("discount")
-    reason_not_match = ~reason_mask
-    mask = reason_mask
 
     def find_fallback_column(aliases: tuple[str, ...]) -> str | None:
         normalized_aliases = {
@@ -541,19 +492,21 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
                 return candidate
         return None
 
+    reason_col = find_fallback_column(("Reason", "transaction_reason"))
+    reason_label = reason_col or "<missing>"
+    reasons = (df[reason_col] if reason_col else pd.Series("", index=df.index))
+    reasons = reasons.fillna("").astype(str).str.strip()
+    populated = ~reasons.str.casefold().isin({"", "nan", "none", "nat", "<na>"})
+    if "__month_source_file" in df:
+        fallback = ~populated.groupby(df["__month_source_file"], dropna=False).transform("any")
+    else:
+        fallback = pd.Series(not populated.any(), index=df.index)
+
+    reason_keys = reasons.map(reason_match_key)
+    mask = reason_keys.isin(keep_set) | reason_keys.str.startswith("discount")
     mop_col = find_fallback_column(
-        (
-            "MOP",
-            "MVC MOP",
-            "SUB MOP",
-            "MOP Description",
-            "MOP_DESCRIPTION",
-            "Payment Type",
-            "PAYMENT_TYPE",
-            "Payment Method",
-            "Payment Mode",
-            "Mode of Payment",
-        )
+        ("MOP", "MVC MOP", "SUB MOP", "MOP Description", "Payment Type",
+         "Payment Method", "Payment Mode", "Mode of Payment")
     )
     trc_vrc_col = find_fallback_column(
         (
@@ -574,28 +527,9 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     )
 
     if mop_col is not None:
-        mop_keys = (
-            df[mop_col]
-            .map(normalize_value_key)
-            .map(lambda value: re.sub(r"[^a-z0-9]", "", value))
-        )
-        local_vehicle_mask = mop_keys.isin(
-            {
-                "localvehiclecommercial",
-                "localvehicle",
-                "localcommercial",
-            }
-        )
-        local_vehicle_mask |= mop_keys.str.contains("localvehiclecommercial", na=False)
-        mask |= reason_not_match & local_vehicle_mask
-
+        mask |= fallback & df[mop_col].map(reason_match_key).eq("localvehiclecommercial")
     if trc_vrc_col is not None:
-        trc_vrc_keys = (
-            df[trc_vrc_col]
-            .map(reason_match_key)
-            .fillna("")
-        )
-        mask |= reason_not_match & trc_vrc_keys.eq("discountrp")
+        mask |= fallback & df[trc_vrc_col].map(reason_match_key).eq("discountrp")
 
     filtered = df.loc[mask].reset_index(drop=True)
     print(
@@ -853,9 +787,12 @@ def load_etc_from_folder(
         input_date_aliases,
         source_column="__month_source_file",
     )
+    # The shared merger coalesces other codes into "reason". Keep it separate
+    # until import is complete, then restore the existing output column name.
+    df.rename(columns={"transaction_reason": "reason"}, inplace=True)
+    df = filter_etc_by_reason(df, config)
     df.drop(columns=["__month_source_file"], errors="ignore", inplace=True)
     df = filter_etc_by_vehicle_class(df, config)
-    df = filter_etc_by_reason(df, config)
     # Persist filtered merge so downstream checks match the pipeline input.
     df.to_csv(merged_path, index=False, encoding="utf-8-sig")
     print(f"Wrote filtered ETC merge: {merged_path}")
