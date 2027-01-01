@@ -3571,8 +3571,30 @@ def _download_slot_files(
         used_names.add(base_name.lower())
         dest = dest_dir / base_name
         if progress_callback is not None:
-            progress_callback(index, len(files), base_name)
-        paths.append(download_to_path(row.s3_key, dest))
+            progress_callback(index, len(files), base_name, "downloading")
+        try:
+            downloaded = download_to_path(row.s3_key, dest)
+            if not downloaded.is_file():
+                raise FileNotFoundError(
+                    f"download returned without creating {downloaded}"
+                )
+            actual_size = downloaded.stat().st_size
+            expected_size = int(row.file_size_bytes or 0)
+            if actual_size <= 0:
+                raise RuntimeError("downloaded file is empty")
+            if expected_size and actual_size != expected_size:
+                raise RuntimeError(
+                    f"size mismatch: expected {expected_size:,} bytes, "
+                    f"received {actual_size:,} bytes"
+                )
+        except Exception as exc:  # noqa: BLE001 - attach slot/name/key context
+            raise RuntimeError(
+                f"Could not download {slot} input {row.original_file_name!r} "
+                f"from S3 key {row.s3_key!r}: {type(exc).__name__}: {exc}"
+            ) from exc
+        paths.append(downloaded)
+        if progress_callback is not None:
+            progress_callback(index, len(files), base_name, "downloaded")
     return paths
 
 
@@ -3664,18 +3686,63 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
     permit_cache_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    etc_paths = _download_slot_files(job, "etc", etc_dir)
+    def report_download(slot: str):
+        def report(index: int, total: int, filename: str, phase: str) -> None:
+            job.progress_message = (
+                f"Downloading E06 inputs — {slot.upper()} "
+                f"{index}/{total}: {filename} ({phase})"
+            )
+            db.session.commit()
+            logger.info(
+                "E06 job %s input %s %s %s/%s: %s",
+                job.job_uuid,
+                slot,
+                phase,
+                index,
+                total,
+                filename,
+            )
+
+        return report
+
+    etc_paths = _download_slot_files(
+        job, "etc", etc_dir, progress_callback=report_download("ETC")
+    )
     if not etc_paths:
         raise RuntimeError("No ETC files on this E06 job.")
-    vrn_paths = _download_slot_files(job, "vrn", vrn_dir)
+    vrn_paths = _download_slot_files(
+        job, "vrn", vrn_dir, progress_callback=report_download("VRN")
+    )
     if not vrn_paths:
         raise RuntimeError("No VRN files on this E06 job.")
-    permit_paths = _download_slot_files(job, "permit", permit_dir)
+    permit_paths = _download_slot_files(
+        job,
+        "permit",
+        permit_dir,
+        progress_callback=report_download("permit"),
+    )
     rates_dir = process_dir / "rates"
     rates_dir.mkdir(parents=True, exist_ok=True)
-    rates_paths = _download_slot_files(job, "rates", rates_dir)
+    rates_paths = _download_slot_files(
+        job, "rates", rates_dir, progress_callback=report_download("rates")
+    )
     if len(rates_paths) != 1:
         raise RuntimeError("E06 requires exactly one uploaded rates workbook.")
+    staged_inputs = [*etc_paths, *vrn_paths, *permit_paths, *rates_paths]
+    missing_inputs = [str(path) for path in staged_inputs if not path.is_file()]
+    if missing_inputs:
+        raise RuntimeError(
+            "E06 input staging finished but local files are missing: "
+            + ", ".join(missing_inputs)
+        )
+    logger.info(
+        "E06 job %s verified local inputs: ETC=%s VRN=%s permit=%s rates=%s",
+        job.job_uuid,
+        len(etc_paths),
+        len(vrn_paths),
+        len(permit_paths),
+        len(rates_paths),
+    )
     cached_permit_files = _download_recent_permit_scrape_cache(permit_cache_dir)
     if cached_permit_files:
         logger.info(
@@ -3692,7 +3759,8 @@ def _run_e6_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         effective_scrape_mode = "export"
     else:
         job.progress_message = (
-            "Running E06 (live permit scrape — see SCRAPE_* in Website/backend/.env)…"
+            "E06 inputs downloaded; starting processing. Permit scraping may "
+            "follow if cached/uploaded permit data is incomplete."
         )
         effective_scrape_mode = "live"
     db.session.commit()
