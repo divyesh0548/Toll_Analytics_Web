@@ -14,7 +14,7 @@ def release_db_connection() -> None:
     db.session.remove()
 
 
-def commit_with_retry(*, attempts: int = 3, pause_sec: float = 0.5) -> None:
+def commit_with_retry(*, attempts: int = 5, pause_sec: float = 0.5) -> None:
     """Commit; on stale/disconnected Postgres, rollback, refresh pool, retry."""
     last: OperationalError | None = None
     for attempt in range(max(1, attempts)):
@@ -25,8 +25,12 @@ def commit_with_retry(*, attempts: int = 3, pause_sec: float = 0.5) -> None:
             last = exc
             db.session.rollback()
             release_db_connection()
+            try:
+                db.engine.dispose()
+            except Exception:  # noqa: BLE001 - commit retry can still reconnect
+                pass
             if attempt + 1 >= attempts:
                 break
-            time.sleep(pause_sec * (attempt + 1))
+            time.sleep(min(8.0, pause_sec * (2**attempt)))
     assert last is not None
     raise last

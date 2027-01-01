@@ -101,15 +101,12 @@ _pending_scrape_modes_lock = threading.Lock()
 # Survives progress_message overwrites within this process (gunicorn 1 worker).
 _pending_scrape_modes: dict[str, str] = {}
 _pending_db_failure_lock = threading.Lock()
-# Worker threads can lose their DB connection while recording progress or a
-# terminal status. Keep these for retry from the worker loop after Postgres is
-# reachable again, instead of leaving the job permanently marked "running".
-_pending_db_failures: dict[int, tuple[str, float]] = {}
 # A job can have a definite script failure even if saving its failed status
 # hits a transient DB error. Preserve that outcome so it is not mislabeled as
 # an interrupted job during the reconnect recovery.
 _pending_job_failures: dict[int, tuple[str, float]] = {}
 _DB_FAILURE_RECOVERY_RETRY_SEC = 10.0
+_NETWORK_JOB_FAILURE_MESSAGE = "Failed due to network failure"
 _WORKER_MAX_PARALLEL = exception_job_max_parallel()
 # Serialize claims across backend processes too. The thread-pool limit alone is
 # process-local, while the job table may be shared by more than one server.
@@ -823,109 +820,6 @@ def _is_database_connection_error(exc: BaseException) -> bool:
     return False
 
 
-def _persist_worker_db_failure(job_id: int, reason: str) -> bool:
-    """Reconnect and mark an active job interrupted, including its pipeline."""
-    from app.models.exception_pipeline import (
-        ExceptionPipelineBatch,
-        ExceptionPipelineBatchStep,
-    )
-
-    db.session.rollback()
-    db.session.remove()
-    job = db.session.get(ExceptionJob, job_id)
-    if job is None or job.status not in {"running", "queued"}:
-        return True
-
-    step = ExceptionPipelineBatchStep.query.filter_by(
-        child_job_uuid=job.job_uuid
-    ).first()
-    batch = step.batch if step is not None else None
-    if batch is None:
-        batch = ExceptionPipelineBatch.query.filter_by(
-            analytics_job_uuid=job.job_uuid
-        ).first()
-
-    _mark_job_interrupted(job, reason=reason)
-    if batch is not None and str(batch.status or "") not in {
-        "cancelled",
-        "failed",
-        "succeeded",
-    }:
-        batch.status = "interrupted"
-        batch.error_message = reason
-        batch.finished_at = None
-        batch.progress_message = (
-            "Paused because the database connection was lost. "
-            "Check partial outputs before resuming."
-        )
-        # Pause this child and queued siblings so another step cannot start
-        # after a job lost its database connection. Sibling jobs already
-        # executing keep their running state; they still have a live worker
-        # and must not be queued a second time.
-        for batch_step in batch.steps:
-            if batch_step.status != "queued" and not (
-                batch_step.status == "running"
-                and batch_step.child_job_uuid == job.job_uuid
-            ):
-                continue
-            batch_step.status = "interrupted"
-            batch_step.error_message = reason
-            if batch_step.child_job_uuid:
-                child_job = ExceptionJob.query.filter_by(
-                    job_uuid=batch_step.child_job_uuid
-                ).first()
-                if child_job is not None and child_job.status in {
-                    "running",
-                    "queued",
-                }:
-                    _mark_job_interrupted(child_job, reason=reason)
-        if batch.analytics_job_uuid:
-            analytics_job = ExceptionJob.query.filter_by(
-                job_uuid=batch.analytics_job_uuid
-            ).first()
-            if analytics_job is not None and (
-                analytics_job.status == "queued"
-                or analytics_job.job_uuid == job.job_uuid
-            ):
-                _mark_job_interrupted(analytics_job, reason=reason)
-
-    db.session.commit()
-    try:
-        folder = local_job_workspace(job)
-        if folder is not None and folder.is_dir():
-            write_job_retention_stamp(
-                folder,
-                job_uuid=job.job_uuid,
-                process_name=job.process_name or folder.name,
-                status="interrupted",
-                started_at=job.started_at,
-                finished_at=None,
-            )
-    except Exception:  # noqa: BLE001
-        logger.exception(
-            "Could not retain local files for interrupted job_id=%s", job_id
-        )
-    return True
-
-
-def _recover_worker_db_failure(job_id: int, reason: str, *, attempts: int = 3) -> bool:
-    """Try to persist a disconnect recovery; return False if DB is still down."""
-    for attempt in range(max(1, attempts)):
-        try:
-            return _persist_worker_db_failure(job_id, reason)
-        except Exception:  # noqa: BLE001
-            db.session.rollback()
-            db.session.remove()
-            if attempt + 1 >= attempts:
-                logger.exception(
-                    "Could not mark job_id=%s interrupted after database disconnect",
-                    job_id,
-                )
-                return False
-            time.sleep(0.5 * (attempt + 1))
-    return False
-
-
 def _persist_worker_failed_status(job_id: int, failure_message: str) -> bool:
     """Persist a known program failure on a fresh session after a DB error."""
     from app.models.exception_pipeline import (
@@ -947,6 +841,8 @@ def _persist_worker_failed_status(job_id: int, failure_message: str) -> bool:
         job.status = "failed"
         job.error_message = failure_message
         job.progress_message = "Failed."
+        if failure_message == _NETWORK_JOB_FAILURE_MESSAGE:
+            job.progress_message = _NETWORK_JOB_FAILURE_MESSAGE
         job.finished_at = _utc_now()
     elif job.status != "failed":
         return True
@@ -994,9 +890,6 @@ def _schedule_worker_failed_status_recovery(
             failure_message,
             time.monotonic() + _DB_FAILURE_RECOVERY_RETRY_SEC,
         )
-        # A concrete processing failure takes precedence over generic DB-loss
-        # recovery for this same worker thread.
-        _pending_db_failures.pop(job_id, None)
 
     for attempt in range(3):
         try:
@@ -1007,6 +900,10 @@ def _schedule_worker_failed_status_recovery(
         except Exception:  # noqa: BLE001
             db.session.rollback()
             db.session.remove()
+            try:
+                db.engine.dispose()
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not dispose DB pool during status retry", exc_info=True)
             if attempt >= 2:
                 logger.exception(
                     "Could not persist genuine failure for job_id=%s; "
@@ -1043,50 +940,27 @@ def _retry_pending_worker_failed_statuses() -> None:
         except Exception:  # noqa: BLE001
             db.session.rollback()
             db.session.remove()
+            try:
+                db.engine.dispose()
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not dispose DB pool during pending status retry", exc_info=True)
             logger.exception(
                 "Could not yet persist genuine failure for job_id=%s", job_id
             )
 
 
 def _schedule_worker_db_failure_recovery(job_id: int, exc: BaseException) -> None:
-    with _pending_db_failure_lock:
-        pending_failure = _pending_job_failures.get(job_id)
-    if pending_failure is not None:
-        _schedule_worker_failed_status_recovery(job_id, pending_failure[0])
-        return
-
-    detail = str(exc).strip() or exc.__class__.__name__
-    reason = (
-        "Database connection was lost while the worker was processing this job: "
-        f"{detail[:1500]}"
+    """Fail a job after a transient database/network disconnect is recognized."""
+    logger.error(
+        "Job %s stopped after database/network failure; will mark it failed "
+        "once the database reconnects: %s",
+        job_id,
+        str(exc)[:1500],
     )
-    with _pending_db_failure_lock:
-        _pending_db_failures[job_id] = (
-            reason,
-            time.monotonic() + _DB_FAILURE_RECOVERY_RETRY_SEC,
-        )
-    if _recover_worker_db_failure(job_id, reason):
-        with _pending_db_failure_lock:
-            _pending_db_failures.pop(job_id, None)
-
-
-def _retry_pending_worker_db_failures() -> None:
-    now = time.monotonic()
-    with _pending_db_failure_lock:
-        due = [
-            (job_id, reason)
-            for job_id, (reason, retry_at) in _pending_db_failures.items()
-            if retry_at <= now
-        ]
-        for job_id, (reason, _) in due:
-            _pending_db_failures[job_id] = (
-                reason,
-                now + _DB_FAILURE_RECOVERY_RETRY_SEC,
-            )
-    for job_id, reason in due:
-        if _recover_worker_db_failure(job_id, reason, attempts=1):
-            with _pending_db_failure_lock:
-                _pending_db_failures.pop(job_id, None)
+    _schedule_worker_failed_status_recovery(
+        job_id,
+        _NETWORK_JOB_FAILURE_MESSAGE,
+    )
 
 
 def recover_orphaned_running_jobs() -> int:
@@ -2150,7 +2024,6 @@ def start_exception_job_worker(app) -> None:
                 try:
                     with app.app_context():
                         _retry_pending_worker_failed_statuses()
-                        _retry_pending_worker_db_failures()
                         _maybe_cleanup_staging()
                         _maybe_cleanup_expired_jobs()
                         _maybe_cleanup_ihmcl_scrape_cache()
@@ -2534,8 +2407,13 @@ def _process_claimed_job(job_id: int) -> None:
         if _is_database_connection_error(job_error):
             # Do not issue another query/commit through a failed SQLAlchemy
             # transaction. The worker-thread wrapper reconnects and marks the
-            # job interrupted after this finally block has released resources.
+            # job failed after this finally block has released resources.
             database_disconnected = True
+            job.status = "failed"
+            job.error_message = _NETWORK_JOB_FAILURE_MESSAGE
+            job.progress_message = _NETWORK_JOB_FAILURE_MESSAGE
+            job.finished_at = _utc_now()
+            job.update_total_runtime()
             logger.exception(
                 "Database connection lost while finalizing job %s", job_uuid
             )

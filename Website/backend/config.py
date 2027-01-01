@@ -35,6 +35,10 @@ class Config:
     SQLALCHEMY_ENGINE_OPTIONS = {
         "pool_pre_ping": True,
         "pool_recycle": int(os.getenv("DB_POOL_RECYCLE_SEC", "280")),
+        # Reuse the most recently checked connection first. Together with
+        # pool_pre_ping this keeps an old disconnected socket from blocking a
+        # fresh connection after a brief DNS/network outage.
+        "pool_use_lifo": True,
         "connect_args": {
             "connect_timeout": 15,
             "application_name": "toll_analytics_backend",
