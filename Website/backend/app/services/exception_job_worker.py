@@ -3077,8 +3077,8 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         job,
         "lifecycle",
         lifecycle_dir,
-        progress_callback=lambda index, total, name: report_download_progress(
-            f"Downloading E05 lifecycle input {index}/{total}: {name}"
+        progress_callback=lambda index, total, name, state: report_download_progress(
+            f"E05 lifecycle input {index}/{total} {state}: {name}"
         ),
     )
     if not lifecycle_paths:
@@ -3095,8 +3095,8 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         job,
         "rates",
         rates_dir,
-        progress_callback=lambda index, total, name: report_download_progress(
-            f"Downloading E05 rates workbook {index}/{total}: {name}"
+        progress_callback=lambda index, total, name, state: report_download_progress(
+            f"E05 rates workbook {index}/{total} {state}: {name}"
         ),
     )
     if not rates_paths:
@@ -3111,8 +3111,8 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         job,
         "ihmcl",
         ihmcl_dir,
-        progress_callback=lambda index, total, name: report_download_progress(
-            f"Downloading E05 uploaded IHMCL file {index}/{total}: {name}"
+        progress_callback=lambda index, total, name, state: report_download_progress(
+            f"E05 uploaded IHMCL file {index}/{total} {state}: {name}"
         ),
     )
     ihmcl_dest = ihmcl_paths[0] if ihmcl_paths else None
@@ -3136,8 +3136,8 @@ def _run_e5_job(job: ExceptionJob) -> tuple[Path, subprocess.Popen | None]:
         job,
         "invalid_table",
         vil_output_dir,
-        progress_callback=lambda index, total, name: report_download_progress(
-            f"Downloading E05 invalid-table file {index}/{total}: {name}"
+        progress_callback=lambda index, total, name, state: report_download_progress(
+            f"E05 invalid-table file {index}/{total} {state}: {name}"
         ),
     )
     if invalid_paths:
