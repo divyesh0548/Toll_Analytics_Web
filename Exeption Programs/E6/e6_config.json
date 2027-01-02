@@ -163,6 +163,18 @@
       "DISCOUNTRP",
       "Local Tariff Pass Comm"
     ],
+    "mop_keep_values": [
+      "Local Vehicle Commercial",
+      "Local Tariff",
+      "Local Tariff Pass",
+      "Local Tariff Pass Comm"
+    ],
+    "trc_vrc_keep_values": [
+      "DISCOUNTRP",
+      "DISCOUNTLP",
+      "DISCOUNTMP",
+      "Local Tariff Pass Comm"
+    ],
     "etc_class_remove_indexes": ["1"]
   },
   "columns": {

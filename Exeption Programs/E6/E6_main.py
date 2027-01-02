@@ -464,7 +464,7 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     """
     Keep discounted-pass ETC rows.
 
-    Use MOP or TRC/VRC only for reports without a populated Reason column.
+    Use MOP or TRC/VRC when Reason is missing or blank for that row.
     """
     etc_cfg = config.get("etc_merge") or {}
     keep_values = etc_cfg.get("reason_keep_values")
@@ -497,19 +497,20 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     reasons = (df[reason_col] if reason_col else pd.Series("", index=df.index))
     reasons = reasons.fillna("").astype(str).str.strip()
     populated = ~reasons.str.casefold().isin({"", "nan", "none", "nat", "<na>"})
-    if "__month_source_file" in df:
-        fallback = ~populated.groupby(df["__month_source_file"], dropna=False).transform("any")
-    else:
-        fallback = pd.Series(not populated.any(), index=df.index)
+    # The fallback belongs to each row. A populated Reason in one row must not
+    # disable MOP/TRC-VRC fallback for another blank Reason row.
+    fallback = ~populated
 
     reason_keys = reasons.map(reason_match_key)
     mask = reason_keys.isin(keep_set) | reason_keys.str.startswith("discount")
     mop_col = find_fallback_column(
-        ("MOP", "MVC MOP", "SUB MOP", "MOP Description", "Payment Type",
+        ("mop", "MOP", "MVC MOP", "SUB MOP", "MOP_DESCRIPTION",
+         "MOP Description", "Payment Type", "PAYMENT_TYPE",
          "Payment Method", "Payment Mode", "Mode of Payment")
     )
     trc_vrc_col = find_fallback_column(
         (
+            "trc_vrc_reason_code",
             "TRC VRC Reason Code",
             "Trc Vrc Reason Code",
             "TRC/VRC Reason Code",
@@ -527,9 +528,48 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
     )
 
     if mop_col is not None:
-        mask |= fallback & df[mop_col].map(reason_match_key).eq("localvehiclecommercial")
+        mop_keys = df[mop_col].map(reason_match_key)
+        mop_keep_keys = {
+            reason_match_key(v)
+            for v in (etc_cfg.get("mop_keep_values") or [])
+            if reason_match_key(v)
+        }
+        mop_keep_keys.update({
+            "localvehiclecommercial",
+            "localtariff",
+            "localtariffpass",
+            "localtariffpasscomm",
+            "discountlp",
+            "discountmp",
+            "discountrp",
+        })
+        mop_match = (
+            mop_keys.isin(mop_keep_keys)
+            | mop_keys.str.startswith("discount")
+            | (mop_keys.str.contains("local") & mop_keys.str.contains("commercial"))
+            | mop_keys.str.contains("tariff")
+        )
+        mask |= fallback & mop_match
     if trc_vrc_col is not None:
-        mask |= fallback & df[trc_vrc_col].map(reason_match_key).eq("discountrp")
+        trc_keys = df[trc_vrc_col].map(reason_match_key)
+        trc_keep_keys = {
+            reason_match_key(v)
+            for v in (etc_cfg.get("trc_vrc_keep_values") or keep_values)
+            if reason_match_key(v)
+        }
+        trc_keep_keys.update({
+            "discountrp",
+            "discountlp",
+            "discountmp",
+            "localtariffpass",
+            "localtariffpasscomm",
+        })
+        trc_match = (
+            trc_keys.isin(trc_keep_keys)
+            | trc_keys.str.startswith("discount")
+            | trc_keys.str.contains("tariff")
+        )
+        mask |= fallback & trc_match
 
     filtered = df.loc[mask].reset_index(drop=True)
     print(
