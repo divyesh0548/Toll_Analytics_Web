@@ -210,6 +210,7 @@ def _run_e05(period: str, rates: Path, run_dir: Path) -> Path:
 
 
 def _run_e06(period: str, rates: Path, run_dir: Path) -> Path:
+    print(f"\nE06 {period}: validating input folders and rates…", flush=True)
     etc_folder = _configured_path(E06_ETC_FOLDER, "E06_ETC_FOLDER")
     vrn_folder = _configured_path(E06_VRN_FOLDER, "E06_VRN_FOLDER")
     permit_folder = _configured_path(
@@ -221,11 +222,18 @@ def _run_e06(period: str, rates: Path, run_dir: Path) -> Path:
     permit_cache_dir = run_dir / "permit_cache"
     permit_cache_dir.mkdir(parents=True, exist_ok=True)
 
+    print(
+        f"E06 {period}: connecting to the shared permit cache and staging recent files…",
+        flush=True,
+    )
     e5 = _import_from_program("Main_E5", E5_ROOT)
     app, worker, _env_file = e5._standalone_ihmcl_checkpoint_runtime()
     with app.app_context():
         staged_count = worker._download_recent_permit_scrape_cache(permit_cache_dir)
-    print(f"E06 {period}: staged {staged_count:,} recent shared permit cache file(s).")
+    print(
+        f"E06 {period}: staged {staged_count:,} recent shared permit cache file(s).",
+        flush=True,
+    )
 
     command = [
         sys.executable,
@@ -252,11 +260,19 @@ def _run_e06(period: str, rates: Path, run_dir: Path) -> Path:
     )
     publisher.start()
     try:
+        print(
+            f"E06 {period}: running query with {len(list(etc_folder.iterdir())):,} ETC "
+            f"and {len(list(vrn_folder.iterdir())):,} VRN input file(s)…",
+            flush=True,
+        )
         _run(command, cwd=E6_ROOT, env=env, label=f"E06 {period}")
     finally:
+        print(f"E06 {period}: flushing permit-cache checkpoint…", flush=True)
         publisher.stop_and_flush()
+    print(f"E06 {period}: publishing newly scraped permit-cache files…", flush=True)
     with app.app_context():
         worker._publish_new_permit_scrape_cache(permit_cache_dir)
+    print(f"E06 {period}: permit-cache checkpoint publishing finished.", flush=True)
     if not output.is_file():
         # An all-filtered E06 run can legitimately return no file. The final
         # metrics step uses source ETC months to record no-output periods.
@@ -573,13 +589,16 @@ def main() -> int:
         OUTPUT_ROOT.mkdir(parents=True)
     print(
         f"Local rate-period run for plaza {PLAZA_IDENTIFIER}; "
-        f"cutoff={RATE_CUTOFF.isoformat()}. Publishing the combined result only."
+        f"cutoff={RATE_CUTOFF.isoformat()}. Publishing the combined result only.",
+        flush=True,
     )
 
     with tempfile.TemporaryDirectory(prefix="rate_period_work_", dir=OUTPUT_ROOT) as work:
         work_root = Path(work)
         if query == "E04":
+            print("E04: starting before-cutoff rate run…", flush=True)
             early = _run_e04("before", before_rates, work_root / "E04" / "before")
+            print("E04: starting from-cutoff rate run…", flush=True)
             late = _run_e04("after", after_rates, work_root / "E04" / "after")
             _combine_single_sheet(
                 early,
@@ -590,12 +609,16 @@ def main() -> int:
             )
             _publish_e04(OUTPUT_ROOT / "E04_combined.xlsx")
         elif query == "E05":
+            print("E05: starting before-cutoff rate run…", flush=True)
             early = _run_e05("before", before_rates, work_root / "E05" / "before")
+            print("E05: starting from-cutoff rate run…", flush=True)
             late = _run_e05("after", after_rates, work_root / "E05" / "after")
             _combine_e05(early, late, OUTPUT_ROOT / "E05_combined.xlsx")
             _publish_e05(OUTPUT_ROOT / "E05_combined.xlsx")
         elif query == "E06":
+            print("E06: starting before-cutoff rate run…", flush=True)
             early = _run_e06("before", before_rates, work_root / "E06" / "before")
+            print("E06: starting from-cutoff rate run…", flush=True)
             late = _run_e06("after", after_rates, work_root / "E06" / "after")
             _combine_single_sheet(
                 early,
