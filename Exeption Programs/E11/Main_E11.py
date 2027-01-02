@@ -26,6 +26,8 @@ import os
 import re
 import sys
 import zipfile
+import csv
+import traceback
 from collections import Counter, defaultdict
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -391,7 +393,13 @@ def read_vrn_file(path: Path, config: dict) -> pd.DataFrame:
 
     workbook = None
     if path.suffix.lower() == ".csv":
-        raw = pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.reader(handle))
+        width = max((len(row) for row in rows), default=0)
+        raw = pd.DataFrame(
+            [row + [""] * (width - len(row)) for row in rows],
+            dtype=str,
+        )
         if raw.empty:
             raise ValueError(f"File is empty: {path.name}")
         candidate_sheets = [(None, raw)]
@@ -1075,5 +1083,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:  # noqa: BLE001
-        print(f"\nERROR: {exc}")
+        traceback.print_exc()
+        print(f"\nERROR: {type(exc).__name__}: {exc}")
         sys.exit(1)

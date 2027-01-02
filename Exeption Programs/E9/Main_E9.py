@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import traceback
 import zipfile
 from collections import defaultdict
 from datetime import datetime
@@ -98,6 +99,7 @@ HEADER_SCAN_ROWS = 25
 
 _BLANK = {"", "na", "n/a", "null", "none", "nat", "nan", "-"}
 _DATE_FORMATS = (
+    "%Y-%m-%d %H:%M:%S.%f",
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%d %H:%M",
     "%d-%m-%Y %H:%M:%S",
@@ -837,5 +839,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:  # noqa: BLE001
-        print(f"\nERROR: {exc}")
+        traceback.print_exc()
+        print(f"\nERROR: {type(exc).__name__}: {exc}")
         sys.exit(1)
