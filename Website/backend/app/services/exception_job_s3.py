@@ -32,9 +32,10 @@ else:
 
 S3_ROOT_PREFIX = "Toll Analytics Files"
 IHMCL_SCRAPE_CACHE_PREFIX = f"{S3_ROOT_PREFIX}/shared/ihmcl-scrape-cache/"
-IHMCL_SCRAPE_CACHE_RETENTION_DAYS = 30
+IHMCL_SCRAPE_CACHE_RETENTION_DAYS = 60
 PERMIT_SCRAPE_CACHE_PREFIX = f"{S3_ROOT_PREFIX}/shared/permit-scrape-cache/"
-PERMIT_SCRAPE_CACHE_RETENTION_DAYS = 30
+PERMIT_SCRAPE_CACHE_RETENTION_DAYS = 60
+SCRAPE_CACHE_AGGREGATE_THRESHOLD_BYTES = 10 * 1024 * 1024
 # Stored in s3_key when PUBLISH_EXCEPTION_RESULTS=0 (file stays on disk).
 LOCAL_OBJECT_PREFIX = "local:"
 
@@ -616,6 +617,47 @@ def upload_ihmcl_scrape_cache(*, body: bytes, original_file_name: str) -> dict:
     }
 
 
+def _upload_scrape_cache_file(
+    *, prefix: str, file_path: Path, original_file_name: str
+) -> dict:
+    """Stream a compacted scrape cache file into its shared S3 prefix."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    bucket = bucket_name()
+    region = _require_env("AWS_REGION")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    key = f"{prefix}{stamp}_{uuid.uuid4().hex[:12]}_{_safe_filename(original_file_name)}"
+    client = s3_client()
+    suffix = path.suffix.lower()
+    content_type = (
+        "text/csv"
+        if suffix == ".csv"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    client.upload_file(
+        str(path),
+        bucket,
+        key,
+        ExtraArgs={"ContentType": content_type},
+    )
+    size = path.stat().st_size
+    return {
+        "bucket": bucket,
+        "s3_key": key,
+        "file_url": object_url(bucket, region, key),
+        "file_size_bytes": size,
+    }
+
+
+def upload_ihmcl_scrape_cache_file(*, file_path: Path, original_file_name: str) -> dict:
+    return _upload_scrape_cache_file(
+        prefix=IHMCL_SCRAPE_CACHE_PREFIX,
+        file_path=file_path,
+        original_file_name=original_file_name,
+    )
+
+
 def list_ihmcl_scrape_cache_objects(
     *, retention_days: int = IHMCL_SCRAPE_CACHE_RETENTION_DAYS
 ) -> list[dict]:
@@ -658,7 +700,12 @@ def cleanup_expired_ihmcl_scrape_cache(
                 continue
             if modified.tzinfo is None:
                 modified = modified.replace(tzinfo=timezone.utc)
-            if modified < cutoff and item.get("Key"):
+            size = int(item.get("Size") or 0)
+            if (
+                modified < cutoff
+                and size >= SCRAPE_CACHE_AGGREGATE_THRESHOLD_BYTES
+                and item.get("Key")
+            ):
                 expired.append(item["Key"])
     delete_keys(expired)
     return len(expired)
@@ -694,6 +741,14 @@ def upload_permit_scrape_cache(*, body: bytes, original_file_name: str) -> dict:
         "file_url": object_url(bucket, region, key),
         "file_size_bytes": len(body),
     }
+
+
+def upload_permit_scrape_cache_file(*, file_path: Path, original_file_name: str) -> dict:
+    return _upload_scrape_cache_file(
+        prefix=PERMIT_SCRAPE_CACHE_PREFIX,
+        file_path=file_path,
+        original_file_name=original_file_name,
+    )
 
 
 def list_permit_scrape_cache_objects(
@@ -737,7 +792,12 @@ def cleanup_expired_permit_scrape_cache(
                 continue
             if modified.tzinfo is None:
                 modified = modified.replace(tzinfo=timezone.utc)
-            if modified < cutoff and item.get("Key"):
+            size = int(item.get("Size") or 0)
+            if (
+                modified < cutoff
+                and size >= SCRAPE_CACHE_AGGREGATE_THRESHOLD_BYTES
+                and item.get("Key")
+            ):
                 expired.append(item["Key"])
     delete_keys(expired)
     return len(expired)

@@ -17,6 +17,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -43,6 +44,7 @@ from app.services.exception_job_cleanup import (
 from app.services.exception_job_s3 import (
     IHMCL_SCRAPE_CACHE_RETENTION_DAYS,
     PERMIT_SCRAPE_CACHE_RETENTION_DAYS,
+    SCRAPE_CACHE_AGGREGATE_THRESHOLD_BYTES,
     cleanup_expired_ihmcl_scrape_cache,
     cleanup_expired_permit_scrape_cache,
     delete_keys,
@@ -53,6 +55,12 @@ from app.services.exception_job_s3 import (
     upload_ihmcl_scrape_cache,
     upload_permit_scrape_cache,
     upload_bytes,
+)
+from app.services.scrape_cache_maintenance import (
+    acquire_shared_scrape_cache_lock,
+    release_shared_scrape_cache_lock,
+    run_daily_scrape_cache_maintenance,
+    shared_scrape_cache_lock,
 )
 from app.services.exception_program_catalog import (
     E04_PROGRAM,
@@ -117,6 +125,8 @@ _STAGING_CLEANUP_INTERVAL_SEC = 3600
 _last_job_cleanup_at: float = 0.0
 _last_ihmcl_cache_cleanup_at: float = 0.0
 _last_permit_cache_cleanup_at: float = 0.0
+_last_scrape_cache_maintenance_day: str | None = None
+_last_scrape_cache_maintenance_attempt: float = 0.0
 _JOB_CLEANUP_INTERVAL_SEC = 12 * 3600  # every 12 hours
 
 
@@ -1134,7 +1144,9 @@ def _maybe_cleanup_ihmcl_scrape_cache() -> None:
         expired_cache_ids = [
             row[0]
             for row in IhmclScrapeCacheFile.query.filter(
-                IhmclScrapeCacheFile.created_at < cutoff
+                IhmclScrapeCacheFile.created_at < cutoff,
+                IhmclScrapeCacheFile.file_size_bytes
+                >= SCRAPE_CACHE_AGGREGATE_THRESHOLD_BYTES,
             )
             .with_entities(IhmclScrapeCacheFile.id)
             .all()
@@ -1187,7 +1199,9 @@ def _maybe_cleanup_permit_scrape_cache() -> None:
         expired_file_ids = [
             row.id
             for row in PermitScrapeCacheFile.query.filter(
-                PermitScrapeCacheFile.created_at < cutoff
+                PermitScrapeCacheFile.created_at < cutoff,
+                PermitScrapeCacheFile.file_size_bytes
+                >= SCRAPE_CACHE_AGGREGATE_THRESHOLD_BYTES,
             ).all()
         ]
         if expired_file_ids:
@@ -1215,7 +1229,60 @@ def _maybe_cleanup_permit_scrape_cache() -> None:
         )
 
 
+def _maybe_maintain_scrape_caches_daily() -> None:
+    """Run cache compaction once per calendar day during the configured hour."""
+    global _last_scrape_cache_maintenance_day
+    global _last_scrape_cache_maintenance_attempt
+    if time.monotonic() - _last_scrape_cache_maintenance_attempt < 60:
+        return
+    _last_scrape_cache_maintenance_attempt = time.monotonic()
+    timezone_name = os.getenv("SCRAPE_CACHE_MAINTENANCE_TIMEZONE", "Asia/Kolkata")
+    try:
+        maintenance_hour = min(
+            23,
+            max(0, int(os.getenv("SCRAPE_CACHE_MAINTENANCE_HOUR", "3"))),
+        )
+    except ValueError:
+        maintenance_hour = 3
+    try:
+        local_now = datetime.now(ZoneInfo(timezone_name))
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Invalid SCRAPE_CACHE_MAINTENANCE_TIMEZONE=%r; using Asia/Kolkata",
+            timezone_name,
+        )
+        local_now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    if local_now.hour < maintenance_hour:
+        return
+    today = local_now.date().isoformat()
+    if _last_scrape_cache_maintenance_day == today:
+        return
+    try:
+        if run_daily_scrape_cache_maintenance():
+            _last_scrape_cache_maintenance_day = today
+            logger.info(
+                "Completed daily scrape-cache aggregation for %s (%s)",
+                today,
+                timezone_name,
+            )
+    except Exception:  # noqa: BLE001
+        _last_scrape_cache_maintenance_day = today
+        logger.exception("Daily scrape-cache aggregation failed; it will retry tomorrow")
+
+
 def _download_recent_ihmcl_scrape_cache(
+    dest_dir: Path,
+    *,
+    progress_callback=None,
+) -> int:
+    with shared_scrape_cache_lock():
+        return _download_recent_ihmcl_scrape_cache_unlocked(
+            dest_dir,
+            progress_callback=progress_callback,
+        )
+
+
+def _download_recent_ihmcl_scrape_cache_unlocked(
     dest_dir: Path,
     *,
     progress_callback=None,
@@ -1302,6 +1369,11 @@ def _download_recent_ihmcl_scrape_cache(
 
 
 def _download_recent_permit_scrape_cache(dest_dir: Path) -> int:
+    with shared_scrape_cache_lock():
+        return _download_recent_permit_scrape_cache_unlocked(dest_dir)
+
+
+def _download_recent_permit_scrape_cache_unlocked(dest_dir: Path) -> int:
     """Stage the recent S3 workbooks listed in the permit cache file table."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     _track_permit_scrape_cache_objects(list_permit_scrape_cache_objects())
@@ -1994,7 +2066,6 @@ def start_exception_job_worker(app) -> None:
             _maybe_cleanup_permit_scrape_cache()
         except Exception:  # noqa: BLE001
             logger.exception("Initial permit scrape cache cleanup failed")
-
     def _run_job_in_thread(job_id: int) -> None:
         with app.app_context():
             try:
@@ -2040,6 +2111,27 @@ def start_exception_job_worker(app) -> None:
 
     thread = threading.Thread(target=loop, name="exception-job-worker", daemon=True)
     thread.start()
+
+    def scrape_cache_maintenance_loop() -> None:
+        while True:
+            try:
+                with app.app_context():
+                    _maybe_maintain_scrape_caches_daily()
+            except Exception:  # noqa: BLE001
+                logger.exception("Scrape-cache maintenance scheduler error")
+            time.sleep(30)
+
+    maintenance_thread = threading.Thread(
+        target=scrape_cache_maintenance_loop,
+        name="scrape-cache-maintenance",
+        daemon=True,
+    )
+    maintenance_thread.start()
+    logger.info(
+        "Scrape-cache maintenance scheduler started (time=%s:00, timezone=%s)",
+        os.getenv("SCRAPE_CACHE_MAINTENANCE_HOUR", "3"),
+        os.getenv("SCRAPE_CACHE_MAINTENANCE_TIMEZONE", "Asia/Kolkata"),
+    )
     logger.info(
         "Exception job worker started (max_parallel=%s)",
         _WORKER_MAX_PARALLEL,
@@ -2152,9 +2244,35 @@ def _claim_next_queued_job_id() -> int | None:
     )
     job = None
     scrape_lock_acquired = False
+    cache_lock_connection = None
     for candidate in queued_jobs:
+        is_e05_e06 = str(candidate.program_code or "").strip().lower() in {
+            "e05",
+            "e05_group",
+            "e06",
+        }
+        if is_e05_e06:
+            cache_lock_connection = acquire_shared_scrape_cache_lock(wait=False)
+            if cache_lock_connection is None:
+                logger.info(
+                    "Keeping E05/E06 job %s queued while scrape-cache maintenance runs",
+                    candidate.job_uuid,
+                )
+                continue
         if _job_requires_web_scrape(candidate):
-            if not _try_acquire_web_scrape_lock(int(candidate.id)):
+            try:
+                web_scrape_acquired = _try_acquire_web_scrape_lock(
+                    int(candidate.id)
+                )
+            except Exception:
+                if cache_lock_connection is not None:
+                    release_shared_scrape_cache_lock(cache_lock_connection)
+                    cache_lock_connection = None
+                raise
+            if not web_scrape_acquired:
+                if cache_lock_connection is not None:
+                    release_shared_scrape_cache_lock(cache_lock_connection)
+                    cache_lock_connection = None
                 logger.info(
                     "Keeping scrape-capable job %s queued; another E05/E06 job "
                     "holds the exclusive web-scrape slot",
@@ -2197,6 +2315,9 @@ def _claim_next_queued_job_id() -> int | None:
         if scrape_lock_acquired:
             _release_web_scrape_lock(int(job.id))
         raise
+    finally:
+        if cache_lock_connection is not None:
+            release_shared_scrape_cache_lock(cache_lock_connection)
     return int(job.id)
 
 
