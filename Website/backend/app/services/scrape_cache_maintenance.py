@@ -8,7 +8,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import pandas as pd
 from sqlalchemy import func, text
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 # Shared with cache readers so they cannot list a source and then lose it while
 # it is being compacted and deleted from S3.
 SCRAPE_CACHE_MAINTENANCE_LOCK_KEY = 724193805119
-_MAX_GROUP_SOURCE_BYTES = 96 * 1024 * 1024
+_MAX_GROUP_SOURCE_BYTES = 32 * 1024 * 1024
 
 
 @contextmanager
@@ -207,7 +207,13 @@ def _delete_sources(model, rows: list) -> None:
         )
 
 
-def _compact_kind(*, kind: str, model, objects: list[dict]) -> tuple[int, int]:
+def _compact_kind(
+    *,
+    kind: str,
+    model,
+    objects: list[dict],
+    should_defer: Callable[[], bool],
+) -> tuple[int, int, bool]:
     prefix = IHMCL_SCRAPE_CACHE_PREFIX if kind == "ihmcl" else PERMIT_SCRAPE_CACHE_PREFIX
     # Backfill S3 sizes into the file index before selecting files for compaction.
     values = []
@@ -263,11 +269,20 @@ def _compact_kind(*, kind: str, model, objects: list[dict]) -> tuple[int, int]:
         len(groups),
     )
     if not groups:
-        return aggregate_count, source_count
+        return aggregate_count, source_count, False
 
     with tempfile.TemporaryDirectory(prefix=f"{kind}_cache_compact_") as temp:
         temp_root = Path(temp)
         for group_index, group in enumerate(groups, start=1):
+            if should_defer():
+                logger.info(
+                    "Yielding scrape-cache maintenance to queued/running E05/E06 job(s) "
+                    "before %s group %s/%s",
+                    kind.upper(),
+                    group_index,
+                    len(groups),
+                )
+                return aggregate_count, source_count, True
             logger.info(
                 "Compacting %s cache group %s/%s (%s source file(s))",
                 kind.upper(),
@@ -328,7 +343,7 @@ def _compact_kind(*, kind: str, model, objects: list[dict]) -> tuple[int, int]:
                 stored.get("file_size_bytes"),
                 stored.get("s3_key"),
             )
-    return aggregate_count, source_count
+    return aggregate_count, source_count, False
 
 
 def run_daily_scrape_cache_maintenance() -> bool:
@@ -337,13 +352,26 @@ def run_daily_scrape_cache_maintenance() -> bool:
         if not acquired:
             logger.info("Scrape-cache maintenance skipped; cache is being read elsewhere")
             return False
+        def has_active_or_queued_scrapes() -> bool:
+            return (
+                ExceptionJob.query.filter(
+                    ExceptionJob.status.in_(["queued", "running"]),
+                    func.lower(ExceptionJob.program_code).in_(
+                        ["e05", "e05_group", "e06"]
+                    ),
+                )
+                .limit(1)
+                .first()
+                is not None
+            )
+
         active_scrapes = ExceptionJob.query.filter(
-            ExceptionJob.status == "running",
+            ExceptionJob.status.in_(["queued", "running"]),
             func.lower(ExceptionJob.program_code).in_(["e05", "e05_group", "e06"]),
         ).count()
         if active_scrapes:
             logger.info(
-                "Scrape-cache maintenance deferred; %s E05/E06 job(s) are running",
+                "Scrape-cache maintenance deferred; %s E05/E06 job(s) are queued or running",
                 active_scrapes,
             )
             return False
@@ -353,11 +381,15 @@ def run_daily_scrape_cache_maintenance() -> bool:
             ("permit", PermitScrapeCacheFile, list_permit_scrape_cache_objects),
         ):
             try:
-                results[kind] = _compact_kind(
+                result = _compact_kind(
                     kind=kind,
                     model=model,
                     objects=list_objects(retention_days=3650),
+                    should_defer=has_active_or_queued_scrapes,
                 )
+                results[kind] = result[:2]
+                if result[2]:
+                    return False
             except Exception:  # noqa: BLE001 - one cache must not block the other
                 results[kind] = None
                 db.session.rollback()
