@@ -238,14 +238,6 @@
       "NPCI Class Desc"
     ],
     "tc_class": "TC Class",
-    "tc_class_aliases": [
-      "TC Class",
-      "Tc Class",
-      "TcClass",
-      "tc_class",
-      "Operator Class",
-      "Vehicle Class"
-    ],
     "tc_class_output": "TC Class",
     "journey_type_normalized_output": "journey_type",
     "applicable_rate_output": "Applicable Rate",
@@ -420,12 +412,6 @@
       "Date & Time",
       "Transaction DateTime",
       "Transaction Date",
-      "TC Class",
-      "TC CLASS",
-      "MVC",
-      "Vehicle Class",
-      "AVC Vehicle Class",
-      "Mapper Vehicle Class",
       "Agency Tran Id",
       "S.No"
     ],
@@ -441,13 +427,6 @@
         "Vehicle No",
         "Licence Plate No.",
         "Licence Plate No"
-      ],
-      "tc_class": [
-        "MVC",
-        "TC Class",
-        "TC CLASS",
-        "TcClass",
-        "Mapper Vehicle Class"
       ],
       "read_datetime": [
         "DATE TIME",

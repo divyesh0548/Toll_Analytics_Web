@@ -135,9 +135,37 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         raise FileNotFoundError(f"Config not found: {path}")
     with path.open(encoding="utf-8") as fh:
         config = json.load(fh)
-    from common.mapping_store import overlay_shared_config
+    from common.mapping_store import alias_list, overlay_shared_config
 
-    return overlay_shared_config(config, header_source="etc")
+    config = overlay_shared_config(config, header_source="etc")
+    db_tc_aliases = [
+        str(value).strip()
+        for value in alias_list("column_alias", "tc_class")
+        if str(value).strip()
+    ]
+    if not db_tc_aliases:
+        raise RuntimeError(
+            "E06 has no TC Class header aliases in the shared database config. "
+            "Add the VRN TC Class header under Website Config → Column Headers → TC Class."
+        )
+
+    vrn_merge = config.setdefault("vrn_merge", {})
+    merge_columns = vrn_merge.setdefault("merge_columns", {})
+    # TC Class source headers are managed in shared DB config, never local JSON.
+    merge_columns["tc_class"] = db_tc_aliases
+    keywords = list(vrn_merge.get("header_keywords") or [])
+    seen = {_normalize_header_key(value) for value in keywords}
+    for alias in db_tc_aliases:
+        key = _normalize_header_key(alias)
+        if key and key not in seen:
+            keywords.append(alias)
+            seen.add(key)
+    vrn_merge["header_keywords"] = keywords
+
+    # The E06 output class column is populated from that same DB alias group.
+    columns = config.setdefault("columns", {})
+    columns["tc_class_aliases"] = db_tc_aliases
+    return config
 
 
 def _normalize_header_cell(value) -> str:
@@ -915,6 +943,12 @@ def build_vrn_tc_class_lookup(vrn_path: Path) -> dict[str, str]:
             continue
         if veh not in lookup:
             lookup[veh] = tc
+    if not lookup:
+        raise RuntimeError(
+            "No non-empty TC Class values were found in the merged VRN files. "
+            "E06 searched the TC Class header aliases stored in the shared database config. "
+            "Check the source VRN header and TC Class values."
+        )
     print(f"  Distinct vehicles with TC Class in VRN: {len(lookup)}")
     return lookup
 
@@ -980,7 +1014,15 @@ def enrich_etc_with_vrn_tc_class(
     print(f"Merged VRN: {vrn_path}")
 
     vrn_lookup = build_vrn_tc_class_lookup(Path(vrn_path))
-    return attach_tc_class_from_vrn(etc_df, vehicle_col, vrn_lookup, columns_cfg)
+    enriched = attach_tc_class_from_vrn(etc_df, vehicle_col, vrn_lookup, columns_cfg)
+    class_col = str(columns_cfg.get("tc_class_output") or "TC Class").strip()
+    if class_col not in enriched.columns or not enriched[class_col].astype(str).str.strip().ne("").any():
+        raise RuntimeError(
+            "No ETC vehicle numbers matched VRN rows with TC Class. "
+            f"E06 found {len(vrn_lookup):,} VRN class lookup(s), but attached none "
+            f"to {len(etc_df):,} ETC rows. Check vehicle-number aliases and values."
+        )
+    return enriched
 
 
 def normalize_value_key(value) -> str:
