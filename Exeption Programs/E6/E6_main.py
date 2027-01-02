@@ -961,12 +961,14 @@ def enrich_etc_with_vrn_tc_class(
     print(f"Found {len(paths)} VRN file(s)")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     merged_name = f"{vrn_mod.safe_part(entity_name)}_local_merged_vrn.csv"
+    # The shared E4 merger infers date order per input file. It does not expose
+    # the former entity-level date_order_for() helper; an empty override lets
+    # that inference run, with day-first fallback for ambiguous dates.
     date_order = ""
-    try:
-        date_order = vrn_mod.date_order_for(entity_name, vrn_mod.load_config())
-        print(f"VRN date order for {entity_name}: {date_order}")
-    except RuntimeError as exc:
-        print(f"{exc} Date & Time values are kept as read.")
+    print(
+        "VRN date order will be detected from each input file "
+        "(ambiguous dates default to day-first)."
+    )
 
     vrn_path = vrn_mod.merge_vrn_files(
         paths,
