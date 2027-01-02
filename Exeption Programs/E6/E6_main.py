@@ -490,6 +490,23 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
             normalized = re.sub(r"[^a-z0-9]", "", str(candidate).casefold())
             if normalized in normalized_aliases:
                 return candidate
+
+        # Some ETC exports use additional suffix/prefix names (for example
+        # "MOP Description", "TRC/VRC Reason" or "TRC_VRC_REASON_CODE").
+        alias_text = " ".join(str(a).casefold() for a in aliases)
+        for candidate in df.columns:
+            normalized = re.sub(r"[^a-z0-9]", "", str(candidate).casefold())
+            if "mop" in alias_text and "mop" in normalized:
+                return candidate
+            if (
+                ("trc" in alias_text or "vrc" in alias_text or "reasoncode" in alias_text)
+                and (
+                    ("trc" in normalized and ("vrc" in normalized or "reason" in normalized))
+                    or "trcvrc" in normalized
+                    or ("vrc" in normalized and "reason" in normalized)
+                )
+            ):
+                return candidate
         return None
 
     reason_col = find_fallback_column(("Reason", "transaction_reason"))
@@ -548,6 +565,8 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
             | mop_keys.str.startswith("discount")
             | (mop_keys.str.contains("local") & mop_keys.str.contains("commercial"))
             | mop_keys.str.contains("tariff")
+            | mop_keys.str.contains("local")
+            | mop_keys.str.contains("pass")
         )
         mask |= fallback & mop_match
     if trc_vrc_col is not None:
@@ -568,6 +587,7 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
             trc_keys.isin(trc_keep_keys)
             | trc_keys.str.startswith("discount")
             | trc_keys.str.contains("tariff")
+            | trc_keys.str.contains("local")
         )
         mask |= fallback & trc_match
 
@@ -579,6 +599,30 @@ def filter_etc_by_reason(df: pd.DataFrame, config: dict) -> pd.DataFrame:
         f"kept {len(filtered):,}/{before:,} rows"
     )
     if filtered.empty:
+        reason_missing = not populated.any()
+        if reason_missing:
+            mop_sample = {}
+            trc_sample = {}
+            if mop_col is not None:
+                mop_sample = (
+                    df[mop_col].astype(str).str.strip()
+                    .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA})
+                    .dropna().value_counts().head(15).to_dict()
+                )
+            if trc_vrc_col is not None:
+                trc_sample = (
+                    df[trc_vrc_col].astype(str).str.strip()
+                    .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA})
+                    .dropna().value_counts().head(15).to_dict()
+                )
+            print(
+                "ETC Reason filter: Reason is missing/blank and no configured "
+                "MOP/TRC-VRC fallback value matched. Keeping all merged rows "
+                "instead of silently dropping Galia/other ETC input. "
+                f"Top MOP values: {mop_sample}; Top TRC/VRC values: {trc_sample}"
+            )
+            return df.reset_index(drop=True)
+
         sample = {}
         if reason_col is not None:
             sample = (
