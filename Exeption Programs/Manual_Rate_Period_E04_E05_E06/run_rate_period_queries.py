@@ -61,12 +61,16 @@ E05_DATE_SOURCE_FILE: Path | None = None  # Optional lifecycle source for empty 
 E05_IHMCL_FILE: Path | None = None  # Optional local IHMCL seed; shared S3 cache is also used.
 
 # E06: local permit files seed the lookup; shared S3 cache and live scraping fill misses.
-E06_ETC_FOLDER: Path | None = None
-E06_VRN_FOLDER: Path | None = None
+E06_ETC_FOLDER: Path | None = Path(
+    r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\Manual_Rate_Period_E04_E05_E06\ETC"
+)
+E06_VRN_FOLDER: Path | None = Path(
+    r"C:\Divyesh\Toll Analytics Dashboard\Exeption Programs\Manual_Rate_Period_E04_E05_E06\VRN"
+)
 E06_PERMIT_FOLDER: Path | None = None
 
 # Select exactly one query per run: "E04", "E05", or "E06".
-QUERY_TO_RUN = "E05"
+QUERY_TO_RUN = "E06"
 # ----------------------------------------------------------------------
 
 
@@ -208,8 +212,10 @@ def _run_e05(period: str, rates: Path, run_dir: Path) -> Path:
 def _run_e06(period: str, rates: Path, run_dir: Path) -> Path:
     etc_folder = _configured_path(E06_ETC_FOLDER, "E06_ETC_FOLDER")
     vrn_folder = _configured_path(E06_VRN_FOLDER, "E06_VRN_FOLDER")
-    permit_folder = _configured_path(E06_PERMIT_FOLDER, "E06_PERMIT_FOLDER")
-    assert etc_folder and vrn_folder and permit_folder
+    permit_folder = _configured_path(
+        E06_PERMIT_FOLDER, "E06_PERMIT_FOLDER", required=False
+    )
+    assert etc_folder and vrn_folder
     run_dir.mkdir(parents=True, exist_ok=True)
     output = run_dir / "e06_rate_run.xlsx"
     permit_cache_dir = run_dir / "permit_cache"
@@ -226,7 +232,6 @@ def _run_e06(period: str, rates: Path, run_dir: Path) -> Path:
         str(E6_ROOT / "run_website_e6_job.py"),
         "--etc-folder", str(etc_folder),
         "--vrn-folder", str(vrn_folder),
-        "--permit-folder", str(permit_folder),
         "--permit-cache-dir", str(permit_cache_dir),
         "--plaza-identifier", PLAZA_IDENTIFIER.strip(),
         "--rates-file", str(rates),
@@ -235,6 +240,8 @@ def _run_e06(period: str, rates: Path, run_dir: Path) -> Path:
         "--upload-output", "0",
         "--dry-run", "1",
     ]
+    if permit_folder is not None:
+        command.extend(["--permit-folder", str(permit_folder)])
     env = _run_env(
         extra={"E6_PERMIT_S3_CHECKPOINT_INTERVAL_SECONDS": "300"}
     )
